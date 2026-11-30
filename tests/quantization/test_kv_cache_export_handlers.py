@@ -25,6 +25,9 @@ from coreai_opt.quantization._export_utils import (
 )
 from coreai_opt.quantization._graph._prepare_for_export import _move_cache_dequant_to_output
 
+# Finalize's cache pass imports coreai-torch for its built-in relocation.
+pytestmark = pytest.mark.requires_coreai
+
 # The ``coreai_opt_test_cache_export`` namespace is reserved for this file
 # (``torch.library`` registrations are process-global and cannot be removed).
 _NS = "coreai_opt_test_cache_export"
@@ -117,7 +120,6 @@ def _graph(
 
 def _coreai_ops():
     """The ``coreai::`` quantize ops, which ``coreai-torch`` registers on import."""
-    pytest.importorskip("coreai_torch")
     import coreai_torch._compression.custom_layers  # noqa: PLC0415, F401
 
     return torch.ops.coreai
@@ -182,6 +184,21 @@ class TestCacheUpdateExportHandler:
 
         with pytest.raises(RuntimeError, match="Expected coreai.dequantize"):
             _move_cache_dequant_to_output(model, op_type="cache_update", quant_input_idx=1)
+
+    def test_a_handled_update_behind_a_view_is_not_handled(self, recording_handler):
+        """Handlers are found by the op feeding the cache op directly, so an op in between
+        hides the producer: the built-in path raises instead of exporting it wrongly."""
+        model = _graph(slots_written=(0,), slots_read=())
+        update = next(n for n in model.graph.nodes if "produce_update" in str(n.target))
+        (cache_op,) = update.users
+        with model.graph.inserting_after(update):
+            view = model.graph.call_function(torch.ops.aten.view.default, (update, [8, 2]))
+        view.meta["val"] = update.meta["val"]
+        cache_op.replace_input_with(update, view)
+
+        with pytest.raises(RuntimeError, match="looked up by the op producing the update"):
+            _move_cache_dequant_to_output(model, op_type="cache_update", quant_input_idx=1)
+        assert not recording_handler
 
     def test_two_writes_of_a_handled_slot_raise(self, recording_handler):
         model = _graph(slots_written=(0, 0), slots_read=())

@@ -1055,7 +1055,10 @@ def _move_cache_dequant_to_output(
             raise RuntimeError(
                 f"Expected coreai.dequantize on input {quant_input_idx} of "
                 f"{op_node.name}, found {dq_node!r} "
-                f"(target={getattr(dq_node, 'target', None)!r})."
+                f"(target={getattr(dq_node, 'target', None)!r}), and no cache-update "
+                "export handler is registered for that op. Handlers are looked up by "
+                "the op producing the update directly, not through ops in between "
+                "(e.g. getitem or view)."
             )
         q_node = dq_node.args[0]
         if not (isinstance(q_node, Node) and q_node.target is coreai.quantize):
