@@ -827,6 +827,46 @@ class _Reader(NamedTuple):
     slot: _SlotKey
 
 
+class _HandledSlot(NamedTuple):
+    """A slot whose write a cache-update export handler owns."""
+
+    handler: CacheUpdateExportHandler
+    write: CacheUpdateWrite
+    reads: list[CacheUpdateRead]  # Its read-only fetches, filled in pass 2.
+
+
+def _run_cache_update_export_handler(
+    model: torch.fx.GraphModule, slot: _HandledSlot, quant_input_idx: int
+) -> None:
+    """Call ``slot``'s handler and check it rewrote the write and every read it was given.
+
+    A handler stores the cache quantized, so each cache op it owns must stop consuming
+    its original update: the write's quantize-dequantized update and each read's empty
+    update. One left in place would mean a float cache, or an empty update whose dtype
+    no longer matches the retyped cache.
+    """
+    name = getattr(slot.handler, "__qualname__", repr(slot.handler))
+    try:
+        slot.handler(model, slot.write, slot.reads, quant_input_idx)
+    except Exception as e:
+        # A note, not a wrapper: the handler's own exception type is part of its contract
+        # (e.g. NotImplementedError for an unsupported configuration).
+        e.add_note(f"Raised by cache-update export handler {name} on {slot.write.op.name}.")
+        raise
+
+    left = [
+        op.name
+        for op, update in [(slot.write.op, slot.write.update)]
+        + [(read.op, read.empty_update) for read in slot.reads]
+        if update in op.all_input_nodes
+    ]
+    if left:
+        raise RuntimeError(
+            f"Cache-update export handler {name} returned without rewriting {left}: each "
+            "still consumes its original update, so the cache would not be stored quantized."
+        )
+
+
 def _move_cache_dequant_to_output(
     model: torch.fx.GraphModule,
     op_type: str,
@@ -877,7 +917,8 @@ def _move_cache_dequant_to_output(
             placeholder among the op's args.
         RuntimeError: If the expected ``coreai.quantize`` -> ``coreai.dequantize``
             chain is not present on a writing op's input edge, a read-only fetch's
-            slot has no quantized writer, or two quantized ops write the same slot.
+            slot has no quantized writer, two quantized ops write the same slot, or a
+            cache-update export handler fails or leaves an op it owns unrewritten.
     """
 
     def _import_coreai_custom_ops():
@@ -971,10 +1012,7 @@ def _move_cache_dequant_to_output(
     # dequantize params of each slot's writer. A writer whose update comes from an op with
     # a registered cache-update export handler is set aside for that handler instead.
     writers: dict[_SlotKey, _Writer] = {}
-    # Per slot: its handler, its write, and the read-only fetches of it (filled in pass 2).
-    handled: dict[
-        _SlotKey, tuple[CacheUpdateExportHandler, CacheUpdateWrite, list[CacheUpdateRead]]
-    ] = {}
+    handled: dict[_SlotKey, _HandledSlot] = {}
     readers: list[_Reader] = []
     for op_node in model.graph.nodes:
         if op_node.op != "call_function":
@@ -1001,7 +1039,7 @@ def _move_cache_dequant_to_output(
         dq_node = op_node.all_input_nodes[quant_input_idx]
         key = _slot_key(op_node)
         handler = get_cache_update_export_handler(dq_node)
-        is_dequantize = isinstance(dq_node, Node) and dq_node.target is coreai.dequantize
+        is_dequantize = dq_node.target is coreai.dequantize
         if handler is None and not is_dequantize and is_empty_tensor(dq_node):
             readers.append(_Reader(op_node, dq_node, key))
             continue
@@ -1011,7 +1049,7 @@ def _move_cache_dequant_to_output(
                 "cannot tell which one's params a read-only fetch of that slot should use."
             )
         if handler is not None:
-            handled[key] = (handler, CacheUpdateWrite(op_node, dq_node), [])
+            handled[key] = _HandledSlot(handler, CacheUpdateWrite(op_node, dq_node), [])
             continue
         if not is_dequantize:
             raise RuntimeError(
@@ -1040,7 +1078,7 @@ def _move_cache_dequant_to_output(
         _rewrite_writer(writer.op, writer.dequantize, writer.params)
     for reader in readers:
         if reader.slot in handled:
-            handled[reader.slot][2].append(CacheUpdateRead(reader.op, reader.empty_update))
+            handled[reader.slot].reads.append(CacheUpdateRead(reader.op, reader.empty_update))
             continue
         if reader.slot not in writers:
             raise RuntimeError(
@@ -1048,8 +1086,8 @@ def _move_cache_dequant_to_output(
                 f"quantized {op_type} op writes that slot; its output cannot be dequantized."
             )
         _rewrite_read_only_fetch(reader.op, reader.empty_update, writers[reader.slot].params)
-    for handler, write, reads in handled.values():
-        handler(model, write, reads, quant_input_idx)
+    for slot in handled.values():
+        _run_cache_update_export_handler(model, slot, quant_input_idx)
 
     if not writers and not handled and not readers:
         raise RuntimeError(

@@ -52,8 +52,18 @@ def _(cache, update, begin, end, slot):
     return torch.empty_like(cache[slot])
 
 
-def _graph(slots_written: tuple[int, ...], slots_read: tuple[int, ...]) -> torch.fx.GraphModule:
-    """A cache written through ``produce_update`` and read through empty updates."""
+def _graph(
+    slots_written: tuple[int, ...],
+    slots_read: tuple[int, ...],
+    dequantized_slots: tuple[int, ...] = (),
+    reads_first: bool = False,
+) -> torch.fx.GraphModule:
+    """A cache written through ``produce_update`` and read through empty updates.
+
+    ``dequantized_slots`` are written through a static ``coreai.quantize -> coreai.dequantize``
+    pair instead, the update the built-in relocation handles. ``reads_first`` puts the
+    read-only fetches ahead of the writes.
+    """
     graph = torch.fx.Graph()
 
     def placeholder(name: str, val: torch.Tensor) -> torch.fx.Node:
@@ -76,19 +86,57 @@ def _graph(slots_written: tuple[int, ...], slots_read: tuple[int, ...]) -> torch
         node.meta["val"] = torch.empty(8, 2)
         return node
 
-    outs = []
-    for slot in slots_written:
+    def write(slot: int) -> torch.fx.Node:
         update = graph.call_function(
             torch.ops.coreai_opt_test_cache_export.produce_update.default, (x,)
         )
         update.meta["val"] = torch.empty(8, 2)
-        outs.append(cache_op(update, slot))
-    for slot in slots_read:
+        return cache_op(update, slot)
+
+    def write_dequantized(slot: int) -> torch.fx.Node:
+        coreai = _coreai_ops()
+        scale = graph.call_function(torch.ops.aten.ones.default, ([1],))
+        scale.meta["val"] = torch.empty(1)
+        q = graph.call_function(coreai.quantize, (x, scale, torch.float8_e4m3fn))
+        q.meta["val"] = torch.empty(8, 2, dtype=torch.float8_e4m3fn)
+        dq = graph.call_function(coreai.dequantize, (q, scale))
+        dq.meta["val"] = torch.empty(8, 2)
+        return cache_op(dq, slot)
+
+    def read(slot: int) -> torch.fx.Node:
         empty = graph.call_function(torch.ops.aten.empty.memory_format, ([8, 0],))
         empty.meta["val"] = torch.empty(8, 0)
-        outs.append(cache_op(empty, slot))
-    graph.output(tuple(outs))
+        return cache_op(empty, slot)
+
+    writes = [lambda s=s: write(s) for s in slots_written]
+    writes += [lambda s=s: write_dequantized(s) for s in dequantized_slots]
+    reads = [lambda s=s: read(s) for s in slots_read]
+    graph.output(tuple(build() for build in (reads + writes if reads_first else writes + reads)))
     return torch.fx.GraphModule(torch.nn.Module(), graph)
+
+
+def _coreai_ops():
+    """The ``coreai::`` quantize ops, which ``coreai-torch`` registers on import."""
+    pytest.importorskip("coreai_torch")
+    import coreai_torch._compression.custom_layers  # noqa: PLC0415, F401
+
+    return torch.ops.coreai
+
+
+def _store_as_fp8(model, write, reads, quant_input_idx):
+    """A minimal handler rewrite: each op it owns stops consuming its original update."""
+    graph = model.graph
+    for op, update in [(write.op, write.update)] + [(r.op, r.empty_update) for r in reads]:
+        with graph.inserting_before(op):
+            stored = graph.call_function(
+                torch.ops.aten._to_copy.default, (update,), {"dtype": torch.float8_e4m3fn}
+            )
+        op.replace_input_with(update, stored)
+
+
+def _register(monkeypatch, handler) -> None:
+    monkeypatch.setattr(export_utils, "_CACHE_UPDATE_EXPORT_HANDLERS", {})
+    register_cache_update_export_handler(f"{_NS}::produce_update", handler)
 
 
 @pytest.fixture
@@ -97,10 +145,10 @@ def recording_handler(monkeypatch):
     calls: list[tuple[CacheUpdateWrite, list[CacheUpdateRead], int]] = []
 
     def handler(model, write, reads, quant_input_idx):
-        calls.append((write, reads, quant_input_idx))
+        calls.append((write, list(reads), quant_input_idx))
+        _store_as_fp8(model, write, reads, quant_input_idx)
 
-    monkeypatch.setattr(export_utils, "_CACHE_UPDATE_EXPORT_HANDLERS", {})
-    register_cache_update_export_handler(f"{_NS}::produce_update", handler)
+    _register(monkeypatch, handler)
     return calls
 
 
@@ -126,7 +174,7 @@ class TestCacheUpdateExportHandler:
         write, (read,), _ = recording_handler[1]
         assert "produce_update" in str(write.update.target)
         assert read.op.args[4] == 1
-        assert read.empty_update is read.op.args[1]
+        assert read.empty_update.target is torch.ops.aten.empty.memory_format
 
     def test_without_a_handler_an_unknown_update_still_raises(self, monkeypatch):
         monkeypatch.setattr(export_utils, "_CACHE_UPDATE_EXPORT_HANDLERS", {})
@@ -141,3 +189,59 @@ class TestCacheUpdateExportHandler:
         with pytest.raises(RuntimeError, match="Two quantized cache_update ops write slot"):
             _move_cache_dequant_to_output(model, op_type="cache_update", quant_input_idx=1)
         assert not recording_handler
+
+    def test_a_read_before_its_handled_write_is_given_to_the_handler(self, recording_handler):
+        """Reads are attached after every op is classified, so graph order does not matter."""
+        model = _graph(slots_written=(0,), slots_read=(0,), reads_first=True)
+
+        _move_cache_dequant_to_output(model, op_type="cache_update", quant_input_idx=1)
+
+        ((write, (read,), _),) = recording_handler
+        assert list(model.graph.nodes).index(read.op) < list(model.graph.nodes).index(write.op)
+        assert read.op.args[4] == write.op.args[4] == 0
+
+    def test_handled_and_built_in_slots_in_one_model(self, recording_handler):
+        """Each slot is exported by whatever produces its update: the handler's slot and its
+        read go to the handler, the dequantized slot and its read are relocated built-in."""
+        coreai = _coreai_ops()
+        model = _graph(slots_written=(0,), slots_read=(0, 1), dequantized_slots=(1,))
+
+        _move_cache_dequant_to_output(model, op_type="cache_update", quant_input_idx=1)
+
+        ((write, (read,), _),) = recording_handler
+        assert write.op.args[4] == read.op.args[4] == 0
+        built_in = [
+            n for n in model.graph.nodes if "cache_update" in str(n.target) and n.args[4] == 1
+        ]
+        assert len(built_in) == 2
+        for op in built_in:
+            assert [u.target for u in op.users] == [coreai.dequantize], op.name
+        model.graph.lint()
+
+    def test_a_failing_handler_keeps_its_exception_and_names_the_cache_op(self, monkeypatch):
+        """The handler's exception type is its contract, so it is not wrapped; a note names
+        the cache op it failed on."""
+
+        def handler(model, write, reads, quant_input_idx):
+            raise NotImplementedError("unsupported layout")
+
+        _register(monkeypatch, handler)
+        model = _graph(slots_written=(0,), slots_read=())
+        write_op = next(n for n in model.graph.nodes if "cache_update" in str(n.target))
+
+        with pytest.raises(NotImplementedError, match="unsupported layout") as excinfo:
+            _move_cache_dequant_to_output(model, op_type="cache_update", quant_input_idx=1)
+        (note,) = excinfo.value.__notes__
+        assert f"handler {handler.__qualname__} on {write_op.name}" in note
+
+    @pytest.mark.parametrize("skip", ["write", "read"])
+    def test_a_handler_that_leaves_an_op_unrewritten_raises(self, monkeypatch, skip):
+        def handler(model, write, reads, quant_input_idx):
+            if skip == "read":
+                _store_as_fp8(model, write, [], quant_input_idx)
+
+        _register(monkeypatch, handler)
+        model = _graph(slots_written=(0,), slots_read=(0,))
+
+        with pytest.raises(RuntimeError, match="returned without rewriting"):
+            _move_cache_dequant_to_output(model, op_type="cache_update", quant_input_idx=1)

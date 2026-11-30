@@ -446,7 +446,8 @@ def register_cache_update_export_handler(update_op: str, handler: CacheUpdateExp
         update_op (str): Qualified name of the op producing the update, as
             ``torch.fx.Node.target.name()`` reports it (e.g. ``"namespace::op_name"``).
         handler (CacheUpdateExportHandler): Called with ``(model, write, reads,
-            quant_input_idx)``. Must rewrite the write and every read it is given;
+            quant_input_idx)``. Must rewrite the write and every read it is given, so
+            none still consumes its original update (finalize raises otherwise);
             ``quant_input_idx`` is the update's index among each op's input nodes.
     """
     _CACHE_UPDATE_EXPORT_HANDLERS[update_op] = handler
