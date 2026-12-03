@@ -17,6 +17,8 @@ from coreai_opt.config.spec import (
 )
 from coreai_opt.palettization.spec.fake_palettize import _FakePalettizeImplBase
 from coreai_opt.pruning.spec import PruneImplBase as _PruneImplBase
+from coreai_opt.quantization._export_utils import is_module_fake_quant_target
+from coreai_opt.quantization._graph._utils import resolve_attr
 from coreai_opt.quantization.spec import QuantizationScheme as _QuantizationScheme
 from coreai_opt.quantization.spec.fake_quantize import FakeQuantizeImplBase as _FakeQuantizeImplBase
 from coreai_opt.quantization.spec.qformulation import (
@@ -81,7 +83,7 @@ def named_modules_excluding_compression_machinery(
         )
 
 
-def get_weight_compressor(param_list: _ParametrizationList) -> WeightCompressor | None:
+def get_eager_weight_compressor(param_list: _ParametrizationList) -> WeightCompressor | None:
     """Return the weight-targeting compressor in a parametrization list, if any.
 
     Args:
@@ -101,6 +103,40 @@ def get_weight_compressor(param_list: _ParametrizationList) -> WeightCompressor 
         ):
             return entry
     return None
+
+
+def get_graph_weight_compressors(model: torch.fx.GraphModule) -> dict[int, _FakeQuantizeImplBase]:
+    """Map ``id()`` of each fake-quantized weight in a prepared graph to its fake-quantizer.
+
+    Args:
+        model (torch.fx.GraphModule): A graph mode prepared model.
+
+    Returns:
+        dict[int, FakeQuantizeImplBase]: Weight fake-quantizers keyed by the ``id()`` of
+        the dense weight tensor they compress.
+
+    Raises:
+        NotImplementedError: If a weight fake-quantizer does not read a weight attribute.
+    """
+    modules = dict(model.named_modules(remove_duplicate=False))
+    compressors: dict[int, _FakeQuantizeImplBase] = {}
+    for node in model.graph.nodes:
+        if node.op != "call_module":
+            continue
+        fake_quant = modules[str(node.target)]
+        if not is_module_fake_quant_target(fake_quant, _CompressionTargetTensor.WEIGHT):
+            continue
+        weight_node = node.args[0]
+        # Conv+BN folding scales the weight by the BatchNorm factor before it is
+        # fake-quantized. The scaled weight has the dense weight's shape.
+        if weight_node.target == torch.ops.aten.mul.Tensor:
+            weight_node = weight_node.args[0]
+        if weight_node.op != "get_attr":
+            raise NotImplementedError(
+                f"bits_per_weight cannot find the weight compressed by '{node.target}'."
+            )
+        compressors[id(resolve_attr(model, str(weight_node.target)))] = fake_quant
+    return compressors
 
 
 def ensure_single_original(

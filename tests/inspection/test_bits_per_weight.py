@@ -9,6 +9,7 @@ import pytest
 import torch
 import torch.nn as nn
 
+from coreai_opt import ExportBackend
 from coreai_opt.inspection import bits_per_weight
 from coreai_opt.inspection._bpw_utils import (
     _SUPPORTED_QFORMULATIONS,
@@ -59,6 +60,8 @@ _E8M0_BITS = 8
 _MAX_EXPECTED_BPW_OVERHEAD_OVER_NOMINAL_BITWIDTH = 2.0
 
 _EXAMPLE_INPUT = torch.rand(4, _IN_FEATURES)
+
+_EXECUTION_MODES = ["eager", "graph"]
 
 
 def _expected_elems(bias: bool) -> int:
@@ -114,15 +117,16 @@ def _assert_bpw_is_plausible(bpw: float, n_bits: int) -> None:
     assert n_bits <= bpw < n_bits + _MAX_EXPECTED_BPW_OVERHEAD_OVER_NOMINAL_BITWIDTH
 
 
-def _prepare_eager_quant(
+def _prepare_quant(
     model: nn.Module,
     dtype: torch.dtype,
     qscheme: str = "symmetric",
     granularity: object | None = None,
     qformulation: str = "zp",
     scale_dtype: torch.dtype | None = None,
+    execution_mode: str = "eager",
 ) -> nn.Module:
-    """Prepare an eager-mode weight-quantized model."""
+    """Prepare a weight-quantized model."""
     spec = QuantizationSpec(
         dtype=dtype,
         qscheme=qscheme,
@@ -132,7 +136,7 @@ def _prepare_eager_quant(
     )
     config = QuantizerConfig(
         global_config=ModuleQuantizerConfig(op_state_spec={"weight": spec}, op_input_spec=None),
-        execution_mode="eager",
+        execution_mode=execution_mode,
     )
     return Quantizer(model, config).prepare(example_inputs=(_EXAMPLE_INPUT,))
 
@@ -175,31 +179,43 @@ def test_full_precision_bits_per_weight():
         ),
     ],
 )
+# Graph mode shares the cost model with eager but prepares far slower, so it covers a
+# subset of dtypes.
 @pytest.mark.parametrize(
-    ("dtype", "n_bits"),
+    ("dtype", "n_bits", "execution_mode"),
     [
-        (torch.int8, 8),
-        (torch.int6, 6),
-        (torch.int4, 4),
-        (torch.int2, 2),
-        (torch.uint8, 8),
-        (torch.uint6, 6),
-        (torch.uint4, 4),
-        (torch.uint2, 2),
+        pytest.param(dtype, n_bits, mode, id=f"{dtype_id}_{mode}")
+        for dtype, n_bits, dtype_id in [
+            (torch.int8, 8, "int8"),
+            (torch.int6, 6, "int6"),
+            (torch.int4, 4, "int4"),
+            (torch.int2, 2, "int2"),
+            (torch.uint8, 8, "uint8"),
+            (torch.uint6, 6, "uint6"),
+            (torch.uint4, 4, "uint4"),
+            (torch.uint2, 2, "uint2"),
+        ]
+        for mode in _EXECUTION_MODES
+        if mode == "eager" or dtype in (torch.int8, torch.int4)
     ],
-    ids=["int8", "int6", "int4", "int2", "uint8", "uint6", "uint4", "uint2"],
 )
-def test_eager_quant_matches_analytical(
+def test_quant_matches_analytical(
     dtype: torch.dtype,
     n_bits: int,
+    execution_mode: str,
     granularity: object,
     num_qparam_blocks: int,
     qformulation: str,
     qscheme: str,
     bias: bool,
 ):
-    prepared = _prepare_eager_quant(
-        SimpleLinearModel(bias=bias), dtype, qscheme, granularity, qformulation
+    prepared = _prepare_quant(
+        SimpleLinearModel(bias=bias),
+        dtype,
+        qscheme,
+        granularity,
+        qformulation,
+        execution_mode=execution_mode,
     )
     result = bits_per_weight(prepared)
 
@@ -330,7 +346,7 @@ def test_overhead_heavy_configs_exceed_bitwidth(
     """
     model = SimpleLinearModel(bias=False)
     if compression == "quantization":
-        prepared = _prepare_eager_quant(model, dtype, "asymmetric", granularity)
+        prepared = _prepare_quant(model, dtype, "asymmetric", granularity)
         expected_bits = _expected_quant_bits(n_bits, num_blocks, "asymmetric", bias=False)
     else:
         prepared = _prepare_palettized(
@@ -408,6 +424,7 @@ _PER_BLOCK_32_BLOCKS = _HIDDEN_FEATURES * (_IN_FEATURES // 32) + _OUT_FEATURES *
 )
 
 
+@pytest.mark.parametrize("execution_mode", _EXECUTION_MODES)
 @pytest.mark.parametrize(
     ("dtype", "n_bits", "granularity", "num_qparam_blocks"),
     [
@@ -418,18 +435,24 @@ _PER_BLOCK_32_BLOCKS = _HIDDEN_FEATURES * (_IN_FEATURES // 32) + _OUT_FEATURES *
         ),
     ],
 )
-def test_eager_float_quant_matches_analytical(
+def test_float_quant_matches_analytical(
     dtype: torch.dtype,
     n_bits: int,
     granularity: object | None,
     num_qparam_blocks: int,
+    execution_mode: str,
 ):
     """Floating-point weight quantization against hand-derived goldens.
 
     These cells carry an fp32 scale, so they exercise the fp8 payload and dtype
     dispatch. The e8m0 scale width is covered by test_e8m0_scale_width.
     """
-    prepared = _prepare_eager_quant(SimpleLinearModel(bias=False), dtype, granularity=granularity)
+    prepared = _prepare_quant(
+        SimpleLinearModel(bias=False),
+        dtype,
+        granularity=granularity,
+        execution_mode=execution_mode,
+    )
     result = bits_per_weight(prepared)
 
     expected_bits = _expected_quant_bits(n_bits, num_qparam_blocks, "symmetric", bias=False)
@@ -440,18 +463,20 @@ def test_eager_float_quant_matches_analytical(
     _assert_bpw_is_plausible(result.bpw, n_bits)
 
 
-def test_e8m0_scale_width():
+@pytest.mark.parametrize("execution_mode", _EXECUTION_MODES)
+def test_e8m0_scale_width(execution_mode: str):
     """An e8m0-scaled fp8 config charges one 8-bit scale per block, no splat discount.
 
     e8m0 scales are stored one byte per block regardless of whether the scale values
     happen to be uniform across blocks: the cost model counts ``num_blocks`` scales
     unconditionally. This pins that width (8 bits) against the golden helper.
     """
-    prepared = _prepare_eager_quant(
+    prepared = _prepare_quant(
         SimpleLinearModel(bias=False),
         torch.float8_e4m3fn,
         granularity=_PER_BLOCK_32,
         scale_dtype=torch.float8_e8m0fnu,
+        execution_mode=execution_mode,
     )
     result = bits_per_weight(prepared)
 
@@ -472,7 +497,8 @@ def test_supported_quantization_settings_cover_the_library():
     assert _SUPPORTED_QFORMULATIONS == frozenset(QuantizationFormulation)
 
 
-def test_per_module_attributes_cost_to_the_owning_module():
+@pytest.mark.parametrize("execution_mode", _EXECUTION_MODES)
+def test_per_module_attributes_cost_to_the_owning_module(execution_mode: str):
     """Under mixed precision, each module's bpw lands on that module."""
 
     spec = QuantizationSpec(
@@ -482,7 +508,7 @@ def test_per_module_attributes_cost_to_the_owning_module():
         global_config=ModuleQuantizerConfig(op_state_spec={"weight": spec}, op_input_spec=None),
         # l2 stays fp32 while l1 is int8
         module_name_configs={"l2": None},
-        execution_mode="eager",
+        execution_mode=execution_mode,
     )
     prepared = Quantizer(SimpleLinearModel(bias=False), config).prepare(
         example_inputs=(_EXAMPLE_INPUT,)
@@ -516,3 +542,78 @@ def test_per_module_counts_a_tied_weight_once():
     # Modules that own tensors of their own are unaffected.
     assert per_module_map["input_layer"] == _FP32_BITS
     assert per_module_map["output"] == _FP32_BITS
+
+
+def test_graph_conv_bn_weight_is_charged_as_quantized():
+    """Conv+BN folding feeds the weight to its fake-quantizer through a BatchNorm scale."""
+
+    class _ConvBN(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.conv = nn.Conv2d(8, 16, 3, bias=False)
+            self.bn = nn.BatchNorm2d(16)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.bn(self.conv(x))
+
+    spec = QuantizationSpec(
+        dtype=torch.int8, qscheme="symmetric", granularity=PerChannelGranularity(axis=0)
+    )
+    config = QuantizerConfig(
+        global_config=ModuleQuantizerConfig(op_state_spec={"weight": spec}, op_input_spec=None),
+        execution_mode="graph",
+    )
+    prepared = Quantizer(_ConvBN().eval(), config).prepare((torch.rand(1, 8, 8, 8),))
+    result = bits_per_weight(prepared)
+
+    conv_elems = 16 * 8 * 3 * 3
+    assert result.per_module_map["conv"] == (conv_elems * 8 + 16 * _FP32_BITS) / conv_elems
+
+
+def _graph_finalized_model() -> nn.Module:
+    config = QuantizerConfig(
+        global_config=ModuleQuantizerConfig(
+            op_state_spec={"weight": QuantizationSpec(dtype=torch.int8)}, op_input_spec=None
+        ),
+        execution_mode="graph",
+    )
+    quantizer = Quantizer(SimpleLinearModel(), config)
+    quantizer.prepare((_EXAMPLE_INPUT,))
+    return quantizer.finalize(backend=ExportBackend.Torch)
+
+
+@pytest.mark.parametrize(
+    "make_model",
+    [
+        pytest.param(
+            lambda: torch.export.export(SimpleLinearModel(), (_EXAMPLE_INPUT,)).module(),
+            id="dense_export",
+        ),
+        pytest.param(_graph_finalized_model, id="finalized"),
+    ],
+)
+def test_unprepared_graph_model_is_unsupported(make_model):
+    """A graph model without the prepared marker may be finalized, so it is rejected."""
+    with pytest.raises(NotImplementedError, match="prepare"):
+        bits_per_weight(make_model())
+
+
+def test_graph_omits_unused_parameters():
+    """Export drops parameters unused in ``forward``, so graph mode counts only what ships."""
+
+    class _WithUnusedLayer(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.used = nn.Linear(_IN_FEATURES, _IN_FEATURES, bias=False)
+            self.unused = nn.Linear(_IN_FEATURES, _IN_FEATURES, bias=False)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.used(x)
+
+    prepared = _prepare_quant(_WithUnusedLayer(), torch.int8, execution_mode="graph")
+    result = bits_per_weight(prepared)
+
+    used_elems = _IN_FEATURES * _IN_FEATURES
+    assert "unused" not in result.per_module_map
+    assert result.total_weights == used_elems
+    assert result.total_bits == used_elems * 8 + _IN_FEATURES * _FP32_BITS
