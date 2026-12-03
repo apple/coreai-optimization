@@ -128,8 +128,9 @@ def get_graph_weight_compressors(model: torch.fx.GraphModule) -> dict[int, _Fake
             continue
         weight_node = node.args[0]
         # Conv+BN folding scales the weight by the BatchNorm factor before it is
-        # fake-quantized. The scaled weight has the dense weight's shape.
-        if weight_node.target == torch.ops.aten.mul.Tensor:
+        # fake-quantized. The scaled weight has the dense weight's shape. Mirrors the
+        # trace in quantization/_graph/_conv_bn_utils.py::_find_conv_weight_node.
+        if weight_node.op == "call_function" and weight_node.target == torch.ops.aten.mul.Tensor:
             weight_node = weight_node.args[0]
         if weight_node.op != "get_attr":
             raise NotImplementedError(

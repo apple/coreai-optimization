@@ -545,7 +545,12 @@ def test_per_module_counts_a_tied_weight_once():
 
 
 def test_graph_conv_bn_weight_is_charged_as_quantized():
-    """Conv+BN folding feeds the weight to its fake-quantizer through a BatchNorm scale."""
+    """A Conv+BN weight reaches its fake-quantizer through a BatchNorm scale.
+
+    Graph mode only: graph prepare fuses Conv+BN (in PTQ too), so the conv weight
+    feeds an ``aten.mul`` before its fake-quantizer and must be traced back through it.
+    Eager mode parametrizes the conv weight directly, with no node in between.
+    """
 
     class _ConvBN(nn.Module):
         def __init__(self) -> None:
@@ -598,8 +603,13 @@ def test_unprepared_graph_model_is_unsupported(make_model):
         bits_per_weight(make_model())
 
 
-def test_graph_omits_unused_parameters():
-    """Export drops parameters unused in ``forward``, so graph mode counts only what ships."""
+@pytest.mark.parametrize("execution_mode", _EXECUTION_MODES)
+def test_unused_layer_is_counted_only_in_eager_mode(execution_mode: str):
+    """An unused layer counts at full precision in eager mode and not at all in graph mode.
+
+    bits_per_weight counts what the prepared model carries. Neither mode quantizes a
+    layer that ``forward`` never calls, but only graph mode prepare removes it.
+    """
 
     class _WithUnusedLayer(nn.Module):
         def __init__(self) -> None:
@@ -610,10 +620,16 @@ def test_graph_omits_unused_parameters():
         def forward(self, x: torch.Tensor) -> torch.Tensor:
             return self.used(x)
 
-    prepared = _prepare_quant(_WithUnusedLayer(), torch.int8, execution_mode="graph")
+    prepared = _prepare_quant(_WithUnusedLayer(), torch.int8, execution_mode=execution_mode)
     result = bits_per_weight(prepared)
 
-    used_elems = _IN_FEATURES * _IN_FEATURES
-    assert "unused" not in result.per_module_map
-    assert result.total_weights == used_elems
-    assert result.total_bits == used_elems * 8 + _IN_FEATURES * _FP32_BITS
+    layer_elems = _IN_FEATURES * _IN_FEATURES
+    used_bits = layer_elems * 8 + _IN_FEATURES * _FP32_BITS
+    if execution_mode == "eager":
+        assert result.per_module_map["unused"] == _FP32_BITS
+        assert result.total_weights == 2 * layer_elems
+        assert result.total_bits == used_bits + layer_elems * _FP32_BITS
+    else:
+        assert "unused" not in result.per_module_map
+        assert result.total_weights == layer_elems
+        assert result.total_bits == used_bits
