@@ -118,7 +118,9 @@ def _assert_quantized_matches_export(
     config = _quant_config(
         dtype, qscheme, granularity, scale_dtype, module_name_configs, execution_mode
     )
-    quantizer = Quantizer(model, config)
+    # Graph mode prepare of a training-mode BatchNorm keeps its in-place
+    # num_batches_tracked update, which convert_pt2e fails to fold on older torch.
+    quantizer = Quantizer(model.eval(), config)
     prepared_model = quantizer.prepare((input_data,))
 
     result = bits_per_weight(prepared_model)
