@@ -75,7 +75,7 @@ def _get_module_from_node(
         return None
 
 
-def _collect_fake_quantize_nodes(
+def collect_fake_quantize_nodes(
     model: torch.fx.GraphModule,
     modules: Mapping[str, torch.nn.Module] | None = None,
 ) -> list[tuple[Node, FakeQuantizeImplBase]]:
@@ -609,7 +609,7 @@ def prepare_for_mil_export(model: torch.fx.GraphModule) -> torch.fx.GraphModule:
         model.named_modules(remove_duplicate=False),
     )
 
-    fake_quant_nodes = _collect_fake_quantize_nodes(model, modules)
+    fake_quant_nodes = collect_fake_quantize_nodes(model, modules)
     if not fake_quant_nodes:
         msg = "Model contains no fake quantization nodes"
         raise ValueError(msg)
@@ -677,7 +677,7 @@ def prepare_for_torch_inference(model: torch.fx.GraphModule) -> torch.fx.GraphMo
     if not isinstance(model, torch.fx.GraphModule):
         raise TypeError("Model must be a torch.fx.GraphModule")
 
-    for node, fake_quant_mod in _collect_fake_quantize_nodes(model):
+    for node, fake_quant_mod in collect_fake_quantize_nodes(model):
         if not _is_weight_fake_quant(node, fake_quant_mod):
             continue
 
@@ -769,7 +769,7 @@ def prepare_for_mlir_export(
     if not isinstance(model, torch.fx.GraphModule):
         raise TypeError("Model must be a torch.fx.GraphModule")
 
-    fake_quant_nodes = _collect_fake_quantize_nodes(model)
+    fake_quant_nodes = collect_fake_quantize_nodes(model)
     if not fake_quant_nodes:
         raise ValueError("Model contains no fake quantization nodes to convert")
 

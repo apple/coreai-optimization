@@ -17,7 +17,8 @@ from coreai_opt.config.spec import (
 )
 from coreai_opt.palettization.spec.fake_palettize import _FakePalettizeImplBase
 from coreai_opt.pruning.spec import PruneImplBase as _PruneImplBase
-from coreai_opt.quantization._export_utils import is_module_fake_quant_target
+from coreai_opt.quantization._graph._conv_bn_utils import is_conv_or_conv_transpose_node
+from coreai_opt.quantization._graph._prepare_for_export import collect_fake_quantize_nodes
 from coreai_opt.quantization._graph._utils import resolve_attr
 from coreai_opt.quantization.spec import QuantizationScheme as _QuantizationScheme
 from coreai_opt.quantization.spec.fake_quantize import FakeQuantizeImplBase as _FakeQuantizeImplBase
@@ -118,19 +119,19 @@ def get_graph_weight_compressors(model: torch.fx.GraphModule) -> dict[int, _Fake
     Raises:
         NotImplementedError: If a weight fake-quantizer does not read a weight attribute.
     """
-    modules = dict(model.named_modules(remove_duplicate=False))
     compressors: dict[int, _FakeQuantizeImplBase] = {}
-    for node in model.graph.nodes:
-        if node.op != "call_module":
-            continue
-        fake_quant = modules[str(node.target)]
-        if not is_module_fake_quant_target(fake_quant, _CompressionTargetTensor.WEIGHT):
+    for node, fake_quant in collect_fake_quantize_nodes(model):
+        if fake_quant.quantization_target != _CompressionTargetTensor.WEIGHT:
             continue
         weight_node = node.args[0]
-        # Conv+BN folding scales the weight by the BatchNorm factor before it is
+        # Conv+BN folding scales the conv weight by the BatchNorm factor before it is
         # fake-quantized. The scaled weight has the dense weight's shape. Mirrors the
         # trace in quantization/_graph/_conv_bn_utils.py::_find_conv_weight_node.
-        if weight_node.op == "call_function" and weight_node.target == torch.ops.aten.mul.Tensor:
+        if (
+            weight_node.op == "call_function"
+            and weight_node.target == torch.ops.aten.mul.Tensor
+            and all(is_conv_or_conv_transpose_node(user) for user in node.users)
+        ):
             weight_node = weight_node.args[0]
         if weight_node.op != "get_attr":
             raise NotImplementedError(
