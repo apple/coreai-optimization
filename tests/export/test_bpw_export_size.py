@@ -34,6 +34,8 @@ from . import export_utils
 # Fractional budget for what a serialized artifact carries beyond the weight payload.
 _MAX_COREAI_EXPORT_OVERHEAD = 0.025
 
+_EXECUTION_MODES = ["eager", "graph"]
+
 # GatedMLPModel at this width holds ~3.1M params (12 MiB fp32, 1.5 MiB at int4).
 _MLP_DIM = 1024
 
@@ -54,14 +56,15 @@ def _mlp_input() -> torch.Tensor:
     return torch.rand(1, 4, _MLP_DIM)
 
 
-def _eager_quant_config(
+def _quant_config(
     dtype: torch.dtype,
     qscheme: str,
     granularity: object | None = None,
     scale_dtype: torch.dtype | None = None,
     module_name_configs: dict[str, ModuleQuantizerConfig | None] | None = None,
+    execution_mode: str = "eager",
 ) -> QuantizerConfig:
-    """Build an eager-mode weight-quantization config, per-channel by default."""
+    """Build a weight-quantization config, per-channel by default."""
     spec = QuantizationSpec(
         dtype=dtype,
         qscheme=qscheme,
@@ -71,7 +74,7 @@ def _eager_quant_config(
     return QuantizerConfig(
         global_config=ModuleQuantizerConfig(op_state_spec={"weight": spec}, op_input_spec=None),
         module_name_configs=module_name_configs,
-        execution_mode="eager",
+        execution_mode=execution_mode,
     )
 
 
@@ -109,11 +112,15 @@ def _assert_quantized_matches_export(
     granularity: object | None = None,
     scale_dtype: torch.dtype | None = None,
     module_name_configs: dict[str, ModuleQuantizerConfig | None] | None = None,
+    execution_mode: str = "eager",
 ) -> None:
     """Quantize and check the prediction against the export."""
-    quantizer = Quantizer(
-        model, _eager_quant_config(dtype, qscheme, granularity, scale_dtype, module_name_configs)
+    config = _quant_config(
+        dtype, qscheme, granularity, scale_dtype, module_name_configs, execution_mode
     )
+    # Graph mode prepare of a training-mode BatchNorm keeps its in-place
+    # num_batches_tracked update, which convert_pt2e fails to fold on older torch.
+    quantizer = Quantizer(model.eval(), config)
     prepared_model = quantizer.prepare((input_data,))
 
     result = bits_per_weight(prepared_model)
@@ -141,6 +148,7 @@ def _assert_palettized_matches_export(
     _assert_prediction_matches_export(finalized_model, input_data, result)
 
 
+@pytest.mark.parametrize("execution_mode", _EXECUTION_MODES)
 @pytest.mark.parametrize(
     ("dtype", "qscheme"),
     [
@@ -151,10 +159,14 @@ def _assert_palettized_matches_export(
     ],
     ids=["int8_symmetric", "int8_asymmetric", "int4_symmetric", "int4_asymmetric"],
 )
-def test_eager_quant_prediction_matches_export(dtype: torch.dtype, qscheme: str) -> None:
+def test_quant_prediction_matches_export(
+    dtype: torch.dtype, qscheme: str, execution_mode: str
+) -> None:
     """Per-channel weight quantization: predicted deploy size matches the export."""
     # bias=True so the fp32 biases are amortized into the prediction too.
-    _assert_quantized_matches_export(_gated_mlp(bias=True), _mlp_input(), dtype, qscheme)
+    _assert_quantized_matches_export(
+        _gated_mlp(bias=True), _mlp_input(), dtype, qscheme, execution_mode=execution_mode
+    )
 
 
 _PER_BLOCK_32 = PerBlockGranularity(axis=1, block_size=32)
@@ -331,15 +343,24 @@ def test_mnist_dense_prediction_matches_export(
     ],
     ids=["int8", "int4", "fp8_e4m3_per_channel", "fp8_e4m3_per_block"],
 )
+@pytest.mark.parametrize("execution_mode", _EXECUTION_MODES)
 def test_mnist_quant_prediction_matches_export(
     custom_test_mnist_model: nn.Module,
     mnist_example_input: torch.Tensor,
     dtype: torch.dtype,
     granularity: object | None,
+    execution_mode: str,
 ) -> None:
-    """Real conv/BN/linear model, integer and FP8 weights."""
+    """Real conv/BN/linear model, integer and FP8 weights.
+
+    In graph mode the conv weights reach their fake-quantizers through the Conv+BN fold.
+    """
     _assert_quantized_matches_export(
-        custom_test_mnist_model, mnist_example_input, dtype, granularity=granularity
+        custom_test_mnist_model,
+        mnist_example_input,
+        dtype,
+        granularity=granularity,
+        execution_mode=execution_mode,
     )
 
 
@@ -366,10 +387,14 @@ def test_mnist_fp4_linear_only_prediction_matches_export(
     )
 
 
+@pytest.mark.parametrize("execution_mode", _EXECUTION_MODES)
 @pytest.mark.parametrize("persistent", [True, False], ids=["persistent", "non_persistent"])
-def test_buffers_are_accounted_for_in_export(persistent: bool) -> None:
+def test_buffers_are_accounted_for_in_export(persistent: bool, execution_mode: str) -> None:
     """Buffers ship at full precision even when the weights are compressed and
     it reflects in BPW."""
     _assert_quantized_matches_export(
-        _gated_mlp(extra_buffers=True, persistent_buffers=persistent), _mlp_input(), torch.int4
+        _gated_mlp(extra_buffers=True, persistent_buffers=persistent),
+        _mlp_input(),
+        torch.int4,
+        execution_mode=execution_mode,
     )

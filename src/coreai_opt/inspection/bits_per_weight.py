@@ -17,8 +17,8 @@ from ._bpw_utils import (
     ensure_not_pruned as _ensure_not_pruned,
     ensure_single_original as _ensure_single_original,
     ensure_supported_quantization as _ensure_supported_quantization,
-    full_precision_bits as _full_precision_bits,
-    get_weight_compressor as _get_weight_compressor,
+    get_eager_weight_compressor as _get_eager_weight_compressor,
+    get_graph_weight_compressors as _get_graph_weight_compressors,
     named_modules_excluding_compression_machinery as _named_modules_excluding_compression_machinery,
     tensor_storage_bits as _tensor_storage_bits,
 )
@@ -55,32 +55,41 @@ class BitsPerWeightResult:
 def bits_per_weight(model: torch.nn.Module) -> BitsPerWeightResult:
     """Compute the average bits-per-weight of a prepared ``coreai-opt`` model.
 
-    Walks the module tree once. For each parametrized weight, the dense original
-    tensor is counted at its effective compressed cost (eager mode quantization or
-    palettization). Every other directly-owned parameter (biases, norms) and every
-    buffer (BatchNorm running stats, RoPE caches, etc.) are counted at their
-    full-precision dtype cost, regardless of ``persistent=``.
+    Walks the module tree once. Each compressed weight is counted at its effective
+    compressed cost: eager mode quantization or palettization parametrizations, or
+    graph mode weight fake-quantizers. Every other directly-owned parameter (biases,
+    norms) and every buffer (BatchNorm running stats, RoPE caches, etc.) are counted
+    at their full-precision dtype cost, regardless of ``persistent=``.
 
     Args:
-        model (torch.nn.Module): A full-precision, eager-mode quantized, or
-            palettized prepared model.
+        model (torch.nn.Module): A full-precision model, an eager mode quantized or
+            palettized prepared model, or a graph mode quantized prepared model.
 
     Returns:
         BitsPerWeightResult: Overall bpw, per-module breakdown, and the total
         number of bits and weights used to derive them.
 
     Raises:
-        NotImplementedError: If ``model`` is a graph-mode prepared model (a
-            ``torch.fx.GraphModule``) or a ``torch.export.ExportedProgram``, or if it
-            contains a weight compression whose storage cost this utility cannot
-            compute.
+        NotImplementedError: If ``model`` is a ``torch.export.ExportedProgram``, a
+            ``torch.fx.GraphModule`` not returned by ``prepare()`` (for example a
+            finalized one), or if it contains a weight compression whose storage
+            cost this utility cannot compute.
     """
-    if isinstance(model, (torch.fx.GraphModule, torch.export.ExportedProgram)):
+    if isinstance(model, torch.export.ExportedProgram):
         raise NotImplementedError(
-            f"Graph mode prepared models are not supported currently, got {type(model)}. "
-            "Only full-precision, eager-mode quantized, and palettized "
-            "nn.Modules are handled."
+            "bits_per_weight does not support a torch.export.ExportedProgram. Pass the "
+            "nn.Module before export, or the graph mode model returned by prepare()."
         )
+
+    if isinstance(model, torch.fx.GraphModule) and not hasattr(model, _PREPARED_MARKER):
+        raise NotImplementedError(
+            "bits_per_weight only supports graph mode models returned by prepare(). "
+            "Call it before finalize(), or pass the nn.Module before export for a "
+            "full-precision model."
+        )
+    weight_compressors = (
+        _get_graph_weight_compressors(model) if isinstance(model, torch.fx.GraphModule) else {}
+    )
 
     module_bits: dict[str, int] = defaultdict(int)
     module_weights: dict[str, int] = defaultdict(int)
@@ -101,18 +110,21 @@ def bits_per_weight(model: torch.nn.Module) -> BitsPerWeightResult:
                     continue
                 seen_ids.add(id(original))
 
-                compressor = _get_weight_compressor(param_list)
+                compressor = _get_eager_weight_compressor(param_list)
                 _ensure_supported_quantization(compressor, name, tensor_name)
 
                 module_bits[name] += _tensor_storage_bits(original, compressor)
                 module_weights[name] += original.numel()
 
-        # Directly-owned plain parameters: bias, untargeted weights, norms, etc.
-        for param in module.parameters(recurse=False):
+        # Directly-owned plain parameters: graph mode weights, bias, untargeted
+        # weights, norms, etc.
+        for param_name, param in module.named_parameters(recurse=False):
             if id(param) in seen_ids:
                 continue
             seen_ids.add(id(param))
-            module_bits[name] += _full_precision_bits(param)
+            compressor = weight_compressors.get(id(param))
+            _ensure_supported_quantization(compressor, name, param_name)
+            module_bits[name] += _tensor_storage_bits(param, compressor)
             module_weights[name] += param.numel()
 
         # Buffers (BatchNorm running stats, RoPE caches, ...)
@@ -122,7 +134,9 @@ def bits_per_weight(model: torch.nn.Module) -> BitsPerWeightResult:
             if buf_name == _PREPARED_MARKER or id(buf) in seen_ids:
                 continue
             seen_ids.add(id(buf))
-            module_bits[name] += _full_precision_bits(buf)
+            compressor = weight_compressors.get(id(buf))
+            _ensure_supported_quantization(compressor, name, buf_name)
+            module_bits[name] += _tensor_storage_bits(buf, compressor)
             module_weights[name] += buf.numel()
 
     total_bits = sum(module_bits.values())

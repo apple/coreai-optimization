@@ -101,14 +101,14 @@ The returned {class}`~coreai_opt.inspection.BitsPerWeightResult` also exposes `p
 
 The utility supports:
 
-- **Eager-mode integer weight quantization**: any spec-supported integer dtype, any quantization scheme (symmetric or asymmetric), at any granularity.
-- **Eager-mode floating-point weight quantization**: FP8 (`e4m3`, `e5m2`) and FP4 (`e2m1`).
+- **Integer weight quantization** in eager and graph mode: any spec-supported integer dtype, any quantization scheme (symmetric or asymmetric), at any granularity.
+- **Floating-point weight quantization** in eager and graph mode: FP8 (`e4m3`, `e5m2`) and FP4 (`e2m1`).
 - **Palettization** at any spec-supported `n_bits`, including a quantized LUT.
 
 Sub-byte payloads and zero-points are packed at `n_bits` with no padding.
 
 :::{note}
-Sparsity (pruning) and models quantized using graph mode (`ExecutionMode.GRAPH`) are currently not supported.
+Sparsity (pruning) is currently not supported.
 :::
 
 :::{note}
