@@ -88,6 +88,15 @@ def _get_test_specialization_options() -> SpecializationOptions | None:
     raise ValueError(msg)
 
 
+def _ndarray_to_torch(array: NDArray) -> torch.Tensor:
+    """Convert a coreai NDArray to a torch tensor via its public numpy() view."""
+    np_array = array.numpy()
+    if np_array.dtype.name == "bfloat16":
+        # torch.from_numpy rejects ml_dtypes.bfloat16; reinterpret the raw bits.
+        return torch.from_numpy(np_array.view("uint16")).view(torch.bfloat16)
+    return torch.from_numpy(np_array)
+
+
 def assert_coreml_finalize_rejects(finalizer: Any) -> None:
     """Assert ``finalizer.finalize(backend=CoreML)`` rejects an unsupported config.
 
@@ -483,12 +492,7 @@ class MLIRConverter(ModelConverter):
                     inputs={input_name: NDArray(input_data.cpu())},
                 )
 
-                # TODO: replace with coreai's public NDArray torch() conversion
-                # once that API is available.
-                return tuple(
-                    torch.from_dlpack(v._tensor.to_dlpack())  # noqa: SLF001
-                    for v in coreai_outputs.values()
-                )
+                return tuple(_ndarray_to_torch(v) for v in coreai_outputs.values())
 
     def _get_op_counts(
         self,
