@@ -583,20 +583,28 @@ def pack_fp4_to_float4tensor(tensor: torch.Tensor) -> torch.Tensor:
 def validate_fp4_export(
     fake_quant_mod: FakeQuantizeImplBase,
     quantized_data: torch.Tensor | None = None,
-) -> None:
+) -> int | None:
     """Validate that FP4 quantization config is supported for MLIR export.
 
     FP4 export requires weight-only quantization with ``PerBlockGranularity``
-    that resolves to blocks of size 32 along the weight's last axis and no
-    blocking along any other axis (i.e. resolved block sizes
-    ``(1, ..., 1, 32)``). This covers 2D Linear weights, which resolve to
-    ``(1, 32)``, and higher-rank weights such as MoE experts that resolve to
-    ``(1, ..., 1, 32)``.
+    whose resolved per-axis block sizes put blocks of 32 on exactly one axis:
+
+    - the last axis, i.e. ``(1, ..., 1, 32)``. This covers 2D Linear weights
+      (``(1, 32)``) and higher-rank weights such as MoE experts.
+    - the input-channel axis (axis 1) of a Conv2d weight (rank 4), i.e.
+      ``(1, 32, 1, 1)``. Such weights are packed along input channels at
+      export (see :func:`move_fp4_block_axis_last`), because a conv kernel's
+      trailing axes (e.g. 3) are generally odd and cannot be packed two values
+      per byte. Use ``PerBlockGranularity(axis=None, block_size=(1, 32, 1, 1))``.
 
     Args:
         fake_quant_mod (FakeQuantizeImplBase): The fake quantization module to validate.
         quantized_data (torch.Tensor | None): The quantized weight tensor used
             to resolve per-axis block sizes against the actual weight shape.
+
+    Returns:
+        int | None: The axis carrying the blocks of 32 (``quantized_data.ndim - 1``
+        or ``1``), or None if ``quantized_data`` is None.
 
     Raises:
         ValueError: If the FP4 configuration is not supported for export.
@@ -614,14 +622,39 @@ def validate_fp4_export(
         )
 
     if quantized_data is None:
-        return
+        return None
 
+    ndim = quantized_data.ndim
     resolved_block_size = granularity.get_block_size(quantized_data.shape)
-    expected_block_size = (1,) * (quantized_data.ndim - 1) + (_FP4_EXPORT_BLOCK_SIZE,)
-    if resolved_block_size != expected_block_size:
-        raise ValueError(
-            f"FP4 export requires per-axis block sizes {expected_block_size} for a "
-            f"{quantized_data.ndim}D weight (blocks of {_FP4_EXPORT_BLOCK_SIZE} along "
-            f"the last axis, no blocking elsewhere). Got resolved block sizes "
-            f"{resolved_block_size} from granularity={granularity!r}."
-        )
+    last_axis_blocks = (1,) * (ndim - 1) + (_FP4_EXPORT_BLOCK_SIZE,)
+    if resolved_block_size == last_axis_blocks:
+        return ndim - 1
+    expected = str(last_axis_blocks)
+    if ndim == 4:
+        in_channel_blocks = (1, _FP4_EXPORT_BLOCK_SIZE, 1, 1)
+        if resolved_block_size == in_channel_blocks:
+            return 1
+        expected += f" or {in_channel_blocks}"
+    raise ValueError(
+        f"FP4 export requires per-axis block sizes {expected} for a "
+        f"{ndim}D weight (blocks of {_FP4_EXPORT_BLOCK_SIZE} along the last axis or, for "
+        f"4D conv weights, along the input-channel axis, no blocking elsewhere). Got "
+        f"resolved block sizes {resolved_block_size} from granularity={granularity!r}."
+    )
+
+
+def move_fp4_block_axis_last(tensor: torch.Tensor) -> torch.Tensor:
+    """Move axis 1 to the last position (``[O, I, *K]`` -> ``[O, *K, I]``).
+
+    Args:
+        tensor (torch.Tensor): A weight or scale tensor of rank >= 3.
+
+    Returns:
+        torch.Tensor: The contiguous permuted tensor.
+    """
+    return tensor.permute(0, *range(2, tensor.ndim), 1).contiguous()
+
+
+def fp4_block_axis_last_inverse_perm(ndim: int) -> list[int]:
+    """Return the permutation undoing :func:`move_fp4_block_axis_last`."""
+    return [0, ndim - 1, *range(1, ndim - 1)]

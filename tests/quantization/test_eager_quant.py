@@ -3440,8 +3440,9 @@ class TestFP4MLIRExportValidation:
                 torch.randn(1, 32, 5, 5),
                 PerBlockGranularity(axis=1, block_size=32),
                 False,
-                r"FP4 export requires per-axis block sizes \(1, 1, 1, 32\) for a 4D weight",
-                id="conv_layer_rejected",
+                r"FP4 export requires per-axis block sizes \(1, 1, 1, 32\) or \(1, 32, 1, 1\)"
+                r" for a 4D weight",
+                id="conv_layer_kernel_spanning_blocks_rejected",
             ),
         ],
     )
