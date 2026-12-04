@@ -1780,8 +1780,9 @@ class TestFP4MLIRExportValidation:
                 torch.randn(1, 32, 5, 5),
                 PerBlockGranularity(axis=1, block_size=32),
                 False,
-                r"FP4 export requires per-axis block sizes \(1, 1, 1, 32\) for a 4D weight",
-                id="conv_layer_rejected",
+                r"FP4 export requires per-axis block sizes \(1, 1, 1, 32\) or \(1, 32, 1, 1\)"
+                r" for a 4D weight",
+                id="conv_layer_kernel_spanning_blocks_rejected",
             ),
         ],
     )
@@ -1821,6 +1822,47 @@ class TestFP4MLIRExportValidation:
 
         with pytest.raises(RuntimeError, match=error_match):
             quantizer.finalize(backend=ExportBackend.CoreAI)
+
+
+@pytest.mark.requires_coreai
+class TestFP4ConvMLIRExport:
+    """MXFP4 weights on Conv2d layers: blocks of 32 along input channels."""
+
+    @pytest.mark.parametrize(
+        "model, input_shape",
+        [
+            pytest.param(nn.Conv2d(64, 32, 3, padding=1), (1, 64, 8, 8), id="conv2d_3x3"),
+            pytest.param(nn.Conv2d(32, 16, 1), (1, 32, 8, 8), id="conv2d_1x1"),
+        ],
+    )
+    def test_conv_fp4_export_matches_fake_quant(self, model, input_shape):
+        ndim = model.weight.ndim
+        config = QuantizerConfig(
+            global_config=ModuleQuantizerConfig(
+                op_state_spec={
+                    "weight": QuantizationSpec(
+                        dtype="float4_e2m1fn",
+                        qscheme=QuantizationScheme.SYMMETRIC,
+                        granularity=PerBlockGranularity(
+                            axis=None, block_size=(1, 32) + (1,) * (ndim - 2)
+                        ),
+                        scale_dtype="float8_e8m0fnu",
+                    ),
+                },
+                op_input_spec=None,
+                op_output_spec=None,
+            ),
+            execution_mode="graph",
+        )
+        x = torch.randn(*input_shape)
+        quantizer = Quantizer(model.eval(), config)
+        prepared = quantizer.prepare((x,))
+        with torch.no_grad(), quantizer.calibration_mode():
+            expected = prepared(x)
+        finalized = quantizer.finalize(backend=ExportBackend.CoreAI)
+        with torch.no_grad():
+            actual = finalized(x)
+        torch.testing.assert_close(actual, expected)
 
 
 class TestBlockSizeMismatchSkipGraphMode:
