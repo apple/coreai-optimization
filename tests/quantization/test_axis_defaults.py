@@ -33,6 +33,7 @@ from coreai_opt.quantization.spec.granularity import (
     PerTensorGranularity,
     QuantizationGranularity,
 )
+from tests.models.simple import TiedEmbeddingModel
 
 # Block size for PerBlockGranularity tests.  All ops in _SINGLE_OP_PARAMS have
 # weight dims divisible by this value on both axes, and so does _FullPipelineModel.
@@ -479,18 +480,6 @@ class _TiedHead(nn.Module):
         return self.func(x, self.weight)
 
 
-class _TiedEmbeddingModel(nn.Module):
-    """Embedding table reused as the output projection, like a tied LM head."""
-
-    def __init__(self):
-        super().__init__()
-        self.embed = nn.Embedding(16, 8)
-        self.head = _TiedHead(self.embed.weight, F.linear)
-
-    def forward(self, ids):
-        return self.head(self.embed(ids))
-
-
 class _TiedConvModel(nn.Module):
     """Conv1d weight that a second module also consumes through ``F.conv_transpose1d``."""
 
@@ -527,9 +516,9 @@ class TestConsumerDrivenAxis:
         assert _WEIGHT_AXIS_SPECS[nn.Embedding] == _WEIGHT_AXIS_SPECS[nn.Linear]
 
         prepared = Quantizer(
-            _TiedEmbeddingModel(),
+            TiedEmbeddingModel(),
             _make_config(granularity, execution_mode=execution_mode),
-        ).prepare((torch.randint(0, 16, (2, 3)),))
+        ).prepare((torch.randint(0, 256, (1, 8)),))
 
         fqs = _get_weight_fqs(prepared)
         assert fqs
