@@ -42,8 +42,10 @@ from coreai_opt.quantization._export_utils import (
     create_mil_act_quant_seq,
     extract_export_qparams,
     extract_quantization_params,
+    fp4_block_axis_last_inverse_perm,
     get_activation_export_handler,
     get_cache_update_export_handler,
+    move_fp4_block_axis_last,
     pack_fp4_to_float4tensor,
     select_export_qparams_by_formulation,
     validate_activation_export_supported,
@@ -321,8 +323,13 @@ def _process_mlir_weight_quantization(
     zero_point, minval = select_export_qparams_by_formulation(fake_quant_mod, zero_point, minval)
 
     # Convert to export dtypes for MLIR ops
+    fp4_relayout = False
     if is_float4_dtype(fake_quant_mod.dtype):
-        validate_fp4_export(fake_quant_mod, quantized_data)
+        # Conv weights are blocked along input channels, which must be packed last.
+        fp4_relayout = validate_fp4_export(fake_quant_mod, quantized_data)
+        if fp4_relayout:
+            quantized_data = move_fp4_block_axis_last(quantized_data)
+            scale = move_fp4_block_axis_last(scale)
         quantized_data = pack_fp4_to_float4tensor(quantized_data)
     if fake_quant_mod.qparams_calculator.scale_dtype == torch.float8_e8m0fnu:
         scale = scale.to(torch.float8_e8m0fnu)
@@ -358,6 +365,11 @@ def _process_mlir_weight_quantization(
             kwargs["output_dtype"] = _compute_dtype_for_export
 
         new_node = model.graph.call_function(coreai.constexpr_blockwise_shift_scale, args, kwargs)
+        if fp4_relayout:
+            new_node = model.graph.call_function(
+                torch.ops.aten.permute.default,
+                (new_node, fp4_block_axis_last_inverse_perm(dense_weight.ndim)),
+            )
         node.replace_all_uses_with(new_node)
 
     model.graph.erase_node(node)

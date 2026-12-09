@@ -1780,8 +1780,9 @@ class TestFP4MLIRExportValidation:
                 torch.randn(1, 32, 5, 5),
                 PerBlockGranularity(axis=1, block_size=32),
                 False,
-                r"FP4 export requires per-axis block sizes \(1, 1, 1, 32\) for a 4D weight",
-                id="conv_layer_rejected",
+                r"FP4 export requires per-axis block sizes \(1, 1, 1, 32\) or \(1, 32, 1, 1\)"
+                r" for a 4D weight",
+                id="conv_layer_kernel_spanning_blocks_rejected",
             ),
         ],
     )
@@ -1821,6 +1822,80 @@ class TestFP4MLIRExportValidation:
 
         with pytest.raises(RuntimeError, match=error_match):
             quantizer.finalize(backend=ExportBackend.CoreAI)
+
+
+@pytest.mark.requires_coreai
+class TestFP4ConvMLIRExport:
+    """FP4 weights on Conv2d layers: blocks of 32 along input channels."""
+
+    @staticmethod
+    def _fp4_config(block_size):
+        return QuantizerConfig(
+            global_config=ModuleQuantizerConfig(
+                op_state_spec={
+                    "weight": QuantizationSpec(
+                        dtype="float4_e2m1fn",
+                        qscheme=QuantizationScheme.SYMMETRIC,
+                        granularity=PerBlockGranularity(axis=None, block_size=block_size),
+                        scale_dtype="float8_e8m0fnu",
+                    ),
+                },
+                op_input_spec=None,
+                op_output_spec=None,
+            ),
+            execution_mode="graph",
+        )
+
+    @pytest.mark.parametrize(
+        "model, input_shape",
+        [
+            pytest.param(nn.Conv2d(64, 32, 3, padding=1), (1, 64, 8, 8), id="conv2d_3x3"),
+            pytest.param(nn.Conv2d(32, 16, 1), (1, 32, 8, 8), id="conv2d_1x1"),
+        ],
+    )
+    def test_conv_fp4_export_matches_fake_quant(self, model, input_shape):
+        x = torch.randn(*input_shape)
+        quantizer = Quantizer(model.eval(), self._fp4_config((1, 32, 1, 1)))
+        prepared = quantizer.prepare((x,))
+        with torch.no_grad(), quantizer.calibration_mode():
+            expected = prepared(x)
+        finalized = quantizer.finalize(backend=ExportBackend.CoreAI)
+        with torch.no_grad():
+            actual = finalized(x)
+        torch.testing.assert_close(actual, expected)
+
+    @pytest.mark.parametrize(
+        "model, input_shape, block_size, expect_permute",
+        [
+            pytest.param(nn.Linear(64, 32), (1, 64), (1, 32), False, id="linear_no_permute"),
+            pytest.param(
+                nn.Conv2d(64, 32, 3, padding=1), (1, 64, 8, 8), (1, 32, 1, 1), True, id="conv2d"
+            ),
+        ],
+    )
+    def test_fp4_relayout_permutes_in_finalized_graph(
+        self, model, input_shape, block_size, expect_permute
+    ):
+        """Only Conv2d needs a permute restoring [O, I, kH, kW] after dequantization."""
+        x = torch.randn(*input_shape)
+        quantizer = Quantizer(model.eval(), self._fp4_config(block_size))
+        quantizer.prepare((x,))
+        finalized = quantizer.finalize(backend=ExportBackend.CoreAI)
+
+        permutes = [
+            n
+            for n in finalized.graph.nodes
+            if n.op == "call_function" and n.target == torch.ops.aten.permute.default
+        ]
+        if not expect_permute:
+            assert permutes == []
+            return
+
+        assert len(permutes) == 1
+        (permute,) = permutes
+        assert list(permute.args[1]) == [0, 3, 1, 2]
+        assert permute.args[0].target == coreai.constexpr_blockwise_shift_scale
+        assert all("conv" in str(user.target) for user in permute.users)
 
 
 class TestBlockSizeMismatchSkipGraphMode:
