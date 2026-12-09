@@ -583,7 +583,7 @@ def pack_fp4_to_float4tensor(tensor: torch.Tensor) -> torch.Tensor:
 def validate_fp4_export(
     fake_quant_mod: FakeQuantizeImplBase,
     quantized_data: torch.Tensor | None = None,
-) -> int | None:
+) -> bool:
     """Validate that FP4 quantization config is supported for MLIR export.
 
     FP4 export requires weight-only quantization with ``PerBlockGranularity``
@@ -603,8 +603,9 @@ def validate_fp4_export(
             to resolve per-axis block sizes against the actual weight shape.
 
     Returns:
-        int | None: The axis carrying the blocks of 32 (``quantized_data.ndim - 1``
-        or ``1``), or None if ``quantized_data`` is None.
+        bool: True if the weight must be relaid out for export (blocks along the
+        input-channel axis of a Conv2d weight), False otherwise, including when
+        ``quantized_data`` is None.
 
     Raises:
         ValueError: If the FP4 configuration is not supported for export.
@@ -622,18 +623,18 @@ def validate_fp4_export(
         )
 
     if quantized_data is None:
-        return None
+        return False
 
     ndim = quantized_data.ndim
     resolved_block_size = granularity.get_block_size(quantized_data.shape)
     last_axis_blocks = (1,) * (ndim - 1) + (_FP4_EXPORT_BLOCK_SIZE,)
     if resolved_block_size == last_axis_blocks:
-        return ndim - 1
+        return False
     expected = str(last_axis_blocks)
     if ndim == 4:
         in_channel_blocks = (1, _FP4_EXPORT_BLOCK_SIZE, 1, 1)
         if resolved_block_size == in_channel_blocks:
-            return 1
+            return True
         expected += f" or {in_channel_blocks}"
     raise ValueError(
         f"FP4 export requires per-axis block sizes {expected} for a "
@@ -658,3 +659,16 @@ def move_fp4_block_axis_last(tensor: torch.Tensor) -> torch.Tensor:
 def fp4_block_axis_last_inverse_perm(ndim: int) -> list[int]:
     """Return the permutation undoing :func:`move_fp4_block_axis_last`."""
     return [0, ndim - 1, *range(1, ndim - 1)]
+
+
+class PermuteModule(nn.Module):
+    """Permute a tensor's axes; used to restore a relaid-out FP4 weight after dequantization."""
+
+    perm: list[int]
+
+    def __init__(self, perm: list[int]) -> None:
+        super().__init__()
+        self.perm = perm
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x.permute(self.perm)

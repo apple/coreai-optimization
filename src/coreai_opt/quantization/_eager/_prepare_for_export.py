@@ -21,9 +21,12 @@ from coreai_opt._utils.torch_utils import (
 )
 from coreai_opt.config.spec import CompressionTargetTensor
 from coreai_opt.quantization._export_utils import (
+    PermuteModule,
     extract_export_qparams,
     extract_quantization_params,
+    fp4_block_axis_last_inverse_perm,
     get_activation_export_handler,
+    move_fp4_block_axis_last,
     pack_fp4_to_float4tensor,
     select_export_qparams_by_formulation,
     validate_activation_export_supported,
@@ -64,8 +67,13 @@ def _add_weight_dequantization_parametrization(
     # module / runtime selects the right dequant path.
     zero_point, minval = select_export_qparams_by_formulation(fake_quant_mod, zero_point, minval)
 
+    fp4_relayout = False
     if is_float4_dtype(fake_quant_mod.dtype):
-        validate_fp4_export(fake_quant_mod, quantized_data)
+        # Conv weights are blocked along input channels, which must be packed last.
+        fp4_relayout = validate_fp4_export(fake_quant_mod, quantized_data)
+        if fp4_relayout:
+            quantized_data = move_fp4_block_axis_last(quantized_data)
+            scale = move_fp4_block_axis_last(scale)
         quantized_data = pack_fp4_to_float4tensor(quantized_data)
     if fake_quant_mod.qparams_calculator.scale_dtype == torch.float8_e8m0fnu:
         output_dtype = _compute_dtype_for_export
@@ -90,6 +98,12 @@ def _add_weight_dequantization_parametrization(
         stem = f"{module_name}.{param_name}" if module_name else param_name
         path = Path(mmap_dir) / f"{stem}.safetensors"
         mmap_module_state_dict(weight_dequant_mod, path)
+
+    if fp4_relayout:
+        # Dequantization yields [O, *K, I]; restore the weight's [O, I, *K] layout.
+        weight_dequant_mod = nn.Sequential(
+            weight_dequant_mod, PermuteModule(fp4_block_axis_last_inverse_perm(dense_weight.ndim))
+        )
 
     module.parametrizations[param_name][fake_quant_idx] = weight_dequant_mod
     clear_parametrization_original(module, param_name)

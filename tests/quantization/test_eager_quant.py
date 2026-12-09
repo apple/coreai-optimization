@@ -28,6 +28,7 @@ from coreai_opt.quantization import (
     QuantizerConfig,
 )
 from coreai_opt.quantization._eager.supported_ops_registry import EagerQuantizerSupportedOpsRegistry
+from coreai_opt.quantization._export_utils import PermuteModule
 from coreai_opt.quantization.config import OpQuantizerConfig
 from coreai_opt.quantization.spec import (
     PerBlockGranularity,
@@ -3482,6 +3483,57 @@ class TestFP4MLIRExportValidation:
 
         with pytest.raises(ValueError, match=error_match):
             quantizer.finalize(backend=ExportBackend.CoreAI)
+
+
+@pytest.mark.requires_coreai
+class TestFP4EagerExport:
+    """Eager-mode FP4 weight export: Conv2d weights are relaid out, Linear weights are not."""
+
+    @staticmethod
+    def _fp4_config(block_size):
+        return QuantizerConfig(
+            global_config=ModuleQuantizerConfig(
+                op_state_spec={
+                    "weight": QuantizationSpec(
+                        dtype="float4_e2m1fn",
+                        qscheme=QuantizationScheme.SYMMETRIC,
+                        granularity=PerBlockGranularity(axis=None, block_size=block_size),
+                        scale_dtype="float8_e8m0fnu",
+                    ),
+                },
+                op_input_spec=None,
+                op_output_spec=None,
+            ),
+            execution_mode="eager",
+        )
+
+    @pytest.mark.parametrize(
+        "model, input_shape, block_size, expect_permute",
+        [
+            pytest.param(nn.Linear(64, 32), (1, 64), (1, 32), False, id="linear"),
+            pytest.param(
+                nn.Conv2d(64, 32, 3, padding=1), (1, 64, 8, 8), (1, 32, 1, 1), True, id="conv2d_3x3"
+            ),
+            pytest.param(nn.Conv2d(32, 16, 1), (1, 32, 8, 8), (1, 32, 1, 1), True, id="conv2d_1x1"),
+        ],
+    )
+    def test_fp4_export_matches_fake_quant(self, model, input_shape, block_size, expect_permute):
+        x = torch.randn(*input_shape)
+        quantizer = Quantizer(model.eval(), self._fp4_config(block_size))
+        prepared = quantizer.prepare((x,))
+        with torch.no_grad(), quantizer.calibration_mode():
+            expected = prepared(x)
+        finalized = quantizer.finalize(backend=ExportBackend.CoreAI)
+        with torch.no_grad():
+            actual = finalized(x)
+        torch.testing.assert_close(actual, expected)
+
+        # Only Conv2d needs a permute restoring [O, I, kH, kW] after dequantization.
+        permutes = [m for m in finalized.modules() if isinstance(m, PermuteModule)]
+        if expect_permute:
+            assert [m.perm for m in permutes] == [[0, 3, 1, 2]]
+        else:
+            assert permutes == []
 
 
 class TestBlockSizeMismatchSkip:
