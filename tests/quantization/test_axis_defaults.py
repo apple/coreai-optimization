@@ -10,6 +10,7 @@ from __future__ import annotations
 import pytest
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 from coreai_opt.config.spec import CompressionTargetTensor
 from coreai_opt.quantization import (
@@ -439,3 +440,143 @@ class TestApplyDefaultsGrouping:
         _apply_defaults(fq_map)
         assert fq_linear.granularity.axis == 0
         assert fq_conv_t.granularity.axis == 0
+
+
+class _PretendConv2dButTransposes(nn.Conv2d):
+    """Conv2d subclass whose forward dispatches to ``F.conv_transpose2d``.
+
+    Resolving by class identity (e.g. an ``nn.Conv2d`` base-class walk) would
+    pick ``nn.Conv2d`` and apply axis=0 (correct for conv2d, wrong for
+    conv_transpose2d). The functional-driven eager pass should observe
+    ``F.conv_transpose2d`` and resolve axis=1, matching graph mode (which sees
+    ``aten.conv_transpose2d``).
+    """
+
+    def forward(self, x):
+        return F.conv_transpose2d(x, self.weight, bias=None)
+
+
+class _FunctionalLinear(nn.Module):
+    """Module outside the axis defaults table that consumes its weight via ``F.linear``."""
+
+    def __init__(self, in_features: int, out_features: int):
+        super().__init__()
+        self.weight = nn.Parameter(torch.randn(out_features, in_features))
+
+    def forward(self, x):
+        return F.linear(x, self.weight)
+
+
+class _TiedHead(nn.Module):
+    """Reuses a weight owned by another module and consumes it through ``func``."""
+
+    def __init__(self, weight: nn.Parameter, func):
+        super().__init__()
+        self.weight = weight
+        self.func = func
+
+    def forward(self, x):
+        return self.func(x, self.weight)
+
+
+class _TiedEmbeddingModel(nn.Module):
+    """Embedding table reused as the output projection, like a tied LM head."""
+
+    def __init__(self):
+        super().__init__()
+        self.embed = nn.Embedding(16, 8)
+        self.head = _TiedHead(self.embed.weight, F.linear)
+
+    def forward(self, ids):
+        return self.head(self.embed(ids))
+
+
+class _TiedConvModel(nn.Module):
+    """Conv1d weight that a second module also consumes through ``F.conv_transpose1d``."""
+
+    def __init__(self):
+        super().__init__()
+        self.conv = nn.Conv1d(4, 4, 3)
+        self.head = _TiedHead(self.conv.weight, F.conv_transpose1d)
+
+    def forward(self, x):
+        return self.head(self.conv(x))
+
+
+class TestConsumerDrivenAxis:
+    """Weight axis defaults follow the function consuming the weight, not the owning module."""
+
+    @pytest.mark.parametrize("execution_mode", ["eager", "graph"])
+    @pytest.mark.parametrize("granularity", _GRANULARITY_NONE_PARAMS)
+    def test_custom_module_calling_f_linear(self, granularity, execution_mode):
+        prepared = Quantizer(
+            _FunctionalLinear(8, 4),
+            _make_config(granularity, execution_mode=execution_mode),
+        ).prepare((torch.randn(2, 8),))
+
+        fqs = _get_weight_fqs(prepared)
+        assert len(fqs) == 1
+        assert fqs[0].granularity.axis == _WEIGHT_AXIS_SPECS[nn.Linear].default_axis_for(
+            granularity
+        )
+
+    @pytest.mark.parametrize("execution_mode", ["eager", "graph"])
+    @pytest.mark.parametrize("granularity", _GRANULARITY_NONE_PARAMS)
+    def test_tied_weight_with_agreeing_consumers(self, granularity, execution_mode):
+        """F.embedding and F.linear share a default, so the tied weight resolves."""
+        assert _WEIGHT_AXIS_SPECS[nn.Embedding] == _WEIGHT_AXIS_SPECS[nn.Linear]
+
+        prepared = Quantizer(
+            _TiedEmbeddingModel(),
+            _make_config(granularity, execution_mode=execution_mode),
+        ).prepare((torch.randint(0, 16, (2, 3)),))
+
+        fqs = _get_weight_fqs(prepared)
+        assert fqs
+        expected_axis = _WEIGHT_AXIS_SPECS[nn.Linear].default_axis_for(granularity)
+        assert all(fq.granularity.axis == expected_axis for fq in fqs)
+
+    @pytest.mark.parametrize("execution_mode", ["eager", "graph"])
+    def test_tied_weight_with_conflicting_consumers_raises(self, execution_mode):
+        """The weight owner is a Conv1d, but F.conv_transpose1d expects the other axis."""
+        config = _make_config(PerChannelGranularity(axis=None), execution_mode=execution_mode)
+        with pytest.raises(ValueError, match="Conflicting default axes"):
+            Quantizer(_TiedConvModel(), config).prepare((torch.randn(1, 4, 8),))
+
+    def test_conv2d_subclass_calling_conv_transpose2d_resolves_to_transpose_axis(self):
+        """Eager axis matches graph axis (=1) when forward dispatches to conv_transpose2d."""
+        # nn.Conv2d(in=4, out=3, k=3) builds weight [3, 4, 3, 3]. F.conv_transpose2d
+        # reads it as [in=3, out=4, k, k], so the input must have 3 channels.
+        x = torch.randn(1, 3, 8, 8)
+
+        eager_prepared = Quantizer(
+            _PretendConv2dButTransposes(4, 3, 3),
+            _make_config(PerChannelGranularity(axis=None), execution_mode="eager"),
+        ).prepare((x,))
+        graph_prepared = Quantizer(
+            _PretendConv2dButTransposes(4, 3, 3),
+            _make_config(PerChannelGranularity(axis=None), execution_mode="graph"),
+        ).prepare((x,))
+
+        eager_fqs = _get_weight_fqs(eager_prepared)
+        graph_fqs = _get_weight_fqs(graph_prepared)
+        assert len(eager_fqs) == 1
+        assert len(graph_fqs) == 1
+        # Per-channel default for ConvTranspose2d is axis 1 (out-channels).
+        expected_axis = _WEIGHT_AXIS_SPECS[nn.ConvTranspose2d].per_channel_axis
+        assert eager_fqs[0].granularity.axis == expected_axis
+        assert graph_fqs[0].granularity.axis == expected_axis
+
+    def test_linear_subclass_without_override_resolves_to_linear_axis(self):
+        """Sanity: subclass that inherits forward from nn.Linear resolves like nn.Linear."""
+
+        class _CustomLinear(nn.Linear):
+            pass
+
+        prepared = Quantizer(
+            _CustomLinear(8, 4),
+            _make_config(PerChannelGranularity(axis=None), execution_mode="eager"),
+        ).prepare((torch.randn(2, 8),))
+        fqs = _get_weight_fqs(prepared)
+        assert len(fqs) == 1
+        assert fqs[0].granularity.axis == _WEIGHT_AXIS_SPECS[nn.Linear].per_channel_axis
