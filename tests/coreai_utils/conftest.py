@@ -10,8 +10,6 @@ pytest.importorskip("coreai")
 import torch
 from torch import nn
 
-from tests.export.export_utils import MLIRConverter
-
 
 class _LinearModel(torch.nn.Module):
     """Toy large linear model for compression testing."""
@@ -41,6 +39,9 @@ def _exported_program(request) -> tuple[torch.export.ExportedProgram, torch.Tens
 
 @pytest.fixture
 def _coreai_program(_exported_program):
+    # Imported here so coreai.runtime loads after the compute unit kind is selected.
+    from tests.export.export_utils import MLIRConverter  # noqa: PLC0415
+
     exported_program, input_tensor, uncompressed_dtype = _exported_program
     coreai_program = MLIRConverter._lower_to_coreai(exported_program)
     return coreai_program, input_tensor, uncompressed_dtype
