@@ -61,7 +61,7 @@ class TorchFunctionEagerHandler:
         # Will be ActivationEagerOptimizationHandler
         self.act_handler: Any | None = None
         # Set by prepare
-        self.state_optimizer_funcs: StateOptimizerFuncMap | None = None
+        self.state_optimizer_funcs: StateOptimizerFuncMap = {}
 
     def prepare(self, model: nn.Module, example_inputs: tuple[Any, ...]) -> nn.Module:
         """
