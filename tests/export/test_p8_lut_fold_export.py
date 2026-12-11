@@ -222,7 +222,10 @@ def test_quantized_lut_export_half_precision_model(model_dtype: torch.dtype) -> 
     )
 
 
-def test_p8_lut_fold_small_values_stay_8bit() -> None:
+@pytest.mark.parametrize(
+    "model_dtype", [torch.float32, torch.float16, torch.bfloat16], ids=["fp32", "fp16", "bf16"]
+)
+def test_p8_lut_fold_small_values_stay_8bit(model_dtype: torch.dtype) -> None:
     """Folded 8-bit values that fit in fewer bits keep their 8-bit zero point."""
 
     def make_layer() -> nn.Module:
@@ -230,7 +233,9 @@ def test_p8_lut_fold_small_values_stay_8bit() -> None:
         nn.init.constant_(layer.weight, -0.05)
         return layer
 
-    model, input_data, prepared_model_output = _palettize(make_layer, (4, 64), 8, torch.uint8)
+    model, input_data, prepared_model_output = _palettize(
+        make_layer, (4, 64), 8, torch.uint8, model_dtype=model_dtype
+    )
 
     export_utils.convert_and_verify(
         finalized_model=model,
