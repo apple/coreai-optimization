@@ -15,6 +15,7 @@ from tests.config.env import (
     COMPUTE_UNIT_KINDS,
     DEFAULT_COMPUTE_UNIT_KIND,
     USE_LOCAL_COREAI_ENV_VAR,
+    USE_OS_COREAI_ENV_VAR,
     apply_thread_defaults,
     get_compute_unit_kind,
     select_compute_unit_kind,
@@ -23,9 +24,14 @@ from tests.config.env import (
 
 @pytest.fixture
 def clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Drop both variables, letting monkeypatch restore the session's values on teardown."""
-    monkeypatch.delenv(COMPUTE_UNIT_KIND_ENV_VAR, raising=False)
-    monkeypatch.delenv(USE_LOCAL_COREAI_ENV_VAR, raising=False)
+    """Drop the variables, letting monkeypatch restore the session's values on teardown.
+
+    Setting each one first makes monkeypatch record it even when unset, so teardown also
+    removes a value the test adds.
+    """
+    for name in (COMPUTE_UNIT_KIND_ENV_VAR, USE_LOCAL_COREAI_ENV_VAR, USE_OS_COREAI_ENV_VAR):
+        monkeypatch.setenv(name, "")
+        monkeypatch.delenv(name)
 
 
 class TestSelectComputeUnitKind:
@@ -48,6 +54,7 @@ class TestSelectComputeUnitKind:
         monkeypatch.setenv(USE_LOCAL_COREAI_ENV_VAR, "1")
         select_compute_unit_kind(kind)
         assert USE_LOCAL_COREAI_ENV_VAR not in os.environ
+        assert os.environ[USE_OS_COREAI_ENV_VAR] == "1"
 
     def test_rejects_an_unknown_kind(self, clean_env) -> None:
         with pytest.raises(ValueError, match="Unknown compute unit kind"):
