@@ -11,6 +11,7 @@ import itertools
 import logging
 import re
 import types
+from collections import defaultdict
 from collections.abc import Callable, Generator, Mapping
 from typing import Any, Literal, NamedTuple
 
@@ -69,6 +70,10 @@ class StateParametrizationInfo(NamedTuple):
     module: torch.nn.Module
     state_name: str
     optimizer: torch.nn.Module
+
+
+# Every function observed consuming the state tensor(s) compressed by each simulator.
+StateOptimizerFuncMap = dict[CompressionSimulatorBase, set[Callable]]
 
 
 class ScopedEagerOptimizationModeBase(TorchFunctionMode, abc.ABC):
@@ -186,6 +191,7 @@ class RegisterEagerOptimizationMode(ScopedEagerOptimizationModeBase):
             module_components_dict=module_components_dict,
             module_priority_dict=module_priority_dict,
         )
+        self.state_funcs: defaultdict[torch.Tensor, set[Callable]] = defaultdict(set)
         self.module_boundary_tracker = ModuleBoundaryTracker()
         self.preregistration_tracker = PreregistrationTracker()
         # Set default value to True for
@@ -540,6 +546,19 @@ class RegisterEagerOptimizationMode(ScopedEagerOptimizationModeBase):
                 unsafe=True,
             )
 
+    def get_state_optimizer_funcs(self) -> StateOptimizerFuncMap:
+        """Return the functions observed consuming the states of each resolved optimizer.
+
+        Lets passes such as weight-axis defaults resolve from the consuming function
+        (e.g. ``F.linear``) rather than from the type of the module owning the state.
+        """
+        state_optimizer_funcs: StateOptimizerFuncMap = defaultdict(set)
+        for state, funcs in self.state_funcs.items():
+            optimizer = self.state_resolver.get_optimizer(state)
+            if optimizer is not None:
+                state_optimizer_funcs[optimizer] |= funcs
+        return state_optimizer_funcs
+
     def _preregister_input_and_state_optimization(
         self,
         func: Callable,
@@ -570,6 +589,9 @@ class RegisterEagerOptimizationMode(ScopedEagerOptimizationModeBase):
                 continue
 
             if self.state_resolver.is_state_tensor(tensor):
+                # Record before resolving, since the resolver skips visits from
+                # lower-priority modules but every consumer matters for defaults.
+                self.state_funcs[tensor].add(func)
                 self.state_resolver.resolve(
                     func,
                     tensor,

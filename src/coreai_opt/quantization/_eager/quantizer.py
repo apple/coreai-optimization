@@ -26,6 +26,7 @@ from coreai_opt._utils.eager_utils import EagerCompressionComponentBuilderMixin
 from coreai_opt._utils.insertion.torch_function import (
     TorchFunctionEagerHandler,
 )
+from coreai_opt._utils.insertion.torch_function.modes import StateOptimizerFuncMap
 from coreai_opt._utils.spec_utils import PartialConstructor
 from coreai_opt._utils.torch_utils import (
     fold_compression_parametrizations,
@@ -215,7 +216,7 @@ class EagerQuantizer(_BaseQuantizer, EagerCompressionComponentBuilderMixin):
         ):
             self._model = self._handler.prepare(self._model, example_inputs=example_inputs)
 
-            self._postprocess_prepared_model(self._model)
+            self._postprocess_prepared_model(self._model, self._handler.state_optimizer_funcs)
 
             self._model.apply(enable_observer)
             self._model.apply(disable_fake_quant)
@@ -237,13 +238,18 @@ class EagerQuantizer(_BaseQuantizer, EagerCompressionComponentBuilderMixin):
         return self._model
 
     @staticmethod
-    def _postprocess_prepared_model(model: nn.Module) -> None:
+    def _postprocess_prepared_model(
+        model: nn.Module,
+        state_optimizer_funcs: StateOptimizerFuncMap,
+    ) -> None:
         """Apply post-processing fixes after eager prepare.
 
         Args:
             model (nn.Module): The model after eager prepare().
+            state_optimizer_funcs (StateOptimizerFuncMap): Functions observed consuming
+                the state tensor of each optimizer, used to resolve weight-axis defaults.
         """
-        _apply_weight_axis_defaults(model)
+        _apply_weight_axis_defaults(state_optimizer_funcs)
         validate_activation_axes(model)
 
     def finalize(

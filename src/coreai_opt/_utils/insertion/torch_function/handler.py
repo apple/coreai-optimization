@@ -19,6 +19,7 @@ from .base_supported_ops_registry import BaseSupportedOpsRegistry
 from .modes import (
     ActivationEagerOptimizationHandler,
     RegisterEagerOptimizationMode,
+    StateOptimizerFuncMap,
 )
 from .types import ModuleCompressionComponents
 
@@ -59,6 +60,8 @@ class TorchFunctionEagerHandler:
         self.optimization_type_name = optimization_type_name
         # Will be ActivationEagerOptimizationHandler
         self.act_handler: Any | None = None
+        # Set by prepare
+        self.state_optimizer_funcs: StateOptimizerFuncMap = {}
 
     def prepare(self, model: nn.Module, example_inputs: tuple[Any, ...]) -> nn.Module:
         """
@@ -84,6 +87,7 @@ class TorchFunctionEagerHandler:
         # seen again later in the forward pass.
         register_optimization_mode.register_all_activations()
         register_optimization_mode.register_all_states()
+        self.state_optimizer_funcs = register_optimization_mode.get_state_optimizer_funcs()
 
         _record_tensor_fqns(model)
 

@@ -9,12 +9,13 @@ from __future__ import annotations
 
 import logging
 import re
-from collections.abc import Generator, Iterable, Mapping
+from collections.abc import Callable, Generator, Iterable, Mapping
 from contextlib import contextmanager, nullcontext
 from os import PathLike
 from typing import Any, Final, NamedTuple
 
 import torch
+import torch.nn.functional as F
 import torch.nn.utils.parametrize as P
 
 from coreai_opt._utils.version_utils import version_ge
@@ -48,6 +49,19 @@ ATEN_OP_TO_MODULE_TYPE: dict[torch._ops.OpOverload, type[torch.nn.Module]] = {
     torch.ops.aten.conv_transpose3d.input: torch.nn.ConvTranspose3d,
     torch.ops.aten.linear.default: torch.nn.Linear,
     torch.ops.aten.embedding.default: torch.nn.Embedding,
+}
+
+# Eager-mode counterpart of ``ATEN_OP_TO_MODULE_TYPE``, keyed by the functions
+# ``__torch_function__`` intercepts.
+F_FUNC_TO_MODULE_TYPE: dict[Callable, type[torch.nn.Module]] = {
+    F.conv1d: torch.nn.Conv1d,
+    F.conv2d: torch.nn.Conv2d,
+    F.conv3d: torch.nn.Conv3d,
+    F.conv_transpose1d: torch.nn.ConvTranspose1d,
+    F.conv_transpose2d: torch.nn.ConvTranspose2d,
+    F.conv_transpose3d: torch.nn.ConvTranspose3d,
+    F.linear: torch.nn.Linear,
+    F.embedding: torch.nn.Embedding,
 }
 
 
