@@ -40,12 +40,30 @@ class TestSelectComputeUnitKind:
     def test_interpreter_pins_the_bundled_runtime(self, clean_env) -> None:
         select_compute_unit_kind("interpreter")
         assert os.environ[USE_LOCAL_COREAI_ENV_VAR] == "1"
+        assert USE_OS_COREAI_ENV_VAR not in os.environ
 
-    def test_interpreter_defers_to_an_explicit_setting(self, clean_env, monkeypatch) -> None:
-        """An explicit USE_LOCAL_COREAI=0 must survive, so the override still works."""
-        monkeypatch.setenv(USE_LOCAL_COREAI_ENV_VAR, "0")
+    def test_interpreter_keeps_an_explicit_on(self, clean_env, monkeypatch) -> None:
+        monkeypatch.setenv(USE_LOCAL_COREAI_ENV_VAR, "1")
         select_compute_unit_kind("interpreter")
-        assert os.environ[USE_LOCAL_COREAI_ENV_VAR] == "0"
+        assert os.environ[USE_LOCAL_COREAI_ENV_VAR] == "1"
+        assert USE_OS_COREAI_ENV_VAR not in os.environ
+
+    @pytest.mark.parametrize("value", ["0", "", " 0 "])
+    def test_interpreter_turns_an_explicit_off_into_the_os_runtime(
+        self, clean_env, monkeypatch, value: str
+    ) -> None:
+        """coreai.runtime reads USE_LOCAL_COREAI=0 as set, so it must not reach the runtime."""
+        monkeypatch.setenv(USE_LOCAL_COREAI_ENV_VAR, value)
+        select_compute_unit_kind("interpreter")
+        assert USE_LOCAL_COREAI_ENV_VAR not in os.environ
+        assert os.environ[USE_OS_COREAI_ENV_VAR] == "1"
+
+    def test_interpreter_defers_to_the_os_runtime(self, clean_env, monkeypatch) -> None:
+        """The runtime ignores both variables when both are set, so don't add the default."""
+        monkeypatch.setenv(USE_OS_COREAI_ENV_VAR, "1")
+        select_compute_unit_kind("interpreter")
+        assert USE_LOCAL_COREAI_ENV_VAR not in os.environ
+        assert os.environ[USE_OS_COREAI_ENV_VAR] == "1"
 
     @pytest.mark.parametrize("kind", ["cpu", "gpu", "neural_engine"])
     def test_real_compute_units_drop_the_bundled_runtime(
