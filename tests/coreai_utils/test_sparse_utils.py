@@ -78,6 +78,22 @@ class TestCompressByMagnitude:
         result = _compress_by_magnitude(val, target_sparsity=0.5)
         np.testing.assert_array_equal(result.nonzero_data, [10.0, 20.0])
 
+    def test_tied_magnitudes_prune_exact_count_deterministically(self) -> None:
+        """Ties at the cutoff do not increase the requested sparsity."""
+        val = np.ones(8, dtype=np.float32)
+
+        result = _compress_by_magnitude(val, target_sparsity=0.5)
+
+        np.testing.assert_array_equal(result.mask, [0, 0, 0, 0, 1, 1, 1, 1])
+
+    def test_tied_block_magnitudes_keep_complete_blocks(self) -> None:
+        """Ties in block scores prune whole blocks at the closest target count."""
+        val = np.ones((4, 2), dtype=np.float32)
+
+        result = _compress_by_magnitude(val, target_sparsity=0.5, block_size=2, dim=0)
+
+        np.testing.assert_array_equal(result.mask, [[0, 0], [0, 0], [1, 1], [1, 1]])
+
     def test_returns_sparse_params(self) -> None:
         val = np.ones((4, 4))
         result = _compress_by_magnitude(val, target_sparsity=0.25)
