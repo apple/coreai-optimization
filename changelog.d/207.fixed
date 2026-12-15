@@ -1,0 +1,1 @@
+Magnitude sparsification now breaks tied-magnitude ties deterministically instead of pruning every value at the percentile cutoff. Block sparsity keeps complete blocks and selects the closest achievable sparsity target.
