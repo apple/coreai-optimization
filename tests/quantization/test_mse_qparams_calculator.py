@@ -284,13 +284,13 @@ def test_swapped_blocks_are_refit(fit_calls):
 def test_swapped_single_element_blocks_are_refit(fit_calls):
     calc = _calc(_spec(granularity=PerChannelGranularity(axis=0)))
     w = torch.arange(16, dtype=torch.float32).reshape(16, 1)
-    first_minval = calc(w)[2].clone()
+    first_scale = calc(w)[0].clone()
     swapped = w.clone()
     swapped[0], swapped[1] = w[1].clone(), w[0].clone()
-    second_minval = calc(swapped)[2]
+    second_scale = calc(swapped)[0]
     assert len(fit_calls) == 2
-    assert torch.equal(second_minval[0], first_minval[1])
-    assert torch.equal(second_minval[1], first_minval[0])
+    assert torch.equal(second_scale[0], first_scale[1])
+    assert torch.equal(second_scale[1], first_scale[0])
 
 
 def test_qformulation_is_required():
