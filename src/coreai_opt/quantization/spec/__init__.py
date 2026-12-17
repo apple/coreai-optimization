@@ -19,6 +19,7 @@ from .qparams_calculator import (
     DynamicQParamsCalculator,
     GlobalMinMaxQParamsCalculator,
     MovingAverageQParamsCalculator,
+    MSEQParamsCalculator,
     QParamsCalculatorBase,
     RunningRangeMixin,
     StatefulQParamsCalculatorBase,
@@ -36,6 +37,7 @@ from .spec import (
 __all__ = [
     "DynamicQParamsCalculator",
     "GlobalMinMaxQParamsCalculator",
+    "MSEQParamsCalculator",
     "MinMaxRangeCalculator",
     "MovingAverageQParamsCalculator",
     "PerBlockGranularity",

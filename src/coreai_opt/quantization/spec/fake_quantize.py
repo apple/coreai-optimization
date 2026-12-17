@@ -58,6 +58,7 @@ class FakeQuantizeImplBase(CompressionSimulatorBase, FakeQuantizeBase):
     ):
         super().__init__()
         self.dtype = dtype
+        # TODO: also held by MSEQParamsCalculator; derive both from one shared object.
         self.qformulation = qformulation
         self._granularity = granularity
         self.target_dtype = target_dtype
