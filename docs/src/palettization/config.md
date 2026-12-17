@@ -353,7 +353,7 @@ Each {class}`~coreai_opt.palettization.spec.PalettizationSpec` carries a `traini
 
 `DKMTrainingSpec` exposes the following settings:
 
-- `tau`: Softmax temperature for the soft centroid assignment (default `1e-4`). Smaller values sharpen toward hard k-means; larger values soften it. The loss-minimizing `tau` is model-dependent — **smaller models and lower bit-widths tend to prefer a larger `tau`**. A good starting point is `1e-5` for LLMs and the default `1e-4` for smaller models.
+- `tau`: Softmax temperature for the soft centroid assignment (default `1e-4`). Smaller values sharpen toward hard k-means; larger values soften it. The right `tau` depends on the model and palettization config — **smaller models and lower bit-widths tend to prefer a larger `tau`**, while LLMs often need `1e-5` (or `1e-6`–`3e-6` for scalar palettization). See [Tuning `tau`](overview.md#tuning-tau) for how to choose it.
 - `kmeans_max_iter`: Number of soft-assignment EM iterations per DKM training forward pass (default `3`).
 - `enforce_zero`: If `True`, pins the centroid nearest the origin to exactly zero (default `False`). Useful for joint pruning and palettization.
 - `zero_threshold`: Numerical-stability floor applied to the softmax assignment weights and per-centroid mass at small `tau` (default `1e-7`).
