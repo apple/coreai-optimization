@@ -238,3 +238,17 @@ finalized_model = palettizer.finalize(...)
 DKM works with `PATSchedule` as well. A schedule decides when a module's palettizer becomes active, while the training strategy decides what that palettizer's forward pass does once it is. For example, you can leave DKM modules unpalettized for the first few hundred steps and then turn on soft-assignment training. To do this, set `pat_schedule` on the module config and call `palettizer.step()` in the training loop as described in [Using PATSchedule](#using-patschedule). Unlike with the default strategy, a DKM weight keeps updating after its palettizer is enabled, because gradients flow through the soft assignment.
 
 As `training_strategy_spec` is part of `PalettizationSpec`, which in turn can be configured on a per-op or module basis in `KMeansPalettizerConfig`, users may choose to enable DKM for a subset of palettized weights in the model while leaving another portion of palettized weights using non-DKM `Vanilla K-means`.
+
+### Tuning `tau`
+
+The softmax temperature `tau` on `DKMTrainingSpec` is one of the most important hyperparameters for DKM fine-tuning. Its effective range depends on the model, weight scale, and palettization configuration (such as bit-width and scalar vs. vector clustering), and the default (`1e-4`) can be too large for LLMs — particularly for scalar palettization.
+
+- **If `tau` is too large:** Soft assignments interpolate heavily across centroids, so the soft weights used during training diverge from the hard-assigned weights used at evaluation and deployment. In addition, each training forward updates the centroids toward a `tau`-dependent soft EM fixed point; at large `tau`, this centroid drift pulls the codebook away from a good hard-assignment solution and can degrade or collapse the hard model even when the soft training loss looks healthy.
+- **If `tau` is too small:** Soft assignments collapse toward a hard argmin, causing gradients to vanish for most weights and spike for the few weights near cluster boundaries, which slows or destabilizes optimization.
+
+**How to choose `tau`:** Pick the **largest `tau` for which the soft DKM training loss stays roughly matched in magnitude to the hard-assigned evaluation loss** as training progresses.
+
+In practice, when fine-tuning with knowledge distillation (e.g., KL divergence against the uncompressed model), run short probes or log periodic hard-mode evaluations (outside `palettizer.training_mode()`, or with the model in `eval()` mode) alongside the soft training loss:
+
+- If the soft training loss is noticeably lower than the hard evaluation loss, or if the hard loss drifts upward while the soft loss decreases, `tau` is too large — reduce it (for example, by 3x–10x).
+- Once soft and hard losses track each other in magnitude across training steps, prefer the largest `tau` in that regime so gradients remain smooth and well-conditioned.
