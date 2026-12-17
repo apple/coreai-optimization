@@ -17,6 +17,7 @@ from .fake_quantize import FakeQuantizeImplBase
 from .qparams_calculator import (
     DynamicQParamsCalculator,
     MovingAverageQParamsCalculator,
+    MSEQParamsCalculator,
     QParamsCalculatorBase,
     StaticQParamsCalculator,
     _DefaultQParamsCalculator,
@@ -116,6 +117,9 @@ class QuantizationComponentFactory(CompressionComponentFactoryBase):
             "float_range": spec.float_range,
             "scale_dtype": spec.scale_dtype,
         }
+        # TODO: remove this special case once qformulation is shared through one object.
+        if issubclass(qparam_calculator_cls, MSEQParamsCalculator):
+            common_args["qformulation"] = spec.qformulation
 
         # Automatically detect and include any extra arguments
         extra_args = spec.get_extra_args()
