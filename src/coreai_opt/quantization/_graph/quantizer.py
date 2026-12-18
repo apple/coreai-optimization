@@ -109,19 +109,19 @@ from ._utils import (
 logger = logging.getLogger(__name__)
 
 
+def _matches_cache(pattern: str, node: torch.fx.Node) -> bool:
+    return any(re.fullmatch(pattern, n.name) for n in node.all_input_nodes)
+
+
 def _kv_cache_config_for(
-    node: torch.fx.Node, configs: list[KVCacheQuantConfig]
+    node: torch.fx.Node, configs: dict[str, KVCacheQuantConfig]
 ) -> KVCacheQuantConfig | None:
-    """The one config in ``configs`` that applies to the cache op ``node``, if any."""
-    names = [n.name for n in node.all_input_nodes]
-    matched = [
-        kc
-        for kc in configs
-        if kc.cache_name is None or any(re.fullmatch(kc.cache_name, name) for name in names)
-    ]
+    """The config for the cache op ``node``: the one whose cache-name key matches it, else
+    the ``"*"`` fallback, if any."""
+    matched = [kc for name, kc in configs.items() if name != "*" and _matches_cache(name, node)]
     if len(matched) > 1:
         raise ValueError(f"Cache op {node.name!r} matches several kv_cache_quant_configs.")
-    return matched[0] if matched else None
+    return matched[0] if matched else configs.get("*")
 
 
 def _record_tensor_fqns_graph(model: torch.fx.GraphModule) -> None:
@@ -212,7 +212,7 @@ class _AnnotationHandler(TorchPT2EQuantizer):
         module_name_to_state_names_map: Mapping[str, Mapping[str, list[str]]],
         canonical_to_aliases: dict[str, list[str]],
         extra_patterns: list[type] | None = None,
-        kv_cache_quant_configs: dict[str, list[KVCacheQuantConfig]] | None = None,
+        kv_cache_quant_configs: dict[str, dict[str, KVCacheQuantConfig]] | None = None,
     ):
         """
         Initialize the annotation handler.
@@ -400,7 +400,7 @@ class _AnnotationHandler(TorchPT2EQuantizer):
             if node.op != "call_function":
                 continue
             op_type = get_node_type(node, warn_on_failure=False)
-            kc = _kv_cache_config_for(node, self._kv_cache_quant_configs.get(op_type, []))
+            kc = _kv_cache_config_for(node, self._kv_cache_quant_configs.get(op_type, {}))
             if kc is None:
                 continue
             ann_config = AnnotationConfig.from_quantizer_config(kc.op_quantizer_config)
@@ -942,7 +942,7 @@ class GraphQuantizer(_BaseQuantizer):
           inputs), so no observer is inserted on the cache op's input edge and
           the failure would surface much later in the finalize-side rewrite.
         """
-        for op, configs in self._config.kv_cache_config_lists().items():
+        for op, configs in self._config.kv_cache_configs_by_cache().items():
             ops = [
                 n
                 for n in exported_model.graph.nodes
@@ -952,13 +952,13 @@ class GraphQuantizer(_BaseQuantizer):
                 raise ValueError(
                     f"kv_cache_quant_configs key {op!r} matches no ops in the prepared graph."
                 )
-            matched = {node: _kv_cache_config_for(node, configs) for node in ops}
-            for kc in configs:
-                if kc not in matched.values():
+            for name in configs:
+                if name != "*" and not any(_matches_cache(name, node) for node in ops):
                     raise ValueError(
-                        f"kv_cache_quant_configs[{op!r}] cache_name {kc.cache_name!r} matches "
-                        "no cache in the prepared graph."
+                        f"kv_cache_quant_configs[{op!r}] cache name {name!r} matches no cache "
+                        "in the prepared graph."
                     )
+            matched = {node: _kv_cache_config_for(node, configs) for node in ops}
             unselected = [node.name for node, kc in matched.items() if kc is None]
             if unselected:
                 raise ValueError(
@@ -1071,7 +1071,7 @@ class GraphQuantizer(_BaseQuantizer):
             module_name_to_state_names_map,
             canonical_to_aliases,
             extra_patterns=extra_patterns,
-            kv_cache_quant_configs=self._config.kv_cache_config_lists(),
+            kv_cache_quant_configs=self._config.kv_cache_configs_by_cache(),
         )
 
         # Collect user specified attributes that should be preserved
@@ -1249,11 +1249,11 @@ class GraphQuantizer(_BaseQuantizer):
                 finalized_model = prepare_for_mlir_export(finalized_model, mmap_dir=mmap_dir)
                 # Relocate each cache-update op's input dq to its output edge so
                 # the cache state stays in the quantized dtype.
-                for op, configs in self._config.kv_cache_config_lists().items():
+                for op, configs in self._config.kv_cache_configs_by_cache().items():
                     finalized_model = _move_cache_dequant_to_output(
                         finalized_model,
                         op_type=op,
-                        quant_input_idx=configs[0].quant_input_idx,
+                        quant_input_idx=next(iter(configs.values())).quant_input_idx,
                     )
 
             case _:

@@ -158,7 +158,7 @@ def _make_act_spec(dtype, qscheme: str = "symmetric") -> QuantizationSpec:
     )
 
 
-def _default_cache_config(spec, cache_name: str | None = None) -> KVCacheQuantConfig:
+def _default_cache_config(spec) -> KVCacheQuantConfig:
     """Cache config with ``op_input_spec={1: spec}`` and both other specs None."""
     return KVCacheQuantConfig(
         op_quantizer_config=OpQuantizerConfig(
@@ -166,7 +166,6 @@ def _default_cache_config(spec, cache_name: str | None = None) -> KVCacheQuantCo
             op_output_spec=None,
             op_state_spec=None,
         ),
-        cache_name=cache_name,
     )
 
 
@@ -621,10 +620,13 @@ _PER_CACHE_SPECS = {
 }
 
 
-def _per_cache_quantizer(cache_names: dict[str, str]) -> Quantizer:
-    configs = [_default_cache_config(_PER_CACHE_SPECS[c], name) for c, name in cache_names.items()]
-    config = _build_quantizer_config(kv_cache_quant_configs={"key_cache_update": configs})
-    return Quantizer(_OneOpKVCacheModel().eval(), config)
+def _per_cache_config(specs_by_name: dict[str, str]) -> QuantizerConfig:
+    """Maps each cache-name key to the config of ``_PER_CACHE_SPECS[cache]``."""
+    configs = {
+        name: _default_cache_config(_PER_CACHE_SPECS[cache])
+        for name, cache in specs_by_name.items()
+    }
+    return _build_quantizer_config(kv_cache_quant_configs={"key_cache_update": configs})
 
 
 def _cache_ops_by_cache(graph_module) -> dict[str, torch.fx.Node]:
@@ -635,51 +637,54 @@ def _cache_ops_by_cache(graph_module) -> dict[str, torch.fx.Node]:
     }
 
 
+def _prepare_one_op(config: QuantizerConfig) -> tuple[Quantizer, torch.fx.GraphModule]:
+    quantizer = Quantizer(_OneOpKVCacheModel().eval(), config)
+    return quantizer, quantizer.prepare(_kv_cache_attention_example_inputs())
+
+
 class TestPerCacheConfigs:
-    """Several configs for one cache op, each selecting its caches by ``cache_name``."""
+    """One cache op mapped to a dict of cache-name keys, with ``"*"`` as the fallback."""
 
-    _BY_NAME = {"k_cache": "k_cache", "v_cache": "v_cache"}
-
-    def test_each_cache_gets_its_config(self):
-        prepared = _per_cache_quantizer(self._BY_NAME).prepare(_kv_cache_attention_example_inputs())
+    @pytest.mark.parametrize(
+        "specs_by_name",
+        [{"k_cache": "k_cache", "v_cache": "v_cache"}, {"k_cache": "k_cache", "*": "v_cache"}],
+        ids=["both_named", "fallback"],
+    )
+    def test_each_cache_gets_its_config(self, specs_by_name):
+        _, prepared = _prepare_one_op(_per_cache_config(specs_by_name))
         for cache, op in _cache_ops_by_cache(prepared).items():
             observer = prepared.get_submodule(str(op.all_input_nodes[1].target))
             assert observer.dtype == _PER_CACHE_SPECS[cache].dtype
 
-    def test_unnamed_config_quantizes_every_cache(self):
+    def test_lone_config_quantizes_every_cache(self):
         spec = _PER_CACHE_SPECS["k_cache"]
         config = _build_quantizer_config(
             kv_cache_quant_configs={"key_cache_update": _default_cache_config(spec)}
         )
-        prepared = Quantizer(_OneOpKVCacheModel().eval(), config).prepare(
-            _kv_cache_attention_example_inputs()
-        )
+        _, prepared = _prepare_one_op(config)
         for op in _cache_ops_by_cache(prepared).values():
             assert prepared.get_submodule(str(op.all_input_nodes[1].target)).dtype == spec.dtype
 
     @pytest.mark.requires_coreai
     def test_finalize_retypes_each_cache(self):
-        quantizer = _per_cache_quantizer(self._BY_NAME)
-        quantizer.prepare(_kv_cache_attention_example_inputs())
+        quantizer, _ = _prepare_one_op(_per_cache_config({"k_cache": "k_cache", "*": "v_cache"}))
         finalized = quantizer.finalize(backend=ExportBackend.CoreAI)
         for cache, op in _cache_ops_by_cache(finalized).items():
             assert op.all_input_nodes[0].meta["val"].dtype == _PER_CACHE_SPECS[cache].dtype
             assert [u.target for u in op.users] == [torch.ops.coreai.dequantize]
 
     @pytest.mark.parametrize(
-        ("cache_names", "match"),
+        ("specs_by_name", "match"),
         [
-            ({"k_cache": "k_cache", "v_cache": ".*_cache"}, "matches several"),
-            ({"k_cache": "k_cache", "v_cache": "w_cache"}, "matches no cache"),
-            ({"k_cache": None, "v_cache": "v_cache"}, "matches several"),
-            ({"k_cache": None, "v_cache": None}, "matches several"),
-            ({"k_cache": "k_.*"}, "selects no config"),
+            ({"k_cache": "k_cache", ".*_cache": "v_cache"}, "matches several"),
+            ({"k_cache": "k_cache", "w_cache": "v_cache"}, "matches no cache"),
+            ({"k_.*": "k_cache"}, "selects no config"),
         ],
-        ids=["overlapping", "unmatched", "unnamed_beside_named", "both_unnamed", "unselected"],
+        ids=["overlapping", "unmatched", "unselected"],
     )
-    def test_prepare_rejects_bad_cache_names(self, cache_names, match):
+    def test_prepare_rejects_bad_cache_names(self, specs_by_name, match):
         with pytest.raises(ValueError, match=match):
-            _per_cache_quantizer(cache_names).prepare(_kv_cache_attention_example_inputs())
+            _prepare_one_op(_per_cache_config(specs_by_name))
 
     def test_configs_must_quantize_the_same_input(self):
         other_input = KVCacheQuantConfig(
@@ -688,11 +693,16 @@ class TestPerCacheConfigs:
                 op_output_spec=None,
                 op_state_spec=None,
             ),
-            cache_name="v_cache",
         )
-        configs = [_default_cache_config(_PER_CACHE_SPECS["k_cache"], "k_cache"), other_input]
+        configs = {"k_cache": _default_cache_config(_PER_CACHE_SPECS["k_cache"]), "*": other_input}
         with pytest.raises(ValidationError, match="same input"):
             _build_quantizer_config(kv_cache_quant_configs={"key_cache_update": configs})
+
+    def test_dict_round_trip(self):
+        config = _per_cache_config({"k_cache": "k_cache", "*": "v_cache"})
+        restored = QuantizerConfig.from_dict(config.to_dict())
+        assert restored == config
+        assert restored.kv_cache_configs_by_cache() == config.kv_cache_configs_by_cache()
 
 
 class _SharedKVCacheModel(nn.Module):

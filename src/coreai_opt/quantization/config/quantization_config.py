@@ -488,8 +488,6 @@ class KVCacheQuantConfig(BaseModel):
             ``op_output_spec`` and ``op_state_spec`` must be explicitly set to None
             (or empty); ``OpQuantizerConfig`` otherwise applies non-None defaults
             which the validator rejects.
-        cache_name: Regex fullmatched against the names of the op's inputs, which selects
-            the caches this config applies to. ``None`` applies it to every cache.
 
     Example:
         >>> QuantizerConfig(
@@ -510,7 +508,6 @@ class KVCacheQuantConfig(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     op_quantizer_config: OpQuantizerConfig
-    cache_name: str | None = None
 
     @model_validator(mode="after")
     def _validate_op_quantizer_config(self) -> Self:
@@ -624,10 +621,12 @@ class QuantizerConfig(CompressionConfig[ModuleQuantizerConfig]):
 
             Default: ExecutionMode.GRAPH
 
-        kv_cache_quant_configs (dict[str, KVCacheQuantConfig | list[KVCacheQuantConfig]] | None):
+        kv_cache_quant_configs (dict[str, KVCacheQuantConfig | dict[str, KVCacheQuantConfig]]
+            | None):
             Optional mapping from short op-type name (as returned by ``get_node_type``,
-            to the cache-update op's ``KVCacheQuantConfig``, or to a list of them that
-            each select their caches by ``cache_name``. Each entry enables
+            to the cache-update op's ``KVCacheQuantConfig``, or to a dict mapping cache
+            names to configs: each key is a regex fullmatched against the names of the
+            op's inputs, and ``"*"`` covers the caches no key matches. Each entry enables
             storing the corresponding KV-cache buffer in a quantized dtype: it
             carries the op's ``OpQuantizerConfig`` inline and triggers a finalize-side
             rewrite that relocates the dequantize from the op's input to its
@@ -700,7 +699,9 @@ class QuantizerConfig(CompressionConfig[ModuleQuantizerConfig]):
 
     preserved_attributes: list[str] | None = None
     execution_mode: ExecutionMode = ExecutionMode.GRAPH
-    kv_cache_quant_configs: dict[str, KVCacheQuantConfig | list[KVCacheQuantConfig]] | None = None
+    kv_cache_quant_configs: dict[str, KVCacheQuantConfig | dict[str, KVCacheQuantConfig]] | None = (
+        None
+    )
 
     @model_validator(mode="after")
     def _validate_kv_cache_quant_configs(self) -> Self:
@@ -722,8 +723,8 @@ class QuantizerConfig(CompressionConfig[ModuleQuantizerConfig]):
                 f"ExecutionMode.GRAPH (got {self.execution_mode!r})."
             )
 
-        for op, configs in self.kv_cache_config_lists().items():
-            if len({kc.quant_input_idx for kc in configs}) > 1:
+        for op, configs in self.kv_cache_configs_by_cache().items():
+            if len({kc.quant_input_idx for kc in configs.values()}) > 1:
                 raise ValueError(
                     f"kv_cache_quant_configs[{op!r}] configs must quantize the same input."
                 )
@@ -748,10 +749,11 @@ class QuantizerConfig(CompressionConfig[ModuleQuantizerConfig]):
                 )
         return self
 
-    def kv_cache_config_lists(self) -> dict[str, list[KVCacheQuantConfig]]:
-        """``kv_cache_quant_configs`` with every value as a list."""
+    def kv_cache_configs_by_cache(self) -> dict[str, dict[str, KVCacheQuantConfig]]:
+        """``kv_cache_quant_configs`` with every value as a cache-name map; a lone config
+        becomes ``{"*": config}``."""
         return {
-            op: kc if isinstance(kc, list) else [kc]
+            op: kc if isinstance(kc, dict) else {"*": kc}
             for op, kc in (self.kv_cache_quant_configs or {}).items()
         }
 

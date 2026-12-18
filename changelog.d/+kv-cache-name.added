@@ -1,1 +1,1 @@
-Added `cache_name` to `KVCacheQuantConfig`: `kv_cache_quant_configs` may map a cache op to a list of configs, each selecting the caches it quantizes by name, so caches written by the same op (such as K and V) can be quantized differently.
+`kv_cache_quant_configs` may map a cache op to a dict of cache names to `KVCacheQuantConfig`s, so caches written by the same op (such as K and V) can be quantized differently. Each key is a regex fullmatched against the names of the op's inputs, and `"*"` covers the caches no key matches.
