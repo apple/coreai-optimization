@@ -38,8 +38,19 @@ export PYTHONPATH := $(CURDIR):$(CURDIR)/$(MAKEFILE_DIR)
 # Swift `Symbol not found` error. Override per-invocation with
 # `make USE_LOCAL_COREAI=0 ...` if you want to exercise the system-framework
 # code path.
+#
+# coreai.runtime only checks whether USE_LOCAL_COREAI is set, not its value, so
+# exporting 0 would still load the bundled runtime. For 0 (or empty) the variable
+# is dropped from recipe environments and USE_OS_COREAI=1 is exported instead;
+# dropping it alone is not enough, since the runtime counts a coreai-core install
+# as a dev install and defaults to the bundled runtime.
 USE_LOCAL_COREAI ?= 1
+ifneq ($(filter-out 0,$(strip $(USE_LOCAL_COREAI))),)
 export USE_LOCAL_COREAI
+else
+unexport USE_LOCAL_COREAI
+export USE_OS_COREAI := 1
+endif
 
 # =============================================================================
 # Configuration

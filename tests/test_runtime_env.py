@@ -15,6 +15,7 @@ from tests.config.env import (
     COMPUTE_UNIT_KINDS,
     DEFAULT_COMPUTE_UNIT_KIND,
     USE_LOCAL_COREAI_ENV_VAR,
+    USE_OS_COREAI_ENV_VAR,
     apply_thread_defaults,
     get_compute_unit_kind,
     select_compute_unit_kind,
@@ -23,9 +24,14 @@ from tests.config.env import (
 
 @pytest.fixture
 def clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Drop both variables, letting monkeypatch restore the session's values on teardown."""
-    monkeypatch.delenv(COMPUTE_UNIT_KIND_ENV_VAR, raising=False)
-    monkeypatch.delenv(USE_LOCAL_COREAI_ENV_VAR, raising=False)
+    """Drop the variables, letting monkeypatch restore the session's values on teardown.
+
+    Setting each one first makes monkeypatch record it even when unset, so teardown also
+    removes a value the test adds.
+    """
+    for name in (COMPUTE_UNIT_KIND_ENV_VAR, USE_LOCAL_COREAI_ENV_VAR, USE_OS_COREAI_ENV_VAR):
+        monkeypatch.setenv(name, "")
+        monkeypatch.delenv(name)
 
 
 class TestSelectComputeUnitKind:
@@ -34,12 +40,30 @@ class TestSelectComputeUnitKind:
     def test_interpreter_pins_the_bundled_runtime(self, clean_env) -> None:
         select_compute_unit_kind("interpreter")
         assert os.environ[USE_LOCAL_COREAI_ENV_VAR] == "1"
+        assert USE_OS_COREAI_ENV_VAR not in os.environ
 
-    def test_interpreter_defers_to_an_explicit_setting(self, clean_env, monkeypatch) -> None:
-        """An explicit USE_LOCAL_COREAI=0 must survive, so the override still works."""
-        monkeypatch.setenv(USE_LOCAL_COREAI_ENV_VAR, "0")
+    def test_interpreter_keeps_an_explicit_on(self, clean_env, monkeypatch) -> None:
+        monkeypatch.setenv(USE_LOCAL_COREAI_ENV_VAR, "1")
         select_compute_unit_kind("interpreter")
-        assert os.environ[USE_LOCAL_COREAI_ENV_VAR] == "0"
+        assert os.environ[USE_LOCAL_COREAI_ENV_VAR] == "1"
+        assert USE_OS_COREAI_ENV_VAR not in os.environ
+
+    @pytest.mark.parametrize("value", ["0", "", " 0 "])
+    def test_interpreter_turns_an_explicit_off_into_the_os_runtime(
+        self, clean_env, monkeypatch, value: str
+    ) -> None:
+        """coreai.runtime reads USE_LOCAL_COREAI=0 as set, so it must not reach the runtime."""
+        monkeypatch.setenv(USE_LOCAL_COREAI_ENV_VAR, value)
+        select_compute_unit_kind("interpreter")
+        assert USE_LOCAL_COREAI_ENV_VAR not in os.environ
+        assert os.environ[USE_OS_COREAI_ENV_VAR] == "1"
+
+    def test_interpreter_defers_to_the_os_runtime(self, clean_env, monkeypatch) -> None:
+        """The runtime ignores both variables when both are set, so don't add the default."""
+        monkeypatch.setenv(USE_OS_COREAI_ENV_VAR, "1")
+        select_compute_unit_kind("interpreter")
+        assert USE_LOCAL_COREAI_ENV_VAR not in os.environ
+        assert os.environ[USE_OS_COREAI_ENV_VAR] == "1"
 
     @pytest.mark.parametrize("kind", ["cpu", "gpu", "neural_engine"])
     def test_real_compute_units_drop_the_bundled_runtime(
@@ -48,6 +72,7 @@ class TestSelectComputeUnitKind:
         monkeypatch.setenv(USE_LOCAL_COREAI_ENV_VAR, "1")
         select_compute_unit_kind(kind)
         assert USE_LOCAL_COREAI_ENV_VAR not in os.environ
+        assert os.environ[USE_OS_COREAI_ENV_VAR] == "1"
 
     def test_rejects_an_unknown_kind(self, clean_env) -> None:
         with pytest.raises(ValueError, match="Unknown compute unit kind"):
