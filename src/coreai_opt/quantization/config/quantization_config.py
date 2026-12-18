@@ -11,7 +11,7 @@ import logging
 from enum import auto
 from typing import TYPE_CHECKING, ClassVar, NamedTuple, Self, TypeAlias, final
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
 
 from coreai_opt._utils.config_utils import (
     ALL_TENSORS as _ALL_TENSORS,
@@ -702,6 +702,10 @@ class QuantizerConfig(CompressionConfig[ModuleQuantizerConfig]):
     kv_cache_quant_configs: dict[str, KVCacheQuantConfig | dict[str, KVCacheQuantConfig]] | None = (
         None
     )
+    # ``kv_cache_quant_configs`` with every value as a cache-name map (a lone config is "*").
+    _kv_cache_configs_by_cache: dict[str, dict[str, KVCacheQuantConfig]] = PrivateAttr(
+        default_factory=dict
+    )
 
     @model_validator(mode="after")
     def _validate_kv_cache_quant_configs(self) -> Self:
@@ -714,6 +718,10 @@ class QuantizerConfig(CompressionConfig[ModuleQuantizerConfig]):
         prepare time by ``_AnnotationHandler._override_cache_op_annotations`` and does
         not mutate the user's ``QuantizerConfig``.
         """
+        self._kv_cache_configs_by_cache = {
+            op: kc if isinstance(kc, dict) else {"*": kc}
+            for op, kc in (self.kv_cache_quant_configs or {}).items()
+        }
         if not self.kv_cache_quant_configs:
             return self
 
@@ -723,7 +731,9 @@ class QuantizerConfig(CompressionConfig[ModuleQuantizerConfig]):
                 f"ExecutionMode.GRAPH (got {self.execution_mode!r})."
             )
 
-        for op, configs in self.kv_cache_configs_by_cache().items():
+        for op, configs in self._kv_cache_configs_by_cache.items():
+            if not configs:
+                raise ValueError(f"kv_cache_quant_configs[{op!r}] maps no caches to configs.")
             if len({kc.quant_input_idx for kc in configs.values()}) > 1:
                 raise ValueError(
                     f"kv_cache_quant_configs[{op!r}] configs must quantize the same input."
@@ -748,14 +758,6 @@ class QuantizerConfig(CompressionConfig[ModuleQuantizerConfig]):
                     ", ".join(warnings_list),
                 )
         return self
-
-    def kv_cache_configs_by_cache(self) -> dict[str, dict[str, KVCacheQuantConfig]]:
-        """``kv_cache_quant_configs`` with every value as a cache-name map; a lone config
-        becomes ``{"*": config}``."""
-        return {
-            op: kc if isinstance(kc, dict) else {"*": kc}
-            for op, kc in (self.kv_cache_quant_configs or {}).items()
-        }
 
     def set_execution_mode(self, mode: ExecutionMode | str) -> Self:
         """Set the quantization execution mode.

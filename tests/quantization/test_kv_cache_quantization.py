@@ -679,12 +679,18 @@ class TestPerCacheConfigs:
             ({"k_cache": "k_cache", ".*_cache": "v_cache"}, "matches several"),
             ({"k_cache": "k_cache", "w_cache": "v_cache"}, "matches no cache"),
             ({"k_.*": "k_cache"}, "selects no config"),
+            # `zeros` names the begin index tensor, an input that is not a cache.
+            ({"k_cache": "k_cache", "zeros": "v_cache", "*": "v_cache"}, "matches no cache"),
         ],
-        ids=["overlapping", "unmatched", "unselected"],
+        ids=["overlapping", "unmatched", "unselected", "non_cache_input"],
     )
     def test_prepare_rejects_bad_cache_names(self, specs_by_name, match):
         with pytest.raises(ValueError, match=match):
             _prepare_one_op(_per_cache_config(specs_by_name))
+
+    def test_empty_cache_name_map_is_rejected(self):
+        with pytest.raises(ValidationError, match="maps no caches"):
+            _build_quantizer_config(kv_cache_quant_configs={"key_cache_update": {}})
 
     def test_configs_must_quantize_the_same_input(self):
         other_input = KVCacheQuantConfig(
@@ -702,7 +708,7 @@ class TestPerCacheConfigs:
         config = _per_cache_config({"k_cache": "k_cache", "*": "v_cache"})
         restored = QuantizerConfig.from_dict(config.to_dict())
         assert restored == config
-        assert restored.kv_cache_configs_by_cache() == config.kv_cache_configs_by_cache()
+        assert restored._kv_cache_configs_by_cache == config._kv_cache_configs_by_cache
 
 
 class _SharedKVCacheModel(nn.Module):

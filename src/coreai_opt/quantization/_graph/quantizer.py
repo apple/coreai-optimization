@@ -110,7 +110,10 @@ logger = logging.getLogger(__name__)
 
 
 def _matches_cache(pattern: str, node: torch.fx.Node) -> bool:
-    return any(re.fullmatch(pattern, n.name) for n in node.all_input_nodes)
+    """Whether a cache (placeholder) input of ``node`` has a name fullmatching ``pattern``."""
+    return any(
+        n.op == "placeholder" and re.fullmatch(pattern, n.name) for n in node.all_input_nodes
+    )
 
 
 def _kv_cache_config_for(
@@ -942,7 +945,7 @@ class GraphQuantizer(_BaseQuantizer):
           inputs), so no observer is inserted on the cache op's input edge and
           the failure would surface much later in the finalize-side rewrite.
         """
-        for op, configs in self._config.kv_cache_configs_by_cache().items():
+        for op, configs in self._config._kv_cache_configs_by_cache.items():
             ops = [
                 n
                 for n in exported_model.graph.nodes
@@ -1071,7 +1074,7 @@ class GraphQuantizer(_BaseQuantizer):
             module_name_to_state_names_map,
             canonical_to_aliases,
             extra_patterns=extra_patterns,
-            kv_cache_quant_configs=self._config.kv_cache_configs_by_cache(),
+            kv_cache_quant_configs=self._config._kv_cache_configs_by_cache,
         )
 
         # Collect user specified attributes that should be preserved
@@ -1249,7 +1252,7 @@ class GraphQuantizer(_BaseQuantizer):
                 finalized_model = prepare_for_mlir_export(finalized_model, mmap_dir=mmap_dir)
                 # Relocate each cache-update op's input dq to its output edge so
                 # the cache state stays in the quantized dtype.
-                for op, configs in self._config.kv_cache_configs_by_cache().items():
+                for op, configs in self._config._kv_cache_configs_by_cache.items():
                     finalized_model = _move_cache_dequant_to_output(
                         finalized_model,
                         op_type=op,
