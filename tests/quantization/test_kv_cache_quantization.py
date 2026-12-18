@@ -661,6 +661,9 @@ class TestPerCacheConfigs:
         config = _build_quantizer_config(
             kv_cache_quant_configs={"key_cache_update": _default_cache_config(spec)}
         )
+        assert config.kv_cache_quant_configs == {
+            "key_cache_update": {"*": _default_cache_config(spec)}
+        }
         _, prepared = _prepare_one_op(config)
         for op in _cache_ops_by_cache(prepared).values():
             assert prepared.get_submodule(str(op.all_input_nodes[1].target)).dtype == spec.dtype
@@ -708,7 +711,7 @@ class TestPerCacheConfigs:
         config = _per_cache_config({"k_cache": "k_cache", "*": "v_cache"})
         restored = QuantizerConfig.from_dict(config.to_dict())
         assert restored == config
-        assert restored._kv_cache_configs_by_cache == config._kv_cache_configs_by_cache
+        assert restored.kv_cache_quant_configs == config.kv_cache_quant_configs
 
 
 class _SharedKVCacheModel(nn.Module):
