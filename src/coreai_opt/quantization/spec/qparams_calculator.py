@@ -45,7 +45,10 @@ class QParamsCalculatorBase(_ClassRegistryMixin, nn.Module):
       detect this subclass to keep the observer always on and to reject
       export.
 
-    Subclasses must implement ``forward(tensor) -> (scale, zero_point, minval)``.
+    Subclasses must implement ``forward(tensor) -> (scale, zero_point, minval)``,
+    computing, storing, and returning ``scale`` and ``minval`` in ``torch.float32``
+    (and ``zero_point`` in ``torch.int32``). Casting to the target deployment dtype
+    (``_compute_dtype_for_export`` or ``scale_dtype``) happens at export time.
     """
 
     def __init__(
@@ -163,12 +166,7 @@ class QParamsCalculatorBase(_ClassRegistryMixin, nn.Module):
                 min_val = torch.clamp(computed_min, max=0)
             if max_val is None:
                 max_val = torch.clamp(computed_max, min=0)
-            # A one-sided float_range pairs a float_range bound (built at float32)
-            # with a range-calculator bound at the input dtype. Cast both to the
-            # input dtype so this mixed case has matching dtypes for the qparams op.
-            min_val = min_val.to(tensor.dtype)
-            max_val = max_val.to(tensor.dtype)
-        return min_val, max_val
+        return min_val.to(torch.float32), max_val.to(torch.float32)
 
     def _compute_e8m0_scale(self, max_abs: torch.Tensor) -> torch.Tensor:
         """
@@ -372,7 +370,7 @@ class StatefulQParamsCalculatorBase(QParamsCalculatorBase):
             scale, zero_point, minval = self.compute_qparams(tensor, min_val, max_val)
 
             if not self._initialized:
-                self.scale = torch.empty(scale.shape, dtype=self.scale.dtype, device=tensor.device)
+                self.scale = torch.empty(scale.shape, dtype=torch.float32, device=tensor.device)
 
                 # Only resize zero_point if it exists (None for FP4/FP8)
                 if zero_point is not None:
@@ -385,7 +383,7 @@ class StatefulQParamsCalculatorBase(QParamsCalculatorBase):
                 if minval is not None:
                     self.minval = torch.empty(
                         minval.shape,
-                        dtype=self.minval.dtype,
+                        dtype=torch.float32,
                         device=tensor.device,
                     )
 
@@ -814,9 +812,9 @@ class MSEQParamsCalculator(StatefulQParamsCalculatorBase):
             fingerprint = self._fingerprint(view, reduction_dims)
             if torch.equal(fingerprint, self._weight_fingerprint.to(fingerprint.device)):
                 return (
-                    self.scale.to(tensor.dtype, copy=True),
+                    self.scale.clone(),
                     self.zero_point.clone(),
-                    self.minval.to(tensor.dtype, copy=True),
+                    self.minval.clone(),
                 )
 
         # Permute dims indexing blocks first, then dims within a block.
@@ -851,7 +849,7 @@ class MSEQParamsCalculator(StatefulQParamsCalculatorBase):
 
         num_blocks = [tensor.shape[i] // block_size[i] for i in range(tensor.ndim)]
         step = step.clamp(min=torch.finfo(torch.float32).eps)
-        scale = step.to(tensor.dtype).reshape(num_blocks)
+        scale = step.reshape(num_blocks)
 
         if symmetric:
             zero_point = torch.full_like(scale, sym_zero_point, dtype=torch.int32)
@@ -863,7 +861,7 @@ class MSEQParamsCalculator(StatefulQParamsCalculatorBase):
                 .to(torch.int32)
                 .reshape(num_blocks)
             )
-            minval = offset.to(tensor.dtype).reshape(num_blocks)
+            minval = offset.reshape(num_blocks)
         if not compiling:
             if self._weight_fingerprint.device != fingerprint.device:
                 self._weight_fingerprint = self._weight_fingerprint.to(fingerprint.device)

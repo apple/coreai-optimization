@@ -568,8 +568,7 @@ def test_float_range_one_sided_half_precision(input_dtype, float_range):
     x = (torch.randn(4, 8) * 100.0).to(input_dtype)
     scale, _, _ = qparams_calc(x)
 
-    # The resolved scale must carry the half-precision input dtype.
-    assert scale.dtype == input_dtype
+    assert scale.dtype == torch.float32
     assert torch.all(scale > 0)
 
 
@@ -1133,3 +1132,75 @@ def test_scale_clamping(precision_dtype, dtype, granularity, compression_target)
             f"Scale should be less than {precision_dtype} eps floor {precision_eps}, "
             f"max scale={scale.max().item()}"
         )
+
+
+@pytest.mark.parametrize("input_dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize(
+    "calc_name,target",
+    [
+        ("static", CompressionTargetTensor.WEIGHT),
+        ("moving_average", CompressionTargetTensor.ACTIVATION),
+        ("global_minmax", CompressionTargetTensor.ACTIVATION),
+        ("mse", CompressionTargetTensor.WEIGHT),
+        ("dynamic", CompressionTargetTensor.ACTIVATION),
+    ],
+)
+def test_qparams_dtype_is_fp32_across_calculators(input_dtype, calc_name, target):
+    """Verify qparams stay float32 for half-precision inputs across all calculators."""
+    spec = QuantizationSpec(
+        dtype=torch.int8,
+        qscheme=QuantizationScheme.ASYMMETRIC,
+        granularity=PerChannelGranularity(axis=0),
+        qparam_calculator_cls=calc_name,
+    )
+    calc = QuantizationComponentFactory.create_qparams_calculator(spec, target)
+
+    torch.manual_seed(0)
+    x = torch.randn(4, 32, dtype=input_dtype)
+    scale, zp, minval = calc(x)
+
+    assert scale.dtype == torch.float32
+    assert zp is not None and zp.dtype == torch.int32
+    assert minval is not None and minval.dtype == torch.float32
+    assert calc._compute_dtype_for_export == input_dtype
+
+    if not isinstance(calc, StatelessQParamsCalculatorBase):
+        cached_scale, cached_zp, cached_minval = calc.get_qparams()
+        assert torch.equal(scale, cached_scale)
+        assert torch.equal(zp, cached_zp)
+        assert torch.equal(minval, cached_minval)
+
+    if hasattr(calc, "running_min"):
+        assert calc.running_min.dtype == torch.float32
+        assert calc.running_max.dtype == torch.float32
+
+    if calc_name == "mse":
+        scale2, zp2, minval2 = calc(x)
+        assert torch.equal(scale, scale2)
+        assert torch.equal(zp, zp2)
+        assert torch.equal(minval, minval2)
+
+
+@pytest.mark.parametrize("input_dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("qformulation", ["zp", "minval"])
+@pytest.mark.parametrize("calc_name", ["static", "mse"])
+def test_observer_on_off_fake_quant_bitwise_equal(input_dtype, qformulation, calc_name):
+    """Verify observer-ON and observer-OFF fake-quantize produce identical outputs."""
+    spec = QuantizationSpec(
+        dtype=torch.int8,
+        qscheme=QuantizationScheme.ASYMMETRIC,
+        qformulation=qformulation,
+        granularity=PerChannelGranularity(axis=0),
+        qparam_calculator_cls=calc_name,
+    )
+    fq = QuantizationComponentFactory.create_fake_quantizer(spec, CompressionTargetTensor.WEIGHT)
+
+    torch.manual_seed(0)
+    x = torch.randn(4, 32, dtype=input_dtype)
+    out_obs_on = fq(x)
+    fq.disable_observer()
+    out_obs_off = fq(x)
+
+    assert out_obs_on.dtype == input_dtype
+    assert out_obs_off.dtype == input_dtype
+    assert torch.equal(out_obs_on, out_obs_off)
