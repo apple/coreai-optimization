@@ -202,6 +202,8 @@ class TestSparsityScheduleRegistry:
         ids=["constant", "polynomial_decay"],
     )
     def test_model_dump_roundtrip(self, schedule: SparsityScheduleBase) -> None:
-        """model_validate(model_dump(x)) reconstructs an equal instance."""
-        restored = type(schedule).model_validate(schedule.model_dump())
+        """maybe_build_from_dict(model_dump(x)) reconstructs an equal instance."""
+        dump = schedule.model_dump()
+        assert dump["type"] in SparsityScheduleBase.REGISTRY
+        restored = SparsityScheduleBase.maybe_build_from_dict(dump)
         assert restored == schedule

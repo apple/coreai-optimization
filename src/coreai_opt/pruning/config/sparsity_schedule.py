@@ -5,8 +5,17 @@
 
 
 from abc import abstractmethod
+from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, NonNegativeInt, PositiveFloat, PositiveInt
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    NonNegativeInt,
+    PositiveFloat,
+    PositiveInt,
+    model_serializer,
+)
 
 from coreai_opt._utils.registry_utils import ConfigRegistryMixin as _ConfigRegistryMixin
 
@@ -22,6 +31,16 @@ class SparsityScheduleBase(BaseModel, _ConfigRegistryMixin):
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
+
+    @model_serializer
+    def _serialize_model(self) -> dict[str, Any]:
+        """Include the registry ``type`` so a dumped schedule can be rebuilt from a dict."""
+        data = {field_name: getattr(self, field_name) for field_name in type(self).model_fields}
+        for key, registered_class in SparsityScheduleBase.REGISTRY.items():
+            if registered_class is type(self):
+                data["type"] = key
+                break
+        return data
 
     @abstractmethod
     def compute_sparsity(

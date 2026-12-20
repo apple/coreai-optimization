@@ -5,7 +5,9 @@
 
 """Pruning configuration classes."""
 
-from typing import ClassVar
+from typing import Annotated, ClassVar
+
+from pydantic import BeforeValidator
 
 from coreai_opt.config import (
     CompressionConfig,
@@ -73,7 +75,10 @@ class ModuleMagnitudePrunerConfig(
             applied immediately and statically.
     """
 
-    sparsity_schedule: SparsityScheduleBase | None = None
+    sparsity_schedule: Annotated[
+        SparsityScheduleBase | None,
+        BeforeValidator(SparsityScheduleBase.maybe_build_from_dict),
+    ] = None
 
 
 class MagnitudePrunerConfig(CompressionConfig[ModuleMagnitudePrunerConfig]):
