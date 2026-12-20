@@ -22,6 +22,21 @@ from coreai_opt.config.spec import CompressionSimulatorBase
 
 from .scheme import ChannelStructured, PruningScheme
 
+
+def _num_to_prune(count: int, sparsity: float) -> int:
+    """Return ``floor(count * sparsity)``, without losing a unit to float rounding error.
+
+    ``count * sparsity`` in floating point can land just below a whole number
+    (``100 * 0.29 == 28.999999999999996``), which would prune one unit too few.
+    A product within float error of a whole number is taken as that number.
+    """
+    product = count * sparsity
+    nearest = round(product)
+    if math.isclose(product, nearest, rel_tol=1e-9):
+        return nearest
+    return math.floor(product)
+
+
 if TYPE_CHECKING:
     # Imported only for type checking — runtime would be a circular import via
     # coreai_opt.pruning.config.
@@ -185,7 +200,7 @@ class _MagnitudePruneImpl(PruneImplBase):
     def _compute_unstructured_mask(weight: torch.Tensor, sparsity: float) -> torch.Tensor:
         """Element-wise magnitude pruning."""
         num_elements = weight.numel()
-        num_keep = num_elements - math.floor(num_elements * sparsity)
+        num_keep = num_elements - _num_to_prune(num_elements, sparsity)
         abs_weight = weight.abs()
         _, topk_indices = torch.topk(abs_weight.flatten(), num_keep)
         mask = torch.zeros(num_elements, dtype=weight.dtype, device=weight.device)
@@ -210,7 +225,7 @@ class _MagnitudePruneImpl(PruneImplBase):
         axis = _normalize_axis(axis, weight.ndim)
 
         num_channels = weight.shape[axis]
-        num_prune = math.floor(num_channels * sparsity)
+        num_prune = _num_to_prune(num_channels, sparsity)
 
         if num_prune == 0:
             return torch.ones_like(weight)
