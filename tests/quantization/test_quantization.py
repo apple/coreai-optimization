@@ -25,11 +25,14 @@ from coreai_opt.quantization import (
     Quantizer,
     QuantizerConfig,
 )
+from coreai_opt.quantization._export_utils import extract_export_qparams
 from coreai_opt.quantization._graph.quantizer import GraphQuantizer
 from coreai_opt.quantization.config.quantization_config import QATSchedule
 from coreai_opt.quantization.spec import (
     PerBlockGranularity,
+    PerChannelGranularity,
     PerTensorGranularity,
+    QuantizationComponentFactory,
     QuantizationGranularity,
     QuantizationScheme,
     default_activation_quantization_spec,
@@ -1411,3 +1414,64 @@ class TestSharedWeightQuantization:
                 prepared_model.linear1.parametrizations["my_weight"][0].qparams_calculator.dtype
                 == torch.int4
             )
+
+
+class TestE8M0ExportDtype:
+    """Verify e8m0 scales cast directly from fp32 on export without fp16 underflow."""
+
+    @staticmethod
+    def _fp8_e8m0_spec() -> QuantizationSpec:
+        return QuantizationSpec(
+            dtype=torch.float8_e4m3fn,
+            qscheme=QuantizationScheme.SYMMETRIC,
+            granularity=PerChannelGranularity(axis=0),
+            scale_dtype=torch.float8_e8m0fnu,
+        )
+
+    def test_extract_export_qparams_preserves_sub_fp16_scales(self):
+        fq = QuantizationComponentFactory.create_fake_quantizer(
+            self._fp8_e8m0_spec(), CompressionTargetTensor.ACTIVATION
+        )
+
+        # max_abs = 2^-18 (valid fp16 subnormal) with e4m3fn target_max_pow2 = 8 -> scale = 2^-26,
+        # which is representable in e8m0/fp32 but would underflow to 0.0 if cast through fp16.
+        x = torch.full((4, 32), 2.0**-18, dtype=torch.float16)
+        fq(x)
+
+        scale, _, _ = extract_export_qparams(fq)
+        assert scale.dtype == torch.float8_e8m0fnu
+        assert torch.equal(scale.to(torch.float32), torch.full((4,), 2.0**-26))
+
+    @pytest.mark.requires_coreai
+    def test_weight_export_preserves_sub_fp16_scales(self, execution_mode):
+        model = nn.Sequential(nn.Linear(32, 4, bias=False)).to(torch.float16)
+        with torch.no_grad():
+            model[0].weight.fill_(2.0**-18)
+
+        config = QuantizerConfig(
+            global_config=ModuleQuantizerConfig(
+                op_state_spec={"weight": self._fp8_e8m0_spec()},
+                op_input_spec=None,
+                op_output_spec=None,
+            )
+        ).set_execution_mode(execution_mode)
+
+        example_input = (torch.randn(1, 32, dtype=torch.float16),)
+        quantizer = Quantizer(model, config)
+        quantizer.prepare(example_input)
+        finalized = quantizer.finalize(backend=ExportBackend.CoreAI)
+
+        e8m0_scales = [
+            buf for _, buf in finalized.named_buffers() if buf.dtype == torch.float8_e8m0fnu
+        ]
+        assert len(e8m0_scales) == 1
+        scale = e8m0_scales[0]
+        assert torch.equal(
+            scale.to(torch.float32), torch.full_like(scale, 2.0**-26, dtype=torch.float32)
+        )
+
+        quantized_weights = [
+            buf for _, buf in finalized.named_buffers() if buf.dtype == torch.float8_e4m3fn
+        ]
+        assert len(quantized_weights) == 1
+        assert torch.isfinite(quantized_weights[0].to(torch.float32)).all()

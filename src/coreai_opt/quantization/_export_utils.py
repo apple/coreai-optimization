@@ -248,12 +248,12 @@ def extract_export_qparams(
     zero_point, minval = select_export_qparams_by_formulation(fake_quant_mod, zero_point, minval)
 
     compute_dtype = fake_quant_mod.qparams_calculator._compute_dtype_for_export
-    scale = scale.to(dtype=compute_dtype)
-    if minval is not None:
-        minval = minval.to(dtype=compute_dtype)
-
     if fake_quant_mod.qparams_calculator.scale_dtype == torch.float8_e8m0fnu:
         scale = scale.to(torch.float8_e8m0fnu)
+    else:
+        scale = scale.to(dtype=compute_dtype)
+    if minval is not None:
+        minval = minval.to(dtype=compute_dtype)
 
     granularity = fake_quant_mod.granularity
     scale = canonicalize_qparam_shape(scale, granularity)
