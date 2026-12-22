@@ -310,7 +310,9 @@ def _process_mlir_weight_quantization(
     scale, zero_point, minval = extract_quantization_params(fake_quant_mod)
     # Cast scale and minval to appropriate dtype for MLIR backend inference
     _compute_dtype_for_export = fake_quant_mod.qparams_calculator._compute_dtype_for_export
-    scale = scale.to(dtype=_compute_dtype_for_export)
+    is_e8m0 = fake_quant_mod.qparams_calculator.scale_dtype == torch.float8_e8m0fnu
+    if not is_e8m0:
+        scale = scale.to(dtype=_compute_dtype_for_export)
     if minval is not None:
         minval = minval.to(dtype=_compute_dtype_for_export)
 
@@ -331,7 +333,7 @@ def _process_mlir_weight_quantization(
             quantized_data = move_fp4_block_axis_last(quantized_data)
             scale = move_fp4_block_axis_last(scale)
         quantized_data = pack_fp4_to_float4tensor(quantized_data)
-    if fake_quant_mod.qparams_calculator.scale_dtype == torch.float8_e8m0fnu:
+    if is_e8m0:
         scale = scale.to(torch.float8_e8m0fnu)
 
     # Register buffers and get buffer names
@@ -361,7 +363,7 @@ def _process_mlir_weight_quantization(
         args = (quantized_data_node, scale_node, zp_node, minval_node, input_dtype)
 
         kwargs = {}
-        if fake_quant_mod.qparams_calculator.scale_dtype == torch.float8_e8m0fnu:
+        if is_e8m0:
             kwargs["output_dtype"] = _compute_dtype_for_export
 
         new_node = model.graph.call_function(coreai.constexpr_blockwise_shift_scale, args, kwargs)

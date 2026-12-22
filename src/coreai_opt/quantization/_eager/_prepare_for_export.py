@@ -56,7 +56,9 @@ def _add_weight_dequantization_parametrization(
 
     # Cast scale and minval to appropriate dtype for MLIR backend inference
     _compute_dtype_for_export = fake_quant_mod.qparams_calculator._compute_dtype_for_export
-    scale = scale.to(dtype=_compute_dtype_for_export)
+    is_e8m0 = fake_quant_mod.qparams_calculator.scale_dtype == torch.float8_e8m0fnu
+    if not is_e8m0:
+        scale = scale.to(dtype=_compute_dtype_for_export)
     if minval is not None:
         minval = minval.to(dtype=_compute_dtype_for_export)
 
@@ -75,7 +77,7 @@ def _add_weight_dequantization_parametrization(
             quantized_data = move_fp4_block_axis_last(quantized_data)
             scale = move_fp4_block_axis_last(scale)
         quantized_data = pack_fp4_to_float4tensor(quantized_data)
-    if fake_quant_mod.qparams_calculator.scale_dtype == torch.float8_e8m0fnu:
+    if is_e8m0:
         output_dtype = _compute_dtype_for_export
         scale = scale.to(torch.float8_e8m0fnu)
     else:
