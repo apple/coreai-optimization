@@ -365,14 +365,6 @@ def test_back_to_back_quantizers_are_deduplicated(model_cls):
             [(2, 8)],
             [("relu_quantize_output_0", "relu_1_quantize_output_0", "cat_quantize_output_0")],
             id="cat_relu_branches",
-            marks=pytest.mark.xfail(
-                strict=True,
-                raises=AttributeError,
-                reason="Graph-mode annotation crashes when a cat shares qparams across two ReLU "
-                "outputs: adjust_output_qspec_for_qscheme_and_propagate reads "
-                "observer_or_fake_quant_ctr from a SharedQuantizationSpec. Eager pattern-aware "
-                "placement plans through the same graph pass.",
-            ),
         ),
     ],
 )

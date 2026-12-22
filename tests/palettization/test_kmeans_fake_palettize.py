@@ -5,28 +5,43 @@
 
 import os
 import tempfile
-from unittest.mock import Mock
+from typing import ClassVar
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
 import torch.nn.functional as F
 
+from coreai_opt.palettization import (
+    KMeansPalettizer,
+    KMeansPalettizerConfig,
+    ModuleKMeansPalettizerConfig,
+)
 from coreai_opt.palettization.kmeans.kmeans_fake_palettize import _KMeansFakePalettize
 from coreai_opt.palettization.kmeans.kmeans_support_mixins import _PalettizationSupportMixin
 from coreai_opt.palettization.kmeans.supported_ops_registry import (
     _KMeansPalettizerSupportedOpsRegistry,
 )
 from coreai_opt.palettization.spec import (
+    DefaultTrainingSpec,
     PalettizationSpec,
     PerGroupedChannelGranularity,
     PerTensorGranularity,
+    TrainingStrategy,
+    TrainingStrategySpec,
 )
 from coreai_opt.palettization.spec.errors import (
     _IncompatibleClusterDimError,
     _IncompatibleGranularityError,
 )
 from coreai_opt.palettization.spec.spec import _SUPPORTED_LUT_DTYPES
+from coreai_opt.palettization.spec.training_strategy import _DefaultTrainingStrategy
 from coreai_opt.quantization.spec import QuantizationScheme, QuantizationSpec
+from tests.utils import clustered_block_count, spy_cluster_weights
+
+_ACCELERATOR = (
+    "cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else None
+)
 
 
 def _make_lut_qspec(
@@ -39,6 +54,17 @@ def _make_lut_qspec(
     if lut_qscheme is None:
         lut_qscheme = QuantizationScheme.SYMMETRIC
     return QuantizationSpec(dtype=lut_dtype, qscheme=lut_qscheme)
+
+
+def _initialize_and_get_lut_indices(
+    palettizer: _KMeansFakePalettize, weight: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Initialize the palettizer from ``weight`` and return its ``(lut, indices)``,
+    for tests that want the clustering result without going through the
+    lazy-init ``forward()`` path.
+    """
+    palettizer._initialize(weight)
+    return palettizer.lut, palettizer.indices
 
 
 def _valid_lut_dtype_qscheme_combinations():
@@ -92,7 +118,7 @@ class Test_KMeansFakePalettize:
         )
 
         # Verify centroid properties
-        lut, indices = palettizer._calculate_centroids(weight)
+        lut, indices = _initialize_and_get_lut_indices(palettizer, weight)
         assert lut.shape == (1, 1, 2**spec.n_bits, 1)
         assert lut.dtype == weight.dtype
 
@@ -130,7 +156,7 @@ class Test_KMeansFakePalettize:
         # Positive sensitivities prevent a zero-total-weight cluster from yielding a NaN centroid.
         palettizer.sensitivities = torch.rand_like(weight) + 1.0
 
-        lut, indices = palettizer._calculate_centroids(weight)
+        lut, indices = _initialize_and_get_lut_indices(palettizer, weight)
         assert lut.dtype == weight.dtype
         assert lut.shape == (1, 1, 2**spec.n_bits, cluster_dim)
 
@@ -155,7 +181,7 @@ class Test_KMeansFakePalettize:
             enable_per_channel_scale=spec.enable_per_channel_scale,
         )
 
-        centroids, indices = palettizer._calculate_centroids(weight)
+        centroids, indices = _initialize_and_get_lut_indices(palettizer, weight)
 
         assert centroids.shape == (1, 1, 2**spec.n_bits, 1)
 
@@ -199,7 +225,7 @@ class Test_KMeansFakePalettize:
             enable_per_channel_scale=spec.enable_per_channel_scale,
         )
 
-        lut, indices = palettizer._calculate_centroids(weight)
+        lut, indices = _initialize_and_get_lut_indices(palettizer, weight)
 
         # Test weight reconstruction for per-grouped-channel granularity
         palettized_weight = palettizer._palettize(lut, indices, weight)
@@ -241,7 +267,7 @@ class Test_KMeansFakePalettize:
             enable_per_channel_scale=spec.enable_per_channel_scale,
         )
 
-        lut, indices = palettizer._calculate_centroids(weight)
+        lut, indices = _initialize_and_get_lut_indices(palettizer, weight)
 
         # Test weight reconstruction for per-grouped-channel granularity
         palettized_weight = palettizer._palettize(lut, indices, weight)
@@ -291,8 +317,10 @@ class Test_KMeansFakePalettize:
             enable_fast_kmeans_mode=False,
         )
 
-        centroids_fast, clusters_fast = palettizer_fast._calculate_centroids(weight)
-        centroids_regular, clusters_regular = palettizer_regular._calculate_centroids(weight)
+        centroids_fast, clusters_fast = _initialize_and_get_lut_indices(palettizer_fast, weight)
+        centroids_regular, clusters_regular = _initialize_and_get_lut_indices(
+            palettizer_regular, weight
+        )
 
         # Both should produce valid results
         assert len(centroids_fast) <= 4
@@ -360,7 +388,7 @@ class Test_KMeansFakePalettize:
                 enable_per_channel_scale=False,
             )
 
-            lut, indices = fake_palettize._calculate_centroids(weight)
+            lut, indices = _initialize_and_get_lut_indices(fake_palettize, weight)
             assert lut is not None
             assert indices is not None
             num_blocks = fake_palettize.granularity.num_blocks_to_cluster(weight)
@@ -389,7 +417,7 @@ class Test_KMeansFakePalettize:
             )
 
             with pytest.raises(_IncompatibleGranularityError):
-                fake_palettize._calculate_centroids(weight)
+                _initialize_and_get_lut_indices(fake_palettize, weight)
 
         def test_group_size_divisibility_validation_insufficient_dimensions(self):
             """Test that validation warns for insufficient parameter dimensions."""
@@ -408,7 +436,7 @@ class Test_KMeansFakePalettize:
 
             # Should warn and skip because parameter is 1D but axis 1 was specified
             with pytest.raises(_IncompatibleGranularityError):
-                fake_palettize._calculate_centroids(weight)
+                _initialize_and_get_lut_indices(fake_palettize, weight)
 
     def test_disabled_flag_behavior(self):
         """Test that _disabled flag works correctly and permanently
@@ -429,9 +457,9 @@ class Test_KMeansFakePalettize:
         # Initially not disabled
         assert fake_palettize._disabled is False
 
-        # Spy on _calculate_centroids to verify it's called
-        original__calculate_centroids = fake_palettize._calculate_centroids
-        fake_palettize._calculate_centroids = Mock(side_effect=original__calculate_centroids)
+        # Spy on _cluster_to_centroids to verify it's called
+        original__cluster_to_centroids = fake_palettize._cluster_to_centroids
+        fake_palettize._cluster_to_centroids = Mock(side_effect=original__cluster_to_centroids)
 
         # Call forward - this should trigger the _IncompatibleGranularityError
         # and set _disabled = True
@@ -441,8 +469,8 @@ class Test_KMeansFakePalettize:
         assert fake_palettize._disabled is True
         assert torch.equal(result, weight)  # Should return original tensor
 
-        # _calculate_centroids should have been called once
-        assert fake_palettize._calculate_centroids.call_count == 1
+        # _cluster_to_centroids should have been called once
+        assert fake_palettize._cluster_to_centroids.call_count == 1
 
         # Call forward again - should immediately return original tensor
         result2 = fake_palettize.forward(weight)
@@ -451,15 +479,14 @@ class Test_KMeansFakePalettize:
         assert fake_palettize._disabled is True
         assert torch.equal(result2, weight)
 
-        # _calculate_centroids should still have been called only once
+        # _cluster_to_centroids should still have been called only once
         # (not called the second time)
-        assert fake_palettize._calculate_centroids.call_count == 1
+        assert fake_palettize._cluster_to_centroids.call_count == 1
 
     @pytest.mark.skipif(not torch.backends.mps.is_available(), reason="MPS not available")
     def test_mps_device_handling(self):
-        """
-        Test that palettization preserves MPS device for weights while
-        using CPU for computation.
+        """Palettization keeps the LUT on the weight's device while the weight-sized
+        indices stay CPU-resident, and reconstruction returns on the original device.
         """
         # Create weights on MPS device
         weight = torch.randn(4, 8, dtype=torch.float32, device="mps")
@@ -477,14 +504,15 @@ class Test_KMeansFakePalettize:
             enable_per_channel_scale=spec.enable_per_channel_scale,
         )
 
-        # Calculate centroids - this should move computation to CPU internally
-        lut, indices = palettizer._calculate_centroids(weight)
+        # Clustering runs on CPU internally, but centroids are placed on the weight's device.
+        lut, indices = _initialize_and_get_lut_indices(palettizer, weight)
 
-        # Verify LUT and indices are on CPU (expected behavior)
-        assert lut.device.type == "cpu"
+        # The LUT follows the weight's device (kept on-device so training-time LUT
+        # quantization stays on-device); the weight-sized indices stay CPU-resident.
+        assert lut.device.type == "mps"
         assert indices.device.type == "cpu"
 
-        # Palettize the weights - this should return result on original device (MPS)
+        # Reconstruction gathers against the CPU indices and returns on the original device (MPS).
         palettized_weight = palettizer._palettize(lut, indices, weight)
 
         # Verify the palettized weights are back on MPS
@@ -605,8 +633,8 @@ class TestQuantizedLUT:
         palettizer_base = _KMeansFakePalettize(**spec_base.__dict__)
         palettizer_quant = _KMeansFakePalettize(**spec_quant.__dict__)
 
-        lut_base, indices_base = palettizer_base._calculate_centroids(weight)
-        lut_quant, indices_quant = palettizer_quant._calculate_centroids(weight)
+        lut_base, indices_base = _initialize_and_get_lut_indices(palettizer_base, weight)
+        lut_quant, indices_quant = _initialize_and_get_lut_indices(palettizer_quant, weight)
 
         # LUT shapes should be the same
         assert lut_base.shape == lut_quant.shape
@@ -694,7 +722,7 @@ class TestQuantizedLUT:
         )
 
         palettizer = _KMeansFakePalettize(**spec.__dict__)
-        lut, indices = palettizer._calculate_centroids(weight)
+        lut, indices = _initialize_and_get_lut_indices(palettizer, weight)
 
         # LUT shape: [1, 1, 4, 1] for per-tensor with 2-bit, cluster_dim=1
         assert lut.shape == (1, 1, 4, 1)
@@ -751,7 +779,7 @@ class TestQuantizedLUT:
             enable_fast_kmeans_mode=True,
         )
 
-        lut, indices = palettizer._calculate_centroids(weight)
+        lut, indices = _initialize_and_get_lut_indices(palettizer, weight)
         palettized = palettizer._palettize(lut, indices, weight)
 
         # Shape should be preserved
@@ -884,7 +912,7 @@ class TestPerChannelScaling:
         )
         palettizer_with_scale = _KMeansFakePalettize(**spec_with_scale.__dict__)
 
-        lut, indices = palettizer_with_scale._calculate_centroids(weight)
+        lut, indices = _initialize_and_get_lut_indices(palettizer_with_scale, weight)
         palettized_with_scale = palettizer_with_scale._palettize(lut, indices, weight)
         mse_with_scale = torch.mean((weight - palettized_with_scale) ** 2)
 
@@ -909,29 +937,25 @@ class TestInitializationAndStateDict:
         weight = torch.randn(4, 8)
 
         # Initially, the module should not be initialized
-        assert not palettizer._initialized
+        assert palettizer.indices is None
 
         # Before initialization, buffers should be None
         # Note: state_dict() only includes buffers that are not None
         initial_state_dict = palettizer.state_dict()
-        assert "lut" not in initial_state_dict
         assert "indices" not in initial_state_dict
         assert "per_channel_scale" not in initial_state_dict
 
         # Initialize by running forward pass
         palettizer.forward(weight)
 
-        # After initialization, check the module is initialized
-        assert palettizer._initialized
+        # After initialization, check indices exists
+        assert palettizer.indices is not None
+        assert isinstance(palettizer.lut, torch.Tensor)
+        assert palettizer.lut.shape == (1, 1, 4, 1)  # 2^2 = 4 clusters
+        assert palettizer.lut.dtype == weight.dtype
 
         # Check state_dict contains proper values
         state_dict = palettizer.state_dict()
-
-        # LUT should be a tensor with shape (1, 1, num_clusters, 1)
-        assert state_dict["lut"] is not None
-        assert isinstance(state_dict["lut"], torch.Tensor)
-        assert state_dict["lut"].shape == (1, 1, 4, 1)  # 2^2 = 4 clusters
-        assert state_dict["lut"].dtype == weight.dtype
 
         # Indices should be a tensor with same shape as weight
         assert state_dict["indices"] is not None
@@ -950,55 +974,33 @@ class TestInitializationAndStateDict:
             assert palettizer.per_channel_scale is None
 
         # Verify we can access params without error
-        assert torch.equal(palettizer.lut, state_dict["lut"])
         assert torch.equal(palettizer.indices, state_dict["indices"])
 
-    def test_observer_modes(self):
-        """Test that initialization behavior respects observer modes."""
+    def test_lazy_initialization_regardless_of_fake_palett_enabled(self):
+        """Test that centroid/lut initialization happens on first forward
+        regardless of ``fake_palett_enabled``.
+        """
         spec = PalettizationSpec(
             n_bits=2, granularity=PerTensorGranularity(), enable_per_channel_scale=False
         )
         palettizer = _KMeansFakePalettize(**spec.__dict__)
         weight = torch.randn(3, 4)
 
-        # Test with observer enabled, fake_palett disabled
-        palettizer.enable_observer(True)
         palettizer.enable_fake_palett(False)
 
-        # Should initialize but return original tensor
         output = palettizer.forward(weight)
-        assert palettizer._initialized
-        # Should return original since fake_palett disabled
+        assert palettizer.indices is not None
         assert torch.equal(output, weight)
 
         # State dict should have initialized values
         state_dict = palettizer.state_dict()
-        assert state_dict["lut"] is not None
         assert state_dict["indices"] is not None
 
-        # Test with observer disabled
         palettizer2 = _KMeansFakePalettize(**spec.__dict__)
-        palettizer2.enable_observer(False)
 
-        # Should not initialize
         output2 = palettizer2.forward(weight)
-        assert not palettizer2._initialized
-        # Should return original since not initialized
-        assert torch.equal(output2, weight)
-
-        # Test with both disabled
-        palettizer2 = _KMeansFakePalettize(**spec.__dict__)
-        palettizer2.enable_observer(False)
-
-        # Should not enabled
-        palettizer3 = _KMeansFakePalettize(**spec.__dict__)
-        palettizer3.enable_observer(True)
-        palettizer3.enable_fake_palett(True)
-
-        output3 = palettizer3.forward(weight)
-        assert palettizer3._initialized
-        # Should return different output
-        assert not torch.equal(output3, weight)
+        assert palettizer2.indices is not None
+        assert not torch.equal(output2, weight)
 
     def test_save_load_state_dict_preserves_palettization(self):
         """Test that saving and loading state_dict preserves palettization behavior."""
@@ -1022,10 +1024,7 @@ class TestInitializationAndStateDict:
         original_output = original_palettizer.forward(weight)
 
         # Verify it's initialized
-        assert original_palettizer._initialized
-
-        # Disable observer
-        original_palettizer.enable_observer(False)
+        assert original_palettizer.indices is not None
 
         # Save state_dict to temporary file
         with tempfile.NamedTemporaryFile(delete=False, suffix=".pth") as tmp_file:
@@ -1037,17 +1036,16 @@ class TestInitializationAndStateDict:
             loaded_palettizer = _KMeansFakePalettize(**spec.__dict__)
 
             # Verify it starts uninitialized
-            assert not loaded_palettizer._initialized
+            assert loaded_palettizer.indices is None
 
             # Load state_dict
             state_dict = torch.load(temp_path, weights_only=True)
             loaded_palettizer.load_state_dict(state_dict)
 
             # Verify it's now initialized after loading
-            assert loaded_palettizer._initialized
+            assert loaded_palettizer.indices is not None
 
             assert loaded_palettizer.fake_palett_enabled.item() == 1
-            assert loaded_palettizer.observer_enabled.item() == 0
 
             loaded_output = loaded_palettizer.forward(weight)
 
@@ -1057,6 +1055,132 @@ class TestInitializationAndStateDict:
             # Clean up temporary file
             if os.path.exists(temp_path):
                 os.unlink(temp_path)
+
+    @pytest.mark.skipif(_ACCELERATOR is None, reason="requires a non-CPU accelerator (CUDA or MPS)")
+    @pytest.mark.parametrize("enable_per_channel_scale", [False, True])
+    def test_cpu_checkpoint_load_keeps_buffers_on_module_device(self, enable_per_channel_scale):
+        """A CPU checkpoint (torch.load map_location='cpu') loaded into a module on an
+        accelerator must keep ``centroids``/``per_channel_scale`` on the module's device;
+        otherwise the LUT fake-quant path mixes a CPU lookup table with accelerator
+        qparams and raises a device-mismatch error. ``indices`` stays CPU-resident.
+        """
+        spec = PalettizationSpec(
+            n_bits=2,
+            granularity=PerTensorGranularity(),
+            enable_per_channel_scale=enable_per_channel_scale,
+            lut_qspec=_make_lut_qspec(torch.int8),
+        )
+        src = _KMeansFakePalettize(**spec.__dict__)
+        src._initialize(torch.randn(8, 16))
+        cpu_state_dict = {k: v.cpu() for k, v in src.state_dict().items()}
+
+        dst = _KMeansFakePalettize(**spec.__dict__)
+        dst._initialize(torch.randn(8, 16))
+        dst = dst.to(_ACCELERATOR)
+        dst.load_state_dict(cpu_state_dict)
+
+        assert dst.centroids.device.type == _ACCELERATOR
+        assert dst._lut_fake_quantizer.qparams_calculator.scale.device.type == _ACCELERATOR
+        assert dst.indices.device.type == "cpu"
+        if enable_per_channel_scale:
+            assert dst.per_channel_scale.device.type == _ACCELERATOR
+
+        # The eval forward runs the LUT fake-quant (centroids + scale); it must not
+        # raise a cross-device error.
+        dst.eval()
+        out = dst.forward(torch.randn(8, 16, device=_ACCELERATOR))
+        assert out.device.type == _ACCELERATOR
+        assert torch.isfinite(out).all()
+
+
+class TestLegacyCheckpointCompat:
+    """Backward compatibility with pre-refactor checkpoints, which stored
+    ``observer_enabled``/``lut``/``quantized_lut``/``lut_quantization_scale``/
+    ``lut_quantization_zero_point`` as buffers instead of deriving them.
+    """
+
+    @staticmethod
+    def _legacy_state_dict(ref: _KMeansFakePalettize) -> dict:
+        """Rewrite an initialized module's state dict into the pre-refactor
+        layout: drop ``centroids`` and add the old ``lut`` (+ quant) buffers.
+        """
+        sd = ref.state_dict()
+        sd.pop("centroids")
+        sd["lut"] = ref.lut
+        if ref.quantized_lut is not None:
+            sd["quantized_lut"] = ref.quantized_lut
+            sd["lut_quantization_scale"] = ref.lut_quantization_scale
+            if ref.lut_quantization_zero_point is not None:
+                sd["lut_quantization_zero_point"] = ref.lut_quantization_zero_point
+        return sd
+
+    @pytest.mark.parametrize("lut_dtype", [None, torch.int8])
+    def test_load_reconstructs_centroids_from_legacy_lut(self, lut_dtype):
+        spec = PalettizationSpec(
+            n_bits=2,
+            granularity=PerTensorGranularity(),
+            lut_qspec=_make_lut_qspec(lut_dtype),
+            enable_per_channel_scale=False,
+        )
+        weight = torch.randn(4, 8)
+        ref = _KMeansFakePalettize(**spec.__dict__)
+        ref.forward(weight)
+        ref_out = ref.hard_assign(weight)
+
+        legacy_sd = self._legacy_state_dict(ref)
+        assert "centroids" not in legacy_sd and "lut" in legacy_sd
+
+        loaded = _KMeansFakePalettize(**spec.__dict__)
+        if lut_dtype is not None:
+            # Loading a LUT-quantized checkpoint requires the LUT quantizer's
+            # qparams buffers to be sized first (pre-existing quantization
+            # requirement, independent of this reconstruction path).
+            loaded.forward(weight)
+        loaded.load_state_dict(legacy_sd)  # strict=True: must not raise on legacy keys
+
+        # centroids reconstructed and the derived LUT reproduces the stored one
+        assert loaded.centroids is not None
+        assert torch.equal(loaded.lut, ref.lut)
+        if lut_dtype is None:
+            # plain palettization is bit-exact end to end
+            assert torch.equal(loaded.hard_assign(weight), ref_out)
+
+    def test_observer_enabled_defaults_off_and_loads(self):
+        spec = PalettizationSpec(
+            n_bits=2, granularity=PerTensorGranularity(), enable_per_channel_scale=False
+        )
+        p = _KMeansFakePalettize(**spec.__dict__)
+        assert p.observer_enabled.item() == 0
+        # Non-persistent: not serialized into new checkpoints.
+        assert "observer_enabled" not in p.state_dict()
+
+        p.forward(torch.randn(4, 8))
+        sd = p.state_dict()
+        assert "observer_enabled" not in sd
+        # A legacy checkpoint that carries observer_enabled=1 is honored on load.
+        sd["observer_enabled"] = torch.tensor([1], dtype=torch.uint8)
+        loaded = _KMeansFakePalettize(**spec.__dict__)
+        loaded.load_state_dict(sd)
+        assert loaded.observer_enabled.item() == 1
+
+    def test_observer_enabled_recomputes_every_forward(self):
+        spec = PalettizationSpec(
+            n_bits=2, granularity=PerTensorGranularity(), enable_per_channel_scale=False
+        )
+        p = _KMeansFakePalettize(**spec.__dict__)
+        low = torch.linspace(0.0, 1.0, 32).reshape(4, 8)
+        high = torch.linspace(10.0, 11.0, 32).reshape(4, 8)
+
+        # observer off (default): centroids are computed once and not recomputed.
+        p.forward(low)
+        first = p.centroids.clone()
+        p.forward(high)
+        assert torch.equal(p.centroids, first)
+
+        # observer on: re-clusters against the new tensor on every forward.
+        p.observer_enabled[0] = 1
+        p.forward(high)
+        assert not torch.equal(p.centroids, first)
 
 
 class TestSensitivityBasedPalettization:
@@ -1096,14 +1220,16 @@ class TestSensitivityBasedPalettization:
         )
         palettizer_with_sens = _KMeansFakePalettize(**spec.__dict__, sensitivities=sensitivities)
 
-        lut_with_sens, indices_with_sens = palettizer_with_sens._calculate_centroids(weight)
+        lut_with_sens, indices_with_sens = _initialize_and_get_lut_indices(
+            palettizer_with_sens, weight
+        )
         palettized_with_sens = palettizer_with_sens._palettize(
             lut_with_sens, indices_with_sens, weight
         )
 
         # Palettize without sensitivities
         palettizer_no_sens = _KMeansFakePalettize(**spec.__dict__, sensitivities=None)
-        lut_no_sens, indices_no_sens = palettizer_no_sens._calculate_centroids(weight)
+        lut_no_sens, indices_no_sens = _initialize_and_get_lut_indices(palettizer_no_sens, weight)
         palettized_no_sens = palettizer_no_sens._palettize(lut_no_sens, indices_no_sens, weight)
 
         # Calculate reconstruction errors for each region
@@ -1152,7 +1278,7 @@ class TestSensitivityBasedPalettization:
         )
 
         palettizer_with_sens = _KMeansFakePalettize(**spec.__dict__, sensitivities=sensitivities)
-        lut_with_sens, _ = palettizer_with_sens._calculate_centroids(weight)
+        lut_with_sens, _ = _initialize_and_get_lut_indices(palettizer_with_sens, weight)
 
         # The centroids should be more concentrated around the low values (1-4)
         # because they have high sensitivity
@@ -1191,7 +1317,7 @@ class TestSensitivityBasedPalettization:
             sensitivities=sensitivities.clone(),
             enable_fast_kmeans_mode=True,
         )
-        lut_fast, indices_fast = palettizer_fast._calculate_centroids(weight)
+        lut_fast, indices_fast = _initialize_and_get_lut_indices(palettizer_fast, weight)
         palettized_fast = palettizer_fast._palettize(lut_fast, indices_fast, weight)
 
         # Regular mode
@@ -1200,29 +1326,21 @@ class TestSensitivityBasedPalettization:
             sensitivities=sensitivities.clone(),
             enable_fast_kmeans_mode=False,
         )
-        lut_regular, indices_regular = palettizer_regular._calculate_centroids(weight)
+        lut_regular, indices_regular = _initialize_and_get_lut_indices(palettizer_regular, weight)
         palettized_regular = palettizer_regular._palettize(lut_regular, indices_regular, weight)
 
-        # Calculate reconstruction errors
-        mse_fast = torch.mean((weight - palettized_fast) ** 2)
-        mse_regular = torch.mean((weight - palettized_regular) ** 2)
+        # Compare the sensitivity-weighted error, which is what weighted k-means minimizes.
+        # Fast mode clusters fp16-rounded weights, so a weight near a tie between two clusters
+        # can land in the neighboring cluster. That moves centroids and the unweighted error
+        # by a lot, but changes the weighted error by well under 1%.
+        err_fast = torch.sum(sensitivities * (weight - palettized_fast) ** 2)
+        err_regular = torch.sum(sensitivities * (weight - palettized_regular) ** 2)
 
-        print(f"MSE fast: {mse_fast:.6f}, MSE regular: {mse_regular:.6f}")
+        print(f"Weighted error fast: {err_fast:.6f}, regular: {err_regular:.6f}")
 
-        # The reconstruction errors should be similar (within reasonable tolerance)
-        # Note: They won't be identical due to rounding in fast mode
-        assert torch.allclose(mse_fast, mse_regular, rtol=0.5), (
-            f"Fast and regular k-means should produce similar reconstruction errors. "
-            f"Got {mse_fast:.6f} vs {mse_regular:.6f}"
-        )
-
-        # The centroids should also be similar
-        # Sort centroids for comparison since order might differ
-        centroids_fast_sorted = torch.sort(lut_fast.flatten()).values
-        centroids_regular_sorted = torch.sort(lut_regular.flatten()).values
-
-        assert torch.allclose(centroids_fast_sorted, centroids_regular_sorted, atol=0.1), (
-            "Fast and regular k-means should produce similar centroids"
+        assert torch.allclose(err_fast, err_regular, rtol=0.01), (
+            f"Fast and regular k-means should produce similar weighted reconstruction errors. "
+            f"Got {err_fast:.6f} vs {err_regular:.6f}"
         )
 
     def test_uniform_sensitivities_equivalent_to_no_sensitivities(self):
@@ -1241,11 +1359,11 @@ class TestSensitivityBasedPalettization:
         palettizer_uniform = _KMeansFakePalettize(
             **spec.__dict__, sensitivities=sensitivities_uniform
         )
-        lut_uniform, indices_uniform = palettizer_uniform._calculate_centroids(weight)
+        lut_uniform, indices_uniform = _initialize_and_get_lut_indices(palettizer_uniform, weight)
 
         # Without sensitivities
         palettizer_none = _KMeansFakePalettize(**spec.__dict__, sensitivities=None)
-        lut_none, indices_none = palettizer_none._calculate_centroids(weight)
+        lut_none, indices_none = _initialize_and_get_lut_indices(palettizer_none, weight)
 
         # Errors should be very close
         assert torch.equal(lut_none, lut_uniform), (
@@ -1289,7 +1407,7 @@ class TestSensitivityBasedPalettization:
             enable_fast_kmeans_mode=enable_fast_kmeans,
         )
 
-        lut, indices = palettizer._calculate_centroids(weight)
+        lut, indices = _initialize_and_get_lut_indices(palettizer, weight)
         palettized = palettizer._palettize(lut, indices, weight)
 
         # Verify shape is preserved
@@ -1313,14 +1431,14 @@ class TestVectorPalettization:
         weight = torch.randn(6, 8, dtype=torch.float32)
 
         spec = PalettizationSpec(
-            n_bits=2,
+            n_bits=3,
             granularity=PerTensorGranularity(),
             cluster_dim=cluster_dim,
         )
 
         palettizer = _KMeansFakePalettize(**spec.__dict__)
 
-        lut, indices = palettizer._calculate_centroids(weight)
+        lut, indices = _initialize_and_get_lut_indices(palettizer, weight)
 
         # LUT shape: [1, 1, 2^n_bits, cluster_dim]
         num_clusters = 2**spec.n_bits
@@ -1353,7 +1471,7 @@ class TestVectorPalettization:
 
         palettizer = _KMeansFakePalettize(**spec.__dict__)
 
-        lut, indices = palettizer._calculate_centroids(weight)
+        lut, indices = _initialize_and_get_lut_indices(palettizer, weight)
 
         # LUT shape depends on axis
         num_clusters = 2**spec.n_bits
@@ -1417,7 +1535,7 @@ class TestVectorPalettization:
         palettizer = _KMeansFakePalettize(**spec.__dict__)
 
         with pytest.raises(_IncompatibleClusterDimError):
-            palettizer._calculate_centroids(weight)
+            _initialize_and_get_lut_indices(palettizer, weight)
 
     @pytest.mark.parametrize("lut_dtype", _SUPPORTED_LUT_DTYPES)
     def test_vector_palettization_with_quantized_lut(self, lut_dtype):
@@ -1433,7 +1551,7 @@ class TestVectorPalettization:
 
         palettizer = _KMeansFakePalettize(**spec.__dict__)
 
-        lut, indices = palettizer._calculate_centroids(weight)
+        lut, indices = _initialize_and_get_lut_indices(palettizer, weight)
 
         # LUT shape: [1, 1, num_clusters, cluster_dim]
         assert lut.shape == (1, 1, 2**spec.n_bits, 2)
@@ -1467,7 +1585,7 @@ class TestVectorPalettization:
 
         palettizer = _KMeansFakePalettize(**spec.__dict__)
 
-        lut, indices = palettizer._calculate_centroids(weight)
+        lut, indices = _initialize_and_get_lut_indices(palettizer, weight)
 
         # Per-channel scale should be populated
         assert palettizer.per_channel_scale is not None
@@ -1495,7 +1613,7 @@ class TestVectorPalettization:
             cluster_dim=1,
         )
         palettizer_scalar = _KMeansFakePalettize(**spec_scalar.__dict__)
-        lut_s, idx_s = palettizer_scalar._calculate_centroids(weight)
+        lut_s, idx_s = _initialize_and_get_lut_indices(palettizer_scalar, weight)
         palettized_scalar = palettizer_scalar._palettize(lut_s, idx_s, weight)
         mse_scalar = torch.mean((weight - palettized_scalar) ** 2)
 
@@ -1506,7 +1624,7 @@ class TestVectorPalettization:
             cluster_dim=2,
         )
         palettizer_vector = _KMeansFakePalettize(**spec_vector.__dict__)
-        lut_v, idx_v = palettizer_vector._calculate_centroids(weight)
+        lut_v, idx_v = _initialize_and_get_lut_indices(palettizer_vector, weight)
         palettized_vector = palettizer_vector._palettize(lut_v, idx_v, weight)
         mse_vector = torch.mean((weight - palettized_vector) ** 2)
 
@@ -1515,4 +1633,954 @@ class TestVectorPalettization:
         assert mse_vector < 0.5, f"Vector MSE too high: {mse_vector:.4f}"
         assert mse_vector < mse_scalar, (
             f"Expected Vector MSE: {mse_vector:.4f} to be lower than Scale MSE: {mse_scalar:.4f}"
+        )
+
+
+class TestDerivedLutProperties:
+    """`lut`/`quantized_lut`/`lut_quantization_scale`/`lut_quantization_zero_point`
+    are computed from `centroids` on each access. They read frozen qparams
+    (never re-observing), so repeated reads are stable and mutually consistent.
+    """
+
+    @staticmethod
+    def _make_palettizer(
+        *, lut_qspec: QuantizationSpec | None, n_bits: int = 2
+    ) -> _KMeansFakePalettize:
+        spec = PalettizationSpec(
+            n_bits=n_bits,
+            granularity=PerTensorGranularity(),
+            lut_qspec=lut_qspec,
+        )
+        return _KMeansFakePalettize(**spec.__dict__)
+
+    def test_none_before_initialization(self):
+        """With no centroids yet, every derived property is None."""
+        palettizer = self._make_palettizer(lut_qspec=_make_lut_qspec(torch.int8))
+        assert palettizer.centroids is None
+        assert palettizer.lut is None
+        assert palettizer.quantized_lut is None
+        assert palettizer.lut_quantization_scale is None
+        assert palettizer.lut_quantization_zero_point is None
+
+    def test_valid_after_initialize_only(self):
+        """A single _initialize() (no further quantize_lut() calls) seeds the LUT
+        observer, so the derived properties are already valid.
+        """
+        palettizer = self._make_palettizer(lut_qspec=_make_lut_qspec(torch.int8))
+        palettizer._initialize(torch.randn(8, 8))
+
+        assert palettizer.lut is not None
+        assert torch.isfinite(palettizer.lut).all()
+        assert palettizer.quantized_lut is not None
+        assert not palettizer.quantized_lut.dtype.is_floating_point
+        scale = palettizer.lut_quantization_scale
+        assert scale is not None and (scale > 0).all()
+
+    def test_passthrough_without_lut_quantizer(self):
+        """With no lut_qspec, lut is the raw (reshaped) centroids and the
+        quantization properties are None.
+        """
+        palettizer = self._make_palettizer(lut_qspec=None)
+        palettizer._initialize(torch.randn(8, 8))
+
+        assert palettizer.lut is not None
+        assert palettizer.quantized_lut is None
+        assert palettizer.lut_quantization_scale is None
+        assert palettizer.lut_quantization_zero_point is None
+
+    def test_repeated_reads_idempotent_with_moving_average(self):
+        """Reading the derived properties must not perturb a moving-average LUT
+        observer -- repeated reads over frozen centroids are byte-identical.
+        """
+        lut_qspec = QuantizationSpec(
+            dtype=torch.int8,
+            qscheme=QuantizationScheme.SYMMETRIC,
+            qparam_calculator_cls="moving_average",
+            averaging_constant=0.5,
+        )
+        palettizer = self._make_palettizer(lut_qspec=lut_qspec)
+        palettizer._initialize(torch.randn(8, 8))
+
+        # Advance the observer with several distinct centroid snapshots, as a
+        # training loop's quantize_lut() calls would.
+        for _ in range(5):
+            palettizer.centroids = palettizer.centroids + torch.randn_like(palettizer.centroids)
+            palettizer.quantize_lut(palettizer._raw_lut(palettizer.centroids))
+
+        # Centroids now frozen: two consecutive reads must match exactly.
+        first = (
+            palettizer.lut,
+            palettizer.quantized_lut,
+            palettizer.lut_quantization_scale,
+        )
+        second = (
+            palettizer.lut,
+            palettizer.quantized_lut,
+            palettizer.lut_quantization_scale,
+        )
+        for a, b in zip(first, second, strict=True):
+            assert torch.equal(a, b)
+
+    def test_lut_small_quantization_error(self):
+        """The dequantized `lut` reconstructs the raw centroids within one
+        quantization step.
+        """
+        palettizer = self._make_palettizer(lut_qspec=_make_lut_qspec(torch.int8))
+        palettizer._initialize(torch.randn(8, 8))
+
+        raw = palettizer._raw_lut(palettizer.centroids)
+        scale = palettizer.lut_quantization_scale.max().item()
+        torch.testing.assert_close(
+            palettizer.lut.squeeze(),
+            raw.squeeze(),
+            atol=scale,
+            rtol=0,
+        )
+
+
+class TestTrainingStrategy:
+    """The training-strategy spec registry and its paired behavior classes.
+
+    Scope is the generic OSS machinery (default strategy only); concrete
+    strategies defined elsewhere are tested with those strategies.
+    """
+
+    def test_default_training_spec_points_at_default_strategy(self):
+        assert DefaultTrainingSpec._strategy_cls is _DefaultTrainingStrategy
+        assert issubclass(DefaultTrainingSpec._strategy_cls, TrainingStrategy)
+
+    def test_build_from_dict_unregistered_raises(self):
+        with pytest.raises(KeyError):
+            TrainingStrategySpec.maybe_build_from_dict({"type": "nonexistent"})
+
+    def test_default_training_spec_builds_default_strategy(self):
+        assert isinstance(DefaultTrainingSpec().build_strategy(), _DefaultTrainingStrategy)
+
+    def test_maybe_build_from_dict(self):
+        spec = TrainingStrategySpec.maybe_build_from_dict({"type": "default"})
+        assert isinstance(spec, DefaultTrainingSpec)
+
+    def test_serialize_injects_type(self):
+        assert DefaultTrainingSpec().model_dump() == {"type": "default"}
+
+    def test_spec_default_is_default_spec(self):
+        assert isinstance(PalettizationSpec().training_strategy_spec, DefaultTrainingSpec)
+
+    def test_spec_parses_dict_via_discriminated_field(self):
+        spec = PalettizationSpec(training_strategy_spec={"type": "default"})
+        assert isinstance(spec.training_strategy_spec, DefaultTrainingSpec)
+
+    def test_module_builds_strategy_from_spec(self):
+        spec = PalettizationSpec(
+            n_bits=2,
+            granularity=PerTensorGranularity(),
+            training_strategy_spec=DefaultTrainingSpec(),
+        )
+        palettizer = _KMeansFakePalettize(**spec.__dict__)
+        assert isinstance(palettizer._training_strategy, _DefaultTrainingStrategy)
+
+    def test_module_defaults_to_default_strategy(self):
+        palettizer = _KMeansFakePalettize(
+            n_bits=2,
+            lut_qspec=None,
+            granularity=PerTensorGranularity(),
+            cluster_dim=1,
+            enable_per_channel_scale=False,
+        )
+        assert isinstance(palettizer._training_strategy, _DefaultTrainingStrategy)
+
+    def test_default_strategy_train_matches_eval_output(self):
+        """The default strategy's train_forward() delegates to hard_assign(), so
+        the forward output is identical in train and eval mode.
+        """
+        spec = PalettizationSpec(n_bits=2, granularity=PerTensorGranularity())
+        palettizer = _KMeansFakePalettize(**spec.__dict__)
+        weight = torch.randn(8, 8)
+        palettizer._initialize(weight)
+
+        palettizer.train()
+        out_train = palettizer(weight)
+        palettizer.eval()
+        out_eval = palettizer(weight)
+        assert torch.equal(out_train, out_eval)
+
+
+class TestLazyInitAndStaleness:
+    """Lazy centroid init and index staleness tracking on _KMeansFakePalettize."""
+
+    @staticmethod
+    def _make() -> _KMeansFakePalettize:
+        spec = PalettizationSpec(n_bits=2, granularity=PerTensorGranularity())
+        return _KMeansFakePalettize(**spec.__dict__)
+
+    def test_initial_flags(self):
+        palettizer = self._make()
+        assert palettizer._centroids_initialized is False
+        assert palettizer._indices_stale is True
+
+    def test_first_forward_initializes(self):
+        palettizer = self._make()
+        palettizer(torch.randn(8, 8))
+        assert palettizer._centroids_initialized is True
+        assert palettizer._indices_stale is False
+
+    def test_setting_sensitivities_resets_flags(self):
+        palettizer = self._make()
+        weight = torch.randn(8, 8)
+        palettizer(weight)
+        assert palettizer._centroids_initialized is True
+
+        palettizer.sensitivities = torch.rand_like(weight) + 1.0
+        assert palettizer._centroids_initialized is False
+        assert palettizer._indices_stale is True
+
+        # Next forward re-initializes.
+        palettizer(weight)
+        assert palettizer._centroids_initialized is True
+        assert palettizer._indices_stale is False
+
+    def test_hard_assign_refreshes_when_stale(self):
+        palettizer = self._make()
+        weight = torch.randn(8, 8)
+        palettizer._initialize(weight)  # leaves indices fresh
+
+        palettizer._indices_stale = True
+        indices_before = palettizer.indices
+        palettizer.hard_assign(weight)
+        assert palettizer._indices_stale is False
+        assert palettizer.indices is not indices_before  # recomputed
+
+    def test_hard_assign_skips_refresh_when_fresh(self):
+        palettizer = self._make()
+        weight = torch.randn(8, 8)
+        palettizer._initialize(weight)  # _indices_stale is False
+
+        indices_before = palettizer.indices
+        palettizer.hard_assign(weight)
+        assert palettizer.indices is indices_before  # untouched
+
+    def test_load_from_state_dict_with_and_without_indices(self):
+        """Test _centroids_initialized and _indices_stale settings when loading a state dict with
+        and without indices."""
+        spec = PalettizationSpec(n_bits=2, granularity=PerTensorGranularity())
+        source = _KMeansFakePalettize(**spec.__dict__)
+        source._initialize(torch.randn(8, 8))
+        state_dict = source.state_dict()
+
+        # Loading state dict with indices sets _indices_stale to False
+        target = _KMeansFakePalettize(**spec.__dict__)
+        assert target._centroids_initialized is False
+        target.load_state_dict(state_dict)
+        assert target._centroids_initialized is True
+        assert target._indices_stale is False
+
+        # Loading state dict without indices sets _indices_stale to True
+        del state_dict["indices"]
+        target = _KMeansFakePalettize(**spec.__dict__)
+        target.load_state_dict(state_dict)
+        assert target._centroids_initialized is True
+        assert target._indices_stale is True
+
+    def test_strict_load_without_indices_into_initialized_module(self):
+        """A prepared target loads an indices-less state dict under strict and recomputes
+        indices.
+        """
+        spec = PalettizationSpec(n_bits=2, granularity=PerTensorGranularity())
+        weight = torch.randn(8, 8)
+        source = _KMeansFakePalettize(**spec.__dict__)
+        source._initialize(weight)
+        state_dict = source.state_dict()
+        del state_dict["indices"]
+
+        target = _KMeansFakePalettize(**spec.__dict__)
+        target._initialize(torch.randn(8, 8))
+        target.load_state_dict(state_dict)  # strict=True: must not raise
+        assert target._indices_stale is True
+        assert torch.equal(target.hard_assign(weight), source.hard_assign(weight))
+
+    def test_load_from_state_dict_missing_scale_is_stale(self):
+        """With per-channel scale enabled, loading indices but no scale marks stale
+        so both are recomputed together on next use.
+        """
+        spec = PalettizationSpec(
+            n_bits=2, granularity=PerTensorGranularity(), enable_per_channel_scale=True
+        )
+        source = _KMeansFakePalettize(**spec.__dict__)
+        source._initialize(torch.randn(8, 8))
+        state_dict = source.state_dict()
+        del state_dict["per_channel_scale"]
+
+        target = _KMeansFakePalettize(**spec.__dict__)
+        target.load_state_dict(state_dict)
+        assert target._centroids_initialized is True
+        assert target._indices_stale is True
+
+    def test_stale_indices_are_not_saved(self):
+        """Stale indices are omitted from the state dict and recomputed on load."""
+        spec = PalettizationSpec(n_bits=2, granularity=PerTensorGranularity())
+        source = _KMeansFakePalettize(**spec.__dict__)
+        source._initialize(torch.randn(8, 8))
+        source._indices_stale = True
+        assert "indices" not in source.state_dict()
+
+        target = _KMeansFakePalettize(**spec.__dict__)
+        target.load_state_dict(source.state_dict())
+        assert target._indices_stale is True
+
+
+class TestReinitializeOnEnable:
+    """enable_fake_palett(reinitialize=True) invalidates cached params on a
+    disabled -> enabled switch so the next forward re-clusters from the current
+    weights.
+    """
+
+    @staticmethod
+    def _make() -> _KMeansFakePalettize:
+        spec = PalettizationSpec(n_bits=2, granularity=PerTensorGranularity())
+        return _KMeansFakePalettize(**spec.__dict__)
+
+    def test_reinitialize_invalidates_and_reclusters(self):
+        palettizer = self._make()
+        palettizer(torch.tensor([-1.0, 1.0]).repeat(4, 4))
+        assert palettizer._centroids_initialized is True
+        centroids_before = palettizer.centroids.clone()
+
+        palettizer.disable_fake_palett()
+        palettizer.enable_fake_palett(True, reinitialize=True)
+        assert palettizer._centroids_initialized is False
+        assert palettizer._indices_stale is True
+
+        # Next forward re-clusters from the new weights, not the old centroids.
+        palettizer(torch.tensor([-4.0, 4.0]).repeat(4, 4))
+        assert palettizer._centroids_initialized is True
+        assert not torch.equal(palettizer.centroids, centroids_before)
+
+    def test_reinitialize_noop_when_already_enabled(self):
+        palettizer = self._make()
+        palettizer(torch.randn(8, 8))
+        assert palettizer.fake_palett_enabled[0] == 1
+        centroids_before = palettizer.centroids.clone()
+
+        # Already enabled: reinitialize is ignored, centroids survive.
+        palettizer.enable_fake_palett(True, reinitialize=True)
+        assert palettizer._centroids_initialized is True
+        palettizer(torch.randn(8, 8))
+        assert torch.equal(palettizer.centroids, centroids_before)
+
+    def test_default_keeps_centroids(self):
+        palettizer = self._make()
+        palettizer(torch.randn(8, 8))
+        centroids_before = palettizer.centroids.clone()
+
+        palettizer.disable_fake_palett()
+        palettizer.enable_fake_palett(True)  # reinitialize defaults False
+        assert palettizer._centroids_initialized is True
+        # A forward pass with different weights does not affect centroids
+        palettizer(torch.randn(8, 8))
+        assert torch.equal(palettizer.centroids, centroids_before)
+
+    def test_reinitialize_requires_enabled(self):
+        palettizer = self._make()
+        palettizer(torch.randn(8, 8))
+
+        with pytest.raises(ValueError, match="reinitialize=True requires enabled=True"):
+            palettizer.enable_fake_palett(False, reinitialize=True)
+        assert palettizer._centroids_initialized is True
+
+
+class TestQuantizeLutSTE:
+    """quantize_lut() fake-quantizes the LUT through a straight-through estimator."""
+
+    @staticmethod
+    def _make(lut_qspec: QuantizationSpec | None) -> _KMeansFakePalettize:
+        spec = PalettizationSpec(
+            n_bits=2,
+            granularity=PerTensorGranularity(),
+            lut_qspec=lut_qspec,
+        )
+        return _KMeansFakePalettize(**spec.__dict__)
+
+    def test_gradient_flows_through(self):
+        """quantize_lut() passes gradient through to the input LUT."""
+        palettizer = self._make(_make_lut_qspec(torch.int8))
+        lut = torch.randn(1, 4, requires_grad=True)
+
+        palettizer.quantize_lut(lut).sum().backward()
+
+        assert lut.grad is not None
+        assert torch.count_nonzero(lut.grad) > 0
+
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.float16])
+    def test_output_dtype_matches_input(self, dtype):
+        palettizer = self._make(_make_lut_qspec(torch.int8))
+        lut = torch.randn(1, 4, dtype=dtype)
+        assert palettizer.quantize_lut(lut).dtype == dtype
+
+    def test_noop_without_lut_quantizer(self):
+        palettizer = self._make(lut_qspec=None)
+        lut = torch.randn(1, 4)
+        assert palettizer.quantize_lut(lut) is lut
+
+
+class TestClustering:
+    """The k-means clustering utilities: _cluster_to_centroids, _assign_indices,
+    and _blocks_to_cluster.
+    """
+
+    def test_cluster_to_centroids_shapes_scalar(self):
+        weight = torch.randn(4, 16)
+        spec = PalettizationSpec(n_bits=2, granularity=PerTensorGranularity(), cluster_dim=1)
+        palettizer = _KMeansFakePalettize(**spec.__dict__)
+
+        centroids, indices = palettizer._cluster_to_centroids(weight)
+        # (num_blocks, num_clusters, cluster_dim)
+        assert centroids.shape == (1, 4, 1)
+        assert indices.shape == weight.shape
+
+    def test_cluster_to_centroids_shapes_vector(self):
+        weight = torch.randn(4, 16)
+        spec = PalettizationSpec(n_bits=2, granularity=PerTensorGranularity(), cluster_dim=2)
+        palettizer = _KMeansFakePalettize(**spec.__dict__)
+
+        centroids, indices = palettizer._cluster_to_centroids(weight)
+        assert centroids.shape == (1, 4, 2)
+        # Vector palettization reduces axis 0 by cluster_dim.
+        assert indices.shape == (weight.shape[0] // 2, weight.shape[1])
+
+    def test_indices_consistent_with_centroids(self):
+        """The indices from _cluster_to_centroids agree with a nearest-centroid
+        reassignment against the returned centroids. Well-separated values keep
+        this unambiguous under fast-mode fp16 rounding.
+        """
+        row = torch.tensor([-10.0, 0.0, 10.0, 20.0])
+        weight = row.repeat(4, 4)  # (4, 16), four well-separated values
+        spec = PalettizationSpec(n_bits=2, granularity=PerTensorGranularity())
+        palettizer = _KMeansFakePalettize(**spec.__dict__)
+
+        centroids, indices = palettizer._cluster_to_centroids(weight)
+        reassigned = palettizer._assign_indices(weight, centroids)
+        assert torch.equal(indices, reassigned)
+
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+    def test_assign_indices_chunking_matches_unchunked(self, dtype):
+        weight = torch.randn(8, 32).to(dtype)
+        spec = PalettizationSpec(n_bits=3, granularity=PerTensorGranularity())
+        palettizer = _KMeansFakePalettize(**spec.__dict__)
+        centroids, _ = palettizer._cluster_to_centroids(weight)
+
+        expected = palettizer._assign_indices(weight, centroids)
+        with patch("coreai_opt.palettization.kmeans.kmeans_fake_palettize._CDIST_CHUNK_BYTES", 1):
+            chunked = palettizer._assign_indices(weight, centroids)
+        assert torch.equal(expected, chunked)
+
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+    def test_assign_indices_bounds_cdist_size(self, dtype):
+        weight = torch.randn(64, 32).to(dtype)
+        spec = PalettizationSpec(n_bits=3, granularity=PerTensorGranularity())
+        palettizer = _KMeansFakePalettize(**spec.__dict__)
+        centroids, _ = palettizer._cluster_to_centroids(weight)
+        chunk_rows = 100
+        budget = chunk_rows * centroids.shape[1] * 4
+        cdist_calls = []
+        real_cdist = torch.cdist
+
+        def spy_cdist(x, y):
+            dist = real_cdist(x, y)
+            cdist_calls.append((x.dtype, dist.numel() * 4))
+            return dist
+
+        with (
+            patch(
+                "coreai_opt.palettization.kmeans.kmeans_fake_palettize._CDIST_CHUNK_BYTES", budget
+            ),
+            patch("torch.cdist", spy_cdist),
+        ):
+            palettizer._assign_indices(weight, centroids)
+
+        assert len(cdist_calls) == -(-weight.numel() // chunk_rows)
+        assert all(dt == torch.float32 and size <= budget for dt, size in cdist_calls)
+
+    @pytest.mark.cuda
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
+    def test_assign_indices_peak_memory_bounded_by_chunk_budget(self, dtype):
+        """Peak GPU memory above the resident tensors stays within a few chunk budgets,
+        far below the unchunked ``(N, K)`` distance matrix.
+        """
+        side, num_clusters, budget = 2048, 16, 4 * 1024**2
+        num_weights = side * side
+        spec = PalettizationSpec(n_bits=4, granularity=PerTensorGranularity())
+        palettizer = _KMeansFakePalettize(**spec.__dict__)
+        weight = torch.randn(side, side, device="cuda", dtype=dtype)
+        centroids = torch.randn(1, num_clusters, 1, device="cuda")
+
+        with patch(
+            "coreai_opt.palettization.kmeans.kmeans_fake_palettize._CDIST_CHUNK_BYTES", budget
+        ):
+            palettizer._assign_indices(weight, centroids)  # warm-up
+            torch.cuda.synchronize()
+            baseline = torch.cuda.memory_allocated()
+            torch.cuda.reset_peak_memory_stats()
+            palettizer._assign_indices(weight, centroids)
+            torch.cuda.synchronize()
+        extra = torch.cuda.max_memory_allocated() - baseline
+
+        # One chunk's distance matrix plus cdist's temporaries (1.5x budget), and the uint8
+        # indices (1 byte per weight).
+        slack = 2 * 1024**2
+        limit = 1.5 * budget + num_weights + slack
+        unchunked = num_weights * num_clusters * 4
+        assert extra <= limit, (
+            f"peak {extra / 1024**2:.1f} MiB above resident exceeds {limit / 1024**2:.1f} MiB "
+            f"(unchunked distance matrix would be {unchunked / 1024**2:.0f} MiB)"
+        )
+
+    def test_blocks_to_cluster_raises_on_indivisible_cluster_dim(self):
+        spec = PalettizationSpec(n_bits=2, granularity=PerTensorGranularity(), cluster_dim=3)
+        palettizer = _KMeansFakePalettize(**spec.__dict__)
+        weight_2d = torch.randn(4, 16)  # axis-0 size 4 not divisible by cluster_dim 3
+        with pytest.raises(_IncompatibleClusterDimError):
+            palettizer._blocks_to_cluster(weight_2d, axis=0)
+
+
+def test_device_placement_on_accelerator(accelerator_device):
+    """LUT quantization and reconstruction device behavior on an accelerator.
+
+    Checks in one pass that:
+      - centroids follow the model device; ``indices`` stays on CPU (memory),
+      - ``_raw_lut`` and the ``lut`` property follow the device (not forced to CPU),
+      - ``quantize_lut`` (the training-side observe path) stays on the input device
+        with no forced CPU round-trip,
+      - ``hard_assign`` (eval) gathers against the CPU ``indices`` and returns on the
+        weight's device -- no accelerator/cpu device mismatch.
+    """
+    device = accelerator_device
+
+    spec = PalettizationSpec(
+        n_bits=2,
+        granularity=PerTensorGranularity(),
+        cluster_dim=1,
+        lut_qspec=_make_lut_qspec(torch.int8),
+    )
+    palettizer = _KMeansFakePalettize(**spec.__dict__)
+    weight = torch.randn(8, 8, device=device)
+
+    # Clusters on CPU, places centroids on the weight's device, and seeds the LUT
+    # quantizer on-device via quantize_lut(_raw_lut(centroids)).
+    palettizer._initialize(weight)
+
+    # centroids follow the model device; the weight-sized indices stay CPU-resident.
+    assert palettizer.centroids.device.type == device
+    assert palettizer.indices.device.type == "cpu"
+
+    # _raw_lut and the lut property follow the centroids' device (not forced CPU).
+    raw_lut = palettizer._raw_lut(palettizer.centroids)
+    assert raw_lut.device.type == device
+    assert palettizer.lut.device.type == device
+
+    # Quantizing an on-device LUT stays on-device.
+    assert palettizer.quantize_lut(raw_lut).device.type == device
+
+    # Eval path: reconstruction gathers against the CPU indices and returns on the
+    # weight's device.
+    out = palettizer.hard_assign(weight)
+    assert out.device.type == device
+    assert out.shape == weight.shape
+
+
+_ROUNDTRIP_SPECS = [
+    pytest.param(PerTensorGranularity(), 1, id="pt-cd1"),
+    pytest.param(PerTensorGranularity(), 2, id="pt-cd2"),
+    pytest.param(PerTensorGranularity(), 4, id="pt-cd4"),
+    pytest.param(PerGroupedChannelGranularity(axis=0, group_size=8), 1, id="pgc-ax0-gs8-cd1"),
+    pytest.param(PerGroupedChannelGranularity(axis=0, group_size=16), 4, id="pgc-ax0-gs16-cd4"),
+    pytest.param(PerGroupedChannelGranularity(axis=1, group_size=8), 1, id="pgc-ax1-gs8-cd1"),
+]
+
+
+@pytest.mark.parametrize("enable_per_channel_scale", [False, True], ids=["no-pcs", "pcs"])
+@pytest.mark.parametrize("granularity, cluster_dim", _ROUNDTRIP_SPECS)
+def test_vectorize_devectorize_round_trip(granularity, cluster_dim, enable_per_channel_scale):
+    """``devectorize`` inverts ``vectorize``.
+
+    Covers scaling on/off across granularity and cluster_dim, independent of
+    clustering — the round trip must reconstruct the original weight.
+    """
+    torch.manual_seed(0)
+    spec = PalettizationSpec(
+        n_bits=4,
+        granularity=granularity,
+        cluster_dim=cluster_dim,
+        enable_per_channel_scale=enable_per_channel_scale,
+        lut_qspec=None,
+    )
+    palettizer = _KMeansFakePalettize(**spec.__dict__)
+    weight = torch.randn(16, 32)
+
+    vectors, context = palettizer.vectorize(weight)
+    reconstructed = palettizer.devectorize(vectors, context)
+
+    assert reconstructed.shape == weight.shape
+    assert reconstructed.dtype == weight.dtype
+    assert torch.allclose(reconstructed, weight, atol=1e-5)
+
+
+def _loop_vectorize(palettizer: _KMeansFakePalettize, weight: torch.Tensor) -> torch.Tensor:
+    """Reference ``vectorize`` using a per-partition Python loop."""
+    w = weight
+    if palettizer.enable_per_channel_scale:
+        w = palettizer._scale_by_per_channel_scale(w)
+    axis = palettizer._resolved_axis
+    weight_2d = palettizer.reshape_strategy.reshape_for_kmeans(w, axis)
+    blocks = palettizer.granularity.get_blocks_to_cluster(weight_2d)
+    cluster_dim = palettizer.cluster_dim
+    vecs = []
+    for block in blocks:
+        if cluster_dim == 1:
+            vecs.append(block.reshape(-1, 1))
+        else:
+            vecs.append(block.transpose(0, 1).reshape(-1, cluster_dim))
+    return torch.stack(vecs)
+
+
+def _loop_devectorize(
+    palettizer: _KMeansFakePalettize, vectors: torch.Tensor, context
+) -> torch.Tensor:
+    """Reference ``devectorize`` using a per-partition Python loop."""
+    rows, cols = context.block_shape
+    cluster_dim = palettizer.cluster_dim
+    blocks = []
+    for p in range(vectors.shape[0]):
+        vec = vectors[p]
+        if cluster_dim == 1:
+            blocks.append(vec.reshape(rows, cols))
+        else:
+            blocks.append(vec.reshape(cols, rows).transpose(0, 1))
+    clustered = torch.cat(blocks, dim=context.axis)
+    clustered = palettizer.reshape_strategy.reshape_to_original(
+        clustered, context.axis, context.weight_shape
+    )
+    if palettizer.enable_per_channel_scale:
+        clustered = palettizer._unscale_by_per_channel_scale(clustered)
+    return clustered.to(context.weight_dtype)
+
+
+@pytest.mark.parametrize("enable_per_channel_scale", [False, True], ids=["no-pcs", "pcs"])
+@pytest.mark.parametrize("granularity, cluster_dim", _ROUNDTRIP_SPECS)
+def test_vectorize_devectorize_match_reference_loop(
+    granularity, cluster_dim, enable_per_channel_scale
+):
+    """Batched ``vectorize``/``devectorize`` are element-for-element identical to
+    a per-partition loop across every granularity/cluster_dim layout.
+    """
+    torch.manual_seed(0)
+    spec = PalettizationSpec(
+        n_bits=4,
+        granularity=granularity,
+        cluster_dim=cluster_dim,
+        enable_per_channel_scale=enable_per_channel_scale,
+        lut_qspec=None,
+    )
+    palettizer = _KMeansFakePalettize(**spec.__dict__)
+    weight = torch.randn(16, 32)
+
+    vectors, context = palettizer.vectorize(weight)
+    reconstructed = palettizer.devectorize(vectors, context)
+
+    ref_vectors = _loop_vectorize(palettizer, weight)
+    ref_reconstructed = _loop_devectorize(palettizer, ref_vectors, context)
+
+    assert torch.equal(vectors, ref_vectors)
+    assert torch.equal(reconstructed, ref_reconstructed)
+
+
+@pytest.mark.parametrize("granularity, cluster_dim", _ROUNDTRIP_SPECS)
+def test_vectorize_devectorize_is_differentiable(granularity, cluster_dim):
+    """Gradients flow through the vectorize/devectorize round trip to the weight."""
+    torch.manual_seed(0)
+    spec = PalettizationSpec(
+        n_bits=4,
+        granularity=granularity,
+        cluster_dim=cluster_dim,
+        enable_per_channel_scale=False,
+        lut_qspec=None,
+    )
+    palettizer = _KMeansFakePalettize(**spec.__dict__)
+    weight = torch.randn(16, 32, requires_grad=True)
+
+    vectors, context = palettizer.vectorize(weight)
+    reconstructed = palettizer.devectorize(vectors, context)
+    reconstructed.sum().backward()
+
+    assert weight.grad is not None
+    assert torch.equal(weight.grad, torch.ones_like(weight))
+
+
+def test_vectorize_raises_on_incompatible_cluster_dim():
+    """``vectorize`` rejects a cluster_dim that does not divide the group row dim."""
+    spec = PalettizationSpec(n_bits=2, granularity=PerTensorGranularity(), cluster_dim=3)
+    palettizer = _KMeansFakePalettize(**spec.__dict__)
+    weight = torch.randn(4, 16)  # axis-0 size 4 not divisible by cluster_dim 3
+    with pytest.raises(_IncompatibleClusterDimError):
+        palettizer.vectorize(weight)
+
+
+def test_from_cluster_vectors_rejects_wrong_cluster_dim():
+    """``_from_cluster_vectors`` rejects vectors whose trailing dim != cluster_dim.
+
+    Without the guard, a wrong trailing dim whose element count still matches
+    ``rows * cols`` would reshape cleanly and silently reconstruct wrong values.
+    """
+    spec = PalettizationSpec(n_bits=2, granularity=PerTensorGranularity(), cluster_dim=2)
+    palettizer = _KMeansFakePalettize(**spec.__dict__)
+    vectors = torch.randn(1, 4, 3)  # trailing dim 3 != cluster_dim 2
+    with pytest.raises(ValueError):
+        palettizer._from_cluster_vectors(vectors, rows=4, cols=2)
+
+
+def test_from_cluster_vectors_rejects_element_count_mismatch():
+    """``_from_cluster_vectors`` rejects vectors whose element count != rows * cols."""
+    spec = PalettizationSpec(n_bits=2, granularity=PerTensorGranularity(), cluster_dim=2)
+    palettizer = _KMeansFakePalettize(**spec.__dict__)
+    vectors = torch.randn(1, 5, 2)  # 5 * 2 = 10 elements, but rows * cols = 8
+    with pytest.raises(ValueError):
+        palettizer._from_cluster_vectors(vectors, rows=4, cols=2)
+
+
+@pytest.mark.parametrize("axis", [0, 1])
+@pytest.mark.parametrize("group_size", [3, 4])
+def test_check_compatible(axis, group_size):
+    """Test check_compatible for a variety of axes and group sizes."""
+    tensor = torch.randn(8, 8)
+    spec = PalettizationSpec(
+        n_bits=2, granularity=PerGroupedChannelGranularity(axis=axis, group_size=group_size)
+    )
+    palettizer = _KMeansFakePalettize(**spec.__dict__)
+    assert palettizer.check_compatible(torch.randn(8, 8)) is (tensor.shape[axis] % group_size == 0)
+
+
+class TestDetectPrePalettizedWeights:
+    """Tests for already palettized weights: k-means is skipped, and centroids are recovered."""
+
+    _N_BITS: ClassVar[int] = 3  # 8-entry palette, far below the distinct count of randn blocks
+    _WEIGHT_SHAPE: ClassVar[tuple[int, int]] = (16, 32)  # 4 blocks of 4 rows when grouped
+    _PER_TENSOR: ClassVar[PerTensorGranularity] = PerTensorGranularity()
+    _GROUPED: ClassVar[PerGroupedChannelGranularity] = PerGroupedChannelGranularity(
+        axis=0, group_size=4
+    )
+
+    @staticmethod
+    def _detection_palettizer(cluster_dim, granularity, n_bits=_N_BITS):
+        return _KMeansFakePalettize(
+            n_bits=n_bits,
+            lut_qspec=None,
+            granularity=granularity,
+            cluster_dim=cluster_dim,
+            enable_per_channel_scale=False,
+            enable_fast_kmeans_mode=cluster_dim == 1,  # fast mode is scalar-only
+        )
+
+    @staticmethod
+    def _fake_palettized(palettizer, weight):
+        """Palettize ``weight`` with ``palettizer`` and return the dense palettized tensor,
+        i.e. what a fake-palettized checkpoint stores (at most ``2 ** n_bits`` distinct values
+        or vectors per block).
+        """
+        lut, indices = _initialize_and_get_lut_indices(palettizer, weight)
+        return palettizer._palettize(lut, indices, weight)
+
+    @classmethod
+    def _num_blocks(cls, granularity):
+        if isinstance(granularity, PerGroupedChannelGranularity):
+            return cls._WEIGHT_SHAPE[0] // granularity.group_size
+        return 1
+
+    @staticmethod
+    def _spy_existing_palette():
+        return patch.object(
+            _KMeansFakePalettize,
+            "_existing_palette",
+            side_effect=_KMeansFakePalettize._existing_palette,
+        )
+
+    @pytest.mark.parametrize(
+        "cluster_dim, dtype, granularity",
+        [
+            pytest.param(1, torch.float32, _PER_TENSOR, id="scalar-fp32-per_tensor"),
+            pytest.param(1, torch.bfloat16, _GROUPED, id="scalar-bf16-grouped"),
+            pytest.param(2, torch.float16, _GROUPED, id="cd2-fp16-grouped"),  # 4-byte rows
+            pytest.param(2, torch.float32, _PER_TENSOR, id="cd2-fp32-per_tensor"),  # 8-byte rows
+            pytest.param(4, torch.float32, _GROUPED, id="cd4-fp32-grouped"),  # 16-byte rows
+        ],
+    )
+    def test_fake_palettized_weight_reuses_its_palette(self, cluster_dim, dtype, granularity):
+        """Re-palettize a fake-palettized weight with the same spec: check that k-means is not
+        called and we get a LUT of the same shape and dtype, and the same weights.
+        """
+        torch.manual_seed(0)
+        palettizer = self._detection_palettizer(cluster_dim, granularity)
+        weight = torch.randn(self._WEIGHT_SHAPE, dtype=dtype)
+        lut1, indices1 = _initialize_and_get_lut_indices(palettizer, weight)
+        fake_palettized_weight = palettizer._palettize(lut1, indices1, weight)
+
+        with spy_cluster_weights(cluster_dim) as kmeans:
+            lut2, indices2 = _initialize_and_get_lut_indices(palettizer, fake_palettized_weight)
+
+        # assert that "_cluster_weights_1d" / "_cluster_weights_2d" methods are not invoked
+        kmeans.assert_not_called()
+        assert lut2.shape == lut1.shape
+        assert lut2.dtype == lut1.dtype
+        assert torch.equal(
+            palettizer._palettize(lut2, indices2, fake_palettized_weight), fake_palettized_weight
+        )
+
+    def test_detection_stops_after_first_non_palettized_group(self):
+        """For PerGroupedChannelGranularity: once the first group is found not to be
+        pre-palettized, detection is skipped for the remaining groups and every group invokes
+        k-means.
+        """
+        torch.manual_seed(0)
+        cluster_dim = 2
+        palettizer = self._detection_palettizer(cluster_dim, self._GROUPED)
+
+        with spy_cluster_weights(cluster_dim) as kmeans, self._spy_existing_palette() as detect:
+            _initialize_and_get_lut_indices(palettizer, torch.randn(self._WEIGHT_SHAPE))
+
+        assert detect.call_count == 1
+        assert clustered_block_count(kmeans, cluster_dim) == self._num_blocks(self._GROUPED)
+
+    @pytest.mark.parametrize(
+        "cluster_dim, source_n_bits, n_bits, granularity",
+        [
+            pytest.param(1, 4, 2, _GROUPED, id="scalar-fewer_bits"),
+            pytest.param(2, 3, 3, _PER_TENSOR, id="vector-grouped_to_per_tensor"),
+        ],
+    )
+    def test_weight_palettized_with_another_spec_falls_back(
+        self, cluster_dim, source_n_bits, n_bits, granularity
+    ):
+        """k-means is invoked, if the specs don't match"""
+        torch.manual_seed(0)
+        source = self._detection_palettizer(cluster_dim, self._GROUPED, source_n_bits)
+        weight = self._fake_palettized(source, torch.randn(self._WEIGHT_SHAPE))
+        palettizer = self._detection_palettizer(cluster_dim, granularity, n_bits)
+
+        with spy_cluster_weights(cluster_dim) as kmeans:
+            _initialize_and_get_lut_indices(palettizer, weight)
+
+        assert clustered_block_count(kmeans, cluster_dim) == self._num_blocks(granularity)
+
+    @pytest.mark.parametrize("cluster_dim", [1, 2])
+    def test_fewer_distinct_values_than_palette_entries_are_padded(self, cluster_dim):
+        """A tensor with fewer distinct points than palette entries is reused as-is and the
+        LUT padded to ``2 ** n_bits`` entries.
+        """
+        # 4 distinct values (scalar), 2 distinct vectors (cluster_dim=2): both < 2 ** n_bits
+        rows, cols = self._WEIGHT_SHAPE
+        weight = torch.tensor([[1.0, -1.0], [2.0, -2.0]]).repeat(rows // 2, cols // 2)
+        palettizer = self._detection_palettizer(cluster_dim, self._PER_TENSOR)
+
+        with spy_cluster_weights(cluster_dim) as kmeans:
+            lut, indices = _initialize_and_get_lut_indices(palettizer, weight)
+
+        kmeans.assert_not_called()
+        assert lut.shape == (1, 1, 2**self._N_BITS, cluster_dim)
+        assert torch.equal(palettizer._palettize(lut, indices, weight), weight)
+
+    @pytest.mark.parametrize("cluster_dim", [1, 2])
+    def test_detection_with_sensitivities(self, cluster_dim):
+        """kmeans is skipped, when sensitivites are present as well."""
+        torch.manual_seed(0)
+        palettizer = self._detection_palettizer(cluster_dim, self._GROUPED)
+        weight = self._fake_palettized(palettizer, torch.randn(self._WEIGHT_SHAPE))
+        palettizer.sensitivities = torch.rand_like(weight) + 1.0
+
+        with spy_cluster_weights(cluster_dim) as kmeans:
+            lut, indices = _initialize_and_get_lut_indices(palettizer, weight)
+
+        kmeans.assert_not_called()
+        assert torch.equal(palettizer._palettize(lut, indices, weight), weight)
+
+    def test_row_keys(self):
+        """Rows of 4 or 8 bytes are packed into one integer each; larger rows are not."""
+        keys = _KMeansFakePalettize._row_keys(torch.randn(10, 2))  # fp32: 8-byte rows
+        assert keys.shape == (10,)
+        assert keys.dtype == torch.int64
+
+        assert _KMeansFakePalettize._row_keys(torch.randn(10, 4)) is None  # fp32: 16-byte rows
+
+    def test_fewer_points_than_subset_size(self):
+        """With fewer than ``8 * num_clusters`` points, the palette is still found."""
+        points = torch.randn(4, 2).repeat(3, 1)  # 12 points < 8 * 8, 4 distinct
+        centroids, labels = _KMeansFakePalettize._existing_palette(points, num_clusters=8)
+        assert torch.equal(centroids[labels], points)
+
+    def test_early_exit_when_subset_has_too_many_distinct_points(self):
+        """If the first ``8 * num_clusters`` points already hold more than ``num_clusters``
+        distinct points, ``None`` is returned without scanning the remaining points.
+        """
+        points = torch.randn(1_000, 1)
+
+        with patch.object(torch, "unique", wraps=torch.unique) as unique:
+            assert _KMeansFakePalettize._existing_palette(points, num_clusters=8) is None
+
+        unique.assert_called_once()
+        assert unique.call_args.args[0].shape == (8 * 8,)  # only the subset was scanned
+
+
+class Test_KMeansFakePalettizeHardForwardMemory:
+    """GPU memory of the hard (eval-mode) forward, where the indices are CPU-resident."""
+
+    @pytest.mark.cuda
+    @pytest.mark.parametrize(
+        "granularity",
+        [PerTensorGranularity(), PerGroupedChannelGranularity(group_size=32, axis=0)],
+        ids=["per_tensor", "per_grouped_channel"],
+    )
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
+    def test_hard_forward_temporaries_do_not_accumulate_across_layers(self, granularity, dtype):
+        """``_palettize`` ships the uint8 indices to the weight's device and gathers there. For one
+        weight, besides the palettized weight it returns (1x), the temporaries are the uint8
+        indices (1 byte per weight) and their int32 copy (4 bytes per weight): 5 bytes per weight,
+        i.e. 1.25x an fp32 weight and 2.5x a bf16/fp16 weight. They must be freed before the next
+        layer runs, so a forward over several equal layers peaks at one layer's worth of extra
+        memory, not one per layer.
+        """
+        num_layers, size = 4, 2048
+        model = torch.nn.Sequential(
+            *[torch.nn.Linear(size, size, bias=False) for _ in range(num_layers)]
+        ).to("cuda", dtype)
+        config = KMeansPalettizerConfig(
+            global_config=ModuleKMeansPalettizerConfig(
+                op_state_spec={
+                    "weight": PalettizationSpec(n_bits=4, granularity=granularity, cluster_dim=1)
+                }
+            )
+        )
+        x = torch.randn(1, size, device="cuda", dtype=dtype)
+        prepared = KMeansPalettizer(model, config).prepare((x,)).eval()
+        assert all(
+            m.parametrizations["weight"][0].indices.device.type == "cpu"
+            for m in prepared
+            if isinstance(m, torch.nn.Linear)
+        )
+        weight_bytes = size * size * dtype.itemsize
+        temporaries_ratio = 5 / dtype.itemsize  # uint8 (1 byte) + int32 (4 bytes) per weight
+
+        with torch.no_grad():
+            prepared(x)  # warm-up
+        torch.cuda.synchronize()
+        baseline = torch.cuda.memory_allocated()  # the 4 original weights + palettizer state
+        torch.cuda.reset_peak_memory_stats()
+        with torch.no_grad():
+            prepared(x)
+        torch.cuda.synchronize()
+        extra = torch.cuda.max_memory_allocated() - baseline
+
+        # One layer at a time: its palettized weight (1x) + its temporaries. If temporaries leaked
+        # across layers, the extra would grow by another temporaries_ratio per layer.
+        slack = 1024**2  # allocator rounding, the LUTs, the per-block offsets and the activations
+        limit = (1 + temporaries_ratio) * weight_bytes + slack
+        assert extra <= limit, (
+            f"forward over {num_layers} layers peaked {extra / weight_bytes:.2f}x a weight above "
+            f"the resident weights (limit {limit / weight_bytes:.2f}x)"
         )

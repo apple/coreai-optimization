@@ -22,7 +22,7 @@ import torch.nn.utils.parametrize as P
 from torch.overrides import TorchFunctionMode, _get_current_function_mode
 from torch.utils._pytree import tree_map
 
-from coreai_opt._utils.spec_utils import PartialConstructor as _PartialConstructor
+from coreai_opt._utils.spec_utils import PartialConstructor
 from coreai_opt._utils.torch_utils import NamedModule
 from coreai_opt.config import CompressionConfig
 from coreai_opt.config.spec import CompressionSimulatorBase
@@ -95,9 +95,14 @@ class StateParametrizationInfo(NamedTuple):
     Records information for parametrizing a state including module to parametrize, state
     name to parametrize, and the optimizer to use.
     """
+
     module: torch.nn.Module
     state_name: str
     optimizer: torch.nn.Module
+
+
+# Every function observed consuming the state tensor(s) compressed by each simulator.
+StateOptimizerFuncMap = dict[CompressionSimulatorBase, set[Callable]]
 
 
 class ScopedEagerOptimizationModeBase(TorchFunctionMode, abc.ABC):
@@ -126,17 +131,13 @@ class ScopedEagerOptimizationModeBase(TorchFunctionMode, abc.ABC):
         for name, module in model.named_modules(remove_duplicate=True):
             # If there is no allow list or if the module is in the allow list,
             # register enter/exit hooks
-            if (hooks_allow_list is None or module in hooks_allow_list):
+            if hooks_allow_list is None or module in hooks_allow_list:
                 pre_hook = module.register_forward_pre_hook(self.enter_module(name))
-                hook = module.register_forward_hook(
-                    self.exit_module(name), always_call=True
-                )
+                hook = module.register_forward_hook(self.exit_module(name), always_call=True)
 
             # If the module is not in the allow list, register fallback enter/exit hooks
             else:
-                pre_hook = module.register_forward_pre_hook(
-                    self.fallback_enter_module(name)
-                )
+                pre_hook = module.register_forward_pre_hook(self.fallback_enter_module(name))
                 hook = module.register_forward_hook(
                     self.fallback_exit_module(name), always_call=True
                 )
@@ -154,9 +155,7 @@ class ScopedEagerOptimizationModeBase(TorchFunctionMode, abc.ABC):
         # entering/exiting logic should be avoided when calling a module from
         # __torch_function__ itself.
         if not isinstance(_get_current_function_mode(), self.__class__):
-            raise RuntimeError(
-                f"{self.__class__.__name__} is not at the top of the stack."
-            )
+            raise RuntimeError(f"{self.__class__.__name__} is not at the top of the stack.")
         return super().__exit__(exc_type, exc_val, exc_tb)
 
     @abc.abstractmethod
@@ -245,6 +244,7 @@ class RegisterEagerOptimizationMode(ScopedEagerOptimizationModeBase):
             module_components_dict=module_components_dict,
             module_priority_dict=module_priority_dict,
         )
+        self.state_funcs: defaultdict[torch.Tensor, set[Callable]] = defaultdict(set)
         self.module_boundary_tracker = ModuleBoundaryTracker()
         self.preregistration_tracker = PreregistrationTracker()
         self.op_graph_recorder = (
@@ -342,13 +342,12 @@ class RegisterEagerOptimizationMode(ScopedEagerOptimizationModeBase):
             self.module_boundary_tracker.record_module_boundary_tensors(
                 current_named_module, inputs, "input"
             )
+
         return f
 
     def exit_module(self, name: str) -> Callable:
         def f(module: nn.Module, inputs: Any, outputs: Any) -> None:
-            assert (
-                self.parents[-1].name == name
-            ), f"{self.parents[-1].name} is not {name}."
+            assert self.parents[-1].name == name, f"{self.parents[-1].name} is not {name}."
             if self.current_module not in self.traversed_modules:
                 # No point in keeping track of module boundary tensors if it is an already traversed
                 # module, since repeated traversals will also be skipped during torch function
@@ -405,9 +404,10 @@ class RegisterEagerOptimizationMode(ScopedEagerOptimizationModeBase):
         # module_funcs maps each function name (e.g., "linear") to the list of
         # FunctionPreregistrationRecords collected for that function within the module
         # (pending_records). A function can have multiple records if it was called more than once.
-        for module_name, module_funcs in (
-            self.preregistration_tracker.get_all_pending_registrations().items()
-        ):
+        for (
+            module_name,
+            module_funcs,
+        ) in self.preregistration_tracker.get_all_pending_registrations().items():
             for f_name, pending_records in module_funcs.items():
                 if not any(
                     record.pending_inputs or record.pending_outputs for record in pending_records
@@ -426,7 +426,7 @@ class RegisterEagerOptimizationMode(ScopedEagerOptimizationModeBase):
         input_registrations: list[PendingOptimizerRegistration],
         output_registrations: list[PendingOptimizerRegistration],
         module_name: str,
-        func_name: str
+        func_name: str,
     ):
         """
         Given resolved input and output registrations for a function within a module, register
@@ -492,9 +492,7 @@ class RegisterEagerOptimizationMode(ScopedEagerOptimizationModeBase):
 
         for pending in pending_registrations:
             pending = self._get_module_component_override_if_applicable(
-                func,
-                pending,
-                boundary_type
+                func, pending, boundary_type
             )
             resolved_registrations.append(pending)
         return resolved_registrations
@@ -503,7 +501,7 @@ class RegisterEagerOptimizationMode(ScopedEagerOptimizationModeBase):
         self,
         func: Callable,
         pending: PendingOptimizerRegistration,
-        boundary_type: Literal["input", "output"]
+        boundary_type: Literal["input", "output"],
     ) -> PendingOptimizerRegistration:
         """
         For a specific pending optimizer registration, check if the optimizer should be overridden
@@ -527,9 +525,7 @@ class RegisterEagerOptimizationMode(ScopedEagerOptimizationModeBase):
         # rules, inner module boundary specs will always have higher priority than outer module
         # boundary specs.
         for module_boundaries in module_boundaries_by_module:
-            module_components = self.module_components_dict.get(
-                module_boundaries[0].named_module
-            )
+            module_components = self.module_components_dict.get(module_boundaries[0].named_module)
             if module_components is None:
                 continue
 
@@ -539,8 +535,7 @@ class RegisterEagerOptimizationMode(ScopedEagerOptimizationModeBase):
                 components_dict = module_components.module_output_components
 
             self._warn_on_multiple_specifications_for_same_tensor(
-                module_boundaries,
-                components_dict
+                module_boundaries, components_dict
             )
 
             # Check for module-level spec override for the corresponding input/output
@@ -548,7 +543,7 @@ class RegisterEagerOptimizationMode(ScopedEagerOptimizationModeBase):
             override_optimizer, found = get_optimizer_from_components_dict(
                 func,
                 [module_boundary.index for module_boundary in module_boundaries],
-                components_dict
+                components_dict,
             )
 
             if found:
@@ -558,7 +553,7 @@ class RegisterEagerOptimizationMode(ScopedEagerOptimizationModeBase):
     @staticmethod
     def _warn_on_multiple_specifications_for_same_tensor(
         module_boundaries: list[ModuleBoundaryInfo],
-        components_dict: Mapping[int | str, CompressionSimulatorBase | None]
+        components_dict: Mapping[int | str, CompressionSimulatorBase | None],
     ):
         """
         Given a list of module boundaries for a tensor, check whether multiple indices match
@@ -585,10 +580,9 @@ class RegisterEagerOptimizationMode(ScopedEagerOptimizationModeBase):
                     logger.warning(warning_msg)
                     break
 
-
     @staticmethod
     def _split_module_boundary_info_list_by_module(
-        module_boundaries_for_tensor: list[ModuleBoundaryInfo]
+        module_boundaries_for_tensor: list[ModuleBoundaryInfo],
     ) -> list[list[ModuleBoundaryInfo]]:
         """
         Helper function to split the list of module_boundaries_for_tensor into a list of lists where
@@ -616,15 +610,13 @@ class RegisterEagerOptimizationMode(ScopedEagerOptimizationModeBase):
         for module in self.model.modules():
             for state_name, state in itertools.chain(
                 module.named_parameters(recurse=False, remove_duplicate=False),
-                module.named_buffers(recurse=False, remove_duplicate=False)
+                module.named_buffers(recurse=False, remove_duplicate=False),
             ):
                 optimizer = self.state_resolver.get_optimizer(state)
                 if optimizer:
-                    states_to_parametrize.append(StateParametrizationInfo(
-                        module,
-                        state_name,
-                        optimizer
-                    ))
+                    states_to_parametrize.append(
+                        StateParametrizationInfo(module, state_name, optimizer)
+                    )
 
         # Register all parametrizations
         for state_to_parametrize in states_to_parametrize:
@@ -632,8 +624,21 @@ class RegisterEagerOptimizationMode(ScopedEagerOptimizationModeBase):
                 state_to_parametrize.module,
                 state_to_parametrize.state_name,
                 state_to_parametrize.optimizer,
-                unsafe=True
+                unsafe=True,
             )
+
+    def get_state_optimizer_funcs(self) -> StateOptimizerFuncMap:
+        """Return the functions observed consuming the states of each resolved optimizer.
+
+        Lets passes such as weight-axis defaults resolve from the consuming function
+        (e.g. ``F.linear``) rather than from the type of the module owning the state.
+        """
+        state_optimizer_funcs: StateOptimizerFuncMap = defaultdict(set)
+        for state, funcs in self.state_funcs.items():
+            optimizer = self.state_resolver.get_optimizer(state)
+            if optimizer is not None:
+                state_optimizer_funcs[optimizer] |= funcs
+        return state_optimizer_funcs
 
     def _preregister_input_and_state_optimization(
         self,
@@ -651,8 +656,7 @@ class RegisterEagerOptimizationMode(ScopedEagerOptimizationModeBase):
         args, kwargs = normalize_args_kwargs(func, args, kwargs)
         pending_registrations: list[PendingOptimizerRegistration] = []
         for tensor_idx, (kwarg_name, tensor) in enumerate(
-            itertools.chain(((None, arg) for arg in args), kwargs.items()
-            )
+            itertools.chain(((None, arg) for arg in args), kwargs.items())
         ):
             components_dict = (
                 op_compression_components.op_state_components
@@ -666,6 +670,9 @@ class RegisterEagerOptimizationMode(ScopedEagerOptimizationModeBase):
                 continue
 
             if self.state_resolver.is_state_tensor(tensor):
+                # Record before resolving, since the resolver skips visits from
+                # lower-priority modules but every consumer matters for defaults.
+                self.state_funcs[tensor].add(func)
                 self.state_resolver.resolve(
                     func,
                     tensor,
@@ -691,8 +698,8 @@ class RegisterEagerOptimizationMode(ScopedEagerOptimizationModeBase):
         func_counter: int,
         tensor: torch.nn.Parameter | torch.Tensor,
         idx: int,
-        components_dict: Mapping[int | str, _PartialConstructor | None],
-        is_output: bool
+        components_dict: Mapping[int | str, PartialConstructor | None],
+        is_output: bool,
     ) -> None:
         """
         Check whether module_components is attempting to set a specific non-quantizable
@@ -757,10 +764,7 @@ class RegisterEagerOptimizationMode(ScopedEagerOptimizationModeBase):
                 if re.fullmatch(op_name, func_name):
                     return op_name_config
             except re.error as e:
-                error_msg = (
-                    f"Invalid regex pattern '{op_name}' in op_name_config: "
-                    f"{op_name_config}"
-                )
+                error_msg = f"Invalid regex pattern '{op_name}' in op_name_config: {op_name_config}"
                 raise ValueError(error_msg) from e
 
         # Check for op_type match
@@ -784,7 +788,7 @@ class RegisterEagerOptimizationMode(ScopedEagerOptimizationModeBase):
         activation_type: Literal["input", "output"],
         tensor: torch.Tensor,
         tensor_idx: int,
-        components_dict: Mapping[int | str, _PartialConstructor | None],
+        components_dict: Mapping[int | str, PartialConstructor | None],
         kwarg_name: str | None = None,
     ) -> PendingOptimizerRegistration:
         """
@@ -811,14 +815,11 @@ class RegisterEagerOptimizationMode(ScopedEagerOptimizationModeBase):
             optimizer_name = self._build_optimizer_name(
                 func_name,
                 self.optimization_type_name,
-                tensor_idx if kwarg_name is None else kwarg_name
+                tensor_idx if kwarg_name is None else kwarg_name,
             )
         else:
             optimizer_name = self._build_optimizer_name(
-                func_name,
-                self.optimization_type_name,
-                "output",
-                tensor_idx
+                func_name, self.optimization_type_name, "output", tensor_idx
             )
 
         return PendingOptimizerRegistration(
@@ -853,7 +854,7 @@ class RegisterEagerOptimizationMode(ScopedEagerOptimizationModeBase):
                     output,
                     idx,
                     op_compression_components.op_output_components,
-                    True
+                    True,
                 )
                 continue
 
@@ -869,11 +870,7 @@ class RegisterEagerOptimizationMode(ScopedEagerOptimizationModeBase):
         return pending_registrations
 
     def __torch_function__(
-        self,
-        func: Callable,
-        types: list,
-        args: tuple = (),
-        kwargs: dict | None = None
+        self, func: Callable, types: list, args: tuple = (), kwargs: dict | None = None
     ) -> Any:
         if kwargs is None:
             kwargs = {}
@@ -917,9 +914,13 @@ class RegisterEagerOptimizationMode(ScopedEagerOptimizationModeBase):
 
         func_base_name = get_func_base_name(func)
 
-        # The optimization pass counts every call of a function it intercepts, so a call without
-        # optimizable tensors still gets an (empty) record to keep op names aligned.
         if not any_tensor_optimizable(args, kwargs):
+            # There is nothing to optimize in this call, so no optimizer is preregistered for
+            # it, but the call is still recorded. ActivationEagerOptimizationHandler counts
+            # every call it intercepts, and both passes derive func_count from those counts,
+            # so dropping the record here would shift the func_count of every later call of
+            # the same function, which misaligns optimizer names and trips
+            # RegisteredOptimizersTracker.validate_against_reference later.
             self.preregistration_tracker.record_function_call(
                 self.current_module_name, func_base_name, func, [], [], node_index
             )
@@ -1012,8 +1013,7 @@ class ActivationEagerOptimizationHandler(ScopedEagerOptimizationModeBase):
         decomposed_funcs: Collection[Callable] = (),
     ) -> None:
         hooks_allow_list = [
-            module for name, module in model.named_modules()
-            if reference_tracker.has_module(name)
+            module for name, module in model.named_modules() if reference_tracker.has_module(name)
         ]
 
         super().__init__(
@@ -1029,10 +1029,11 @@ class ActivationEagerOptimizationHandler(ScopedEagerOptimizationModeBase):
         self.reenter_ctx_on_module_exit: set[nn.Module] = set()
         self._locally_disabled_hooks = False
         # Optimizers registered under several names are shared by several call sites. Within one
-        # forward pass, a shared optimizer applied again to the same tensor returns its first
-        # result, so the tensor is optimized (and observed) once, as by a single graph node.
-        # Sharing is resolved by name: tracing (e.g. torch.export) may swap the submodules seen
-        # during the forward pass for distinct copies.
+        # forward pass, a shared input optimizer applied again to the same tensor returns its first
+        # result, so fan-out consumer inputs observe and quantize the tensor once, as by a single
+        # graph node. Output sites always run directly so identity ops (e.g. eval dropout) still
+        # invoke their distinct output node. Sharing is resolved by name: tracing (e.g.
+        # torch.export) may swap the submodules seen during the forward pass for distinct copies.
         self._share_groups = self._get_share_groups(model)
         self._shared_results: dict[tuple[str, int, int], tuple[torch.Tensor, Any]] = {}
         # A module's k-th call within a forward pass uses the reference records registered for
@@ -1184,7 +1185,8 @@ class ActivationEagerOptimizationHandler(ScopedEagerOptimizationModeBase):
         func: Callable,
         func_counter: int,
         value: Any,
-        *name_parts: str | int
+        *name_parts: str | int,
+        deduplicate_shared: bool = True,
     ) -> tuple[torch.Tensor, str | None]:
         """Apply activation optimizer to a single tensor.
 
@@ -1193,6 +1195,8 @@ class ActivationEagerOptimizationHandler(ScopedEagerOptimizationModeBase):
             func_counter: Function counter for naming
             value: Value to potentially optimize
             *name_parts: Variable parts for building optimizer name
+            deduplicate_shared: Reuse the first result when a shared optimizer sees the
+                same tensor again within a forward pass (used for fan-out inputs, not outputs)
 
         Returns:
             Tuple of (optimized_value, optimizer_name) if optimizer exists,
@@ -1207,8 +1211,12 @@ class ActivationEagerOptimizationHandler(ScopedEagerOptimizationModeBase):
         if hasattr(self.current_module, optimizer_name):
             optimizer = self.current_module.get_submodule(optimizer_name)
             module_name = self.current_module_name
-            group = self._share_groups.get(
-                f"{module_name}.{optimizer_name}" if module_name else optimizer_name
+            group = (
+                self._share_groups.get(
+                    f"{module_name}.{optimizer_name}" if module_name else optimizer_name
+                )
+                if deduplicate_shared
+                else None
             )
             if group is not None:
                 return (
@@ -1263,17 +1271,15 @@ class ActivationEagerOptimizationHandler(ScopedEagerOptimizationModeBase):
     def _input_optimization(
         self, func: Callable, func_counter, args: tuple, kwargs: dict
     ) -> tuple[tuple, dict, list[str]]:
-        """ Handle optimizing input activations of func. """
+        """Handle optimizing input activations of func."""
         inputs_quantized: list[str] = []
         normalized_args, normalized_kwargs = normalize_args_kwargs(func, args, kwargs)
         mutable_args = list(normalized_args)
 
         # Process positional arguments
         for idx in range(len(mutable_args)):
-            mutable_args[idx], optimizer_name = (
-                self._apply_activation_optimizer_if_exists(
-                    func, func_counter, mutable_args[idx], idx
-                )
+            mutable_args[idx], optimizer_name = self._apply_activation_optimizer_if_exists(
+                func, func_counter, mutable_args[idx], idx
             )
             if optimizer_name is not None:
                 inputs_quantized.append(optimizer_name)
@@ -1289,9 +1295,7 @@ class ActivationEagerOptimizationHandler(ScopedEagerOptimizationModeBase):
                 inputs_quantized.append(optimizer_name)
 
         args_to_return, kwargs_to_return = self._get_args_kwargs_to_return(
-            args,
-            mutable_args,
-            normalized_kwargs
+            args, mutable_args, normalized_kwargs
         )
         return args_to_return, kwargs_to_return, inputs_quantized
 
@@ -1309,8 +1313,7 @@ class ActivationEagerOptimizationHandler(ScopedEagerOptimizationModeBase):
         num_args_in_normalized_kwargs = len(args) - len(mutable_args)
         normalized_kwargs_list = list(normalized_kwargs.items())
         return_args = (
-            mutable_args +
-            [v for (_, v) in normalized_kwargs_list][:num_args_in_normalized_kwargs]
+            mutable_args + [v for (_, v) in normalized_kwargs_list][:num_args_in_normalized_kwargs]
         )
         return_kwargs = dict(normalized_kwargs_list[num_args_in_normalized_kwargs:])
         return tuple(return_args), return_kwargs
@@ -1318,7 +1321,7 @@ class ActivationEagerOptimizationHandler(ScopedEagerOptimizationModeBase):
     def _output_optimization(
         self, func: Callable, func_counter: int, outputs: torch.Tensor | tuple
     ) -> tuple[torch.Tensor | tuple, list[str]]:
-        """ Handle optimizing output activations of func. """
+        """Handle optimizing output activations of func."""
         # Handle both single tensor and tuple inputs
         outputs_quantized: list[str] = []
         was_single_tensor = not isinstance(outputs, tuple)
@@ -1329,10 +1332,8 @@ class ActivationEagerOptimizationHandler(ScopedEagerOptimizationModeBase):
 
         # Process all outputs
         for idx in range(len(mutable_outputs)):
-            mutable_outputs[idx], optimizer_name = (
-                self._apply_activation_optimizer_if_exists(
-                    func, func_counter, mutable_outputs[idx], "output", idx
-                )
+            mutable_outputs[idx], optimizer_name = self._apply_activation_optimizer_if_exists(
+                func, func_counter, mutable_outputs[idx], "output", idx, deduplicate_shared=False
             )
             if optimizer_name is not None:
                 outputs_quantized.append(optimizer_name)
@@ -1340,17 +1341,11 @@ class ActivationEagerOptimizationHandler(ScopedEagerOptimizationModeBase):
         outputs = tuple(mutable_outputs)
         # Return in the same format as input
         return (
-            (outputs[0], outputs_quantized)
-            if was_single_tensor
-            else (outputs, outputs_quantized)
+            (outputs[0], outputs_quantized) if was_single_tensor else (outputs, outputs_quantized)
         )
 
     def __torch_function__(
-        self,
-        func: Callable,
-        types: list,
-        args: tuple = (),
-        kwargs: dict | None = None
+        self, func: Callable, types: list, args: tuple = (), kwargs: dict | None = None
     ) -> Any:
         if kwargs is None:
             kwargs = {}
@@ -1377,9 +1372,7 @@ class ActivationEagerOptimizationHandler(ScopedEagerOptimizationModeBase):
             )
             out = func(*args, **kwargs)
             # Apply output optimization
-            out, outputs_quantized = self._output_optimization(
-                func, func_counter, out
-            )
+            out, outputs_quantized = self._output_optimization(func, func_counter, out)
             self.registered_optimizers_tracker.record_registration(
                 self.current_tracker_key, func_base_name, inputs_quantized, outputs_quantized
             )

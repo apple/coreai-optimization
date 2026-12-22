@@ -295,22 +295,39 @@ class ScalarAdd(nn.Module):
             {
                 # Eager mode intercepts the calls inside multi-head attention, as export
                 # decomposes it.
-                "self_attn.linear_quantize_input",
+                "self_attn.transpose_quantize_input",
+                "self_attn.transpose_quantize_output_0",
                 "self_attn.linear_quantize_output_0",
                 "self_attn.linear_1_quantize_input",
                 "self_attn.linear_1_quantize_output_0",
+                "self_attn.view_7_quantize_output_0",
+                "self_attn.transpose_5_quantize_output_0",
+                "dropout1.dropout_quantize_output_0",
                 "add_quantize_input",
-                "add_quantize_other",
                 "add_quantize_output_0",
                 "linear1.linear_quantize_input",
                 "relu_quantize_output_0",
-                "linear2.linear_quantize_input",
+                "dropout.dropout_quantize_output_0",
                 "linear2.linear_quantize_output_0",
+                "dropout2.dropout_quantize_output_0",
                 "add_1_quantize_input",
-                "add_1_quantize_other",
                 "add_1_quantize_output_0",
             },
-            (),
+            [
+                (
+                    "self_attn.transpose_quantize_input",
+                    "self_attn.transpose_quantize_output_0",
+                    "add_quantize_input",
+                ),
+                (
+                    "self_attn.view_7_quantize_output_0",
+                    "self_attn.transpose_5_quantize_output_0",
+                    "dropout1.dropout_quantize_output_0",
+                ),
+                ("linear1.linear_quantize_input", "add_1_quantize_input"),
+                ("relu_quantize_output_0", "dropout.dropout_quantize_output_0"),
+                ("linear2.linear_quantize_output_0", "dropout2.dropout_quantize_output_0"),
+            ],
             id="transformer_encoder_layer",
         ),
     ],
@@ -336,8 +353,10 @@ def test_pattern_aware_placement_on_models(model_cls, shapes, expected, shared, 
     # Shared quantizers are replaced under all of their names.
     finalized = requantizer.finalize(backend=ExportBackend.CoreML)
     assert not activation_fq_names(finalized)
+    torch_quantizer, torch_prepared = prepare(copy.deepcopy(model), inputs)
+    torch_prepared.load_state_dict(state_dict)
     with torch.no_grad():
-        expected_output = quantizer.finalize(backend=ExportBackend._TORCH)(*inputs)
+        expected_output = torch_quantizer.finalize(backend=ExportBackend.Torch)(*inputs)
     finalized = quantizer.finalize(backend=ExportBackend.CoreAI)
     assert not activation_fq_names(finalized)
     for group in shared:

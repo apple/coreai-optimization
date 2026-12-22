@@ -107,7 +107,7 @@ def _is_conv_transpose_node(node: Node) -> bool:
     )
 
 
-def _is_conv_or_conv_transpose_node(node: Node) -> bool:
+def is_conv_or_conv_transpose_node(node: Node) -> bool:
     """Check if node is a conv or conv_transpose operation.
 
     Args:
@@ -264,12 +264,12 @@ def _find_conv_for_bn(bn_node: Node) -> Node | None:
             div_node,
             torch.ops.aten.div.Tensor,
         )
-        if conv_node is not None and _is_conv_or_conv_transpose_node(conv_node):
+        if conv_node is not None and is_conv_or_conv_transpose_node(conv_node):
             return conv_node
 
     # Try pattern 2: batch_norm <== div <== conv (conv.bias=False, e.g., ResNet)
     conv_node = _get_first_input_node_if_matches(input_node, torch.ops.aten.div.Tensor)
-    if conv_node is not None and _is_conv_or_conv_transpose_node(conv_node):
+    if conv_node is not None and is_conv_or_conv_transpose_node(conv_node):
         return conv_node
 
     return None

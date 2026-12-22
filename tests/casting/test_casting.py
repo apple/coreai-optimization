@@ -231,6 +231,42 @@ class TestCastFp32ToFp16:
 class TestCastInt32ToInt16:
     """Test cast_int32_to_int16."""
 
+    @pytest.mark.parametrize("branching", [False, True])
+    @pytest.mark.parametrize(
+        "input_dtype,intermediate_dtype,values",
+        [
+            (torch.float16, torch.bfloat16, [1.0009765625, 65504.0, 0.333251953125]),
+            (torch.bfloat16, torch.float16, [1e5, 1e-38]),
+            (torch.float8_e4m3fn, torch.float8_e5m2, [1.125, 0.015625]),
+            (torch.float8_e5m2, torch.float8_e4m3fn, [512.0, 0.0000152587890625]),
+        ],
+    )
+    def test_preserves_lossy_float_casts(
+        self,
+        input_dtype: torch.dtype,
+        intermediate_dtype: torch.dtype,
+        values: list[float],
+        branching: bool,
+    ) -> None:
+        """Integer casting must preserve rounding, overflow, and underflow in float casts."""
+
+        class Model(nn.Module):
+            def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, ...]:
+                intermediate = x.to(intermediate_dtype)
+                result = intermediate.to(torch.float32)
+                return (result, intermediate) if branching else (result,)
+
+        model = Model().eval()
+        example_input = torch.tensor(values, dtype=input_dtype)
+        expected = model(example_input)
+        ep = torch.export.export(model, (example_input,))
+
+        cast_int32_to_int16(ep)
+
+        actual = ep.module()(example_input)
+        # Compare the FP32 output, since assert_close does not support all FP8 kernels.
+        torch.testing.assert_close(actual[0], expected[0], rtol=0, atol=0, equal_nan=True)
+
     def test_int_data_model(self):
         """Int64 data ops narrowed to int16, but embedding indices stay wide."""
         model = _IntDataModel().eval()
@@ -335,6 +371,7 @@ def quantized_ep_and_input(request):
     return ep, example_input
 
 
+@pytest.mark.requires_coreai
 class TestCastAfterQuantization:
     """Test that casting works correctly on quantized (weight-only int8) models."""
 
@@ -422,3 +459,393 @@ class TestCastFullModels:
 
         reduction = 1 - _total_param_bytes(ep) / before_bytes
         assert reduction >= 0.45, f"Weight reduction only {reduction:.0%}"
+
+
+# =============================================================================
+# Selective Op Skipping tests
+# =============================================================================
+class _ActivationOverflowModel(nn.Module):
+    """Model that triggers FP16 activation overflow in intermediate ops.
+
+    At x = 15.0:
+    exp(15.0) ~ 3.27e6 > 65504 (overflows to inf in FP16).
+    log1p(exp(15.0)) ~ 15.0 (fits comfortably in FP16).
+    """
+
+    def forward(self, x):
+        return torch.log1p(torch.exp(x))
+
+
+class _TwoExpModel(nn.Module):
+    """Model with two separate exp operations."""
+
+    def forward(self, x):
+        a = torch.exp(x)
+        b = torch.exp(a * 0.001)
+        return b
+
+
+class _CreationModel(nn.Module):
+    """Model with tensor creation op."""
+
+    def forward(self, x):
+        c = torch.ones_like(x)
+        return x + c
+
+
+class TestSelectiveOpSkipping:
+    """Tests for selective op skipping in FP16 casting."""
+
+    def test_ignored_op_prevents_activation_overflow(self):
+        """Ignoring exp and log1p keeps intermediate ops in FP32, preventing inf."""
+        model = _ActivationOverflowModel().eval()
+        x = torch.tensor([[15.0]])
+
+        # Baseline: standard casting overflows to inf
+        ep_std = _export(model, x)
+        cast_fp32_to_fp16(ep_std)
+        out_std = _run_ep(ep_std, x.half())
+        assert torch.isinf(out_std).any(), "Expected inf without ignored_ops"
+
+        # With ignored_ops: stays finite and matches reference
+        ep_skipped = _export(model, x)
+        cast_fp32_to_fp16(ep_skipped, ignored_ops={torch.ops.aten.exp, torch.ops.aten.log1p})
+        out_skipped = _run_ep(ep_skipped, x.half())
+        assert not torch.isinf(out_skipped).any(), "Expected finite output with ignored_ops"
+        assert torch.allclose(out_skipped.float(), x, atol=1e-3)
+
+    @pytest.mark.parametrize(
+        "spec",
+        [
+            pytest.param({torch.ops.aten.exp.default}, id="op_overload_set"),
+            pytest.param([torch.ops.aten.exp.default], id="op_overload_list"),
+            pytest.param({torch.ops.aten.exp}, id="op_overload_packet_set"),
+            pytest.param([torch.ops.aten.exp], id="op_overload_packet_list"),
+            pytest.param(torch.ops.aten.exp, id="single_op_packet"),
+            pytest.param(torch.ops.aten.exp.default, id="single_op_overload"),
+            pytest.param(
+                lambda node: node.target == torch.ops.aten.exp.default, id="predicate_target"
+            ),
+            pytest.param(lambda node: node.name.startswith("exp"), id="predicate_name"),
+        ],
+    )
+    def test_ignored_op_matching_types(self, spec):
+        """All supported op identifier formats correctly preserve op in FP32."""
+        model = _ActivationOverflowModel().eval()
+        x = torch.tensor([[1.0]])
+        ep = _export(model, x)
+
+        cast_fp32_to_fp16(ep, ignored_ops=spec)
+
+        # exp node must have float32 output dtype
+        exp_node = next(
+            n
+            for n in ep.graph.nodes
+            if n.op == "call_function" and n.target == torch.ops.aten.exp.default
+        )
+        assert exp_node.meta["val"].dtype == torch.float32
+
+    def test_target_specific_node_name(self):
+        """Targeting a specific node name via predicate preserves only that instance in FP32."""
+        model = _TwoExpModel().eval()
+        x = torch.tensor([[1.0]])
+        ep = _export(model, x)
+
+        exp_nodes = [
+            n
+            for n in ep.graph.nodes
+            if n.op == "call_function" and n.target == torch.ops.aten.exp.default
+        ]
+        assert len(exp_nodes) == 2
+        second_node_name = exp_nodes[1].name
+
+        # Ignore only the second exp node via predicate function
+        cast_fp32_to_fp16(ep, ignored_ops=lambda node: node.name == second_node_name)
+
+        assert exp_nodes[0].meta["val"].dtype == torch.float16
+        assert exp_nodes[1].meta["val"].dtype == torch.float32
+
+    def test_consecutive_ignored_ops_eliminate_redundant_casts(self):
+        """Consecutive ignored ops do not have redundant intermediate casts between them."""
+        model = _ActivationOverflowModel().eval()
+        x = torch.tensor([[1.0]])
+        ep = _export(model, x)
+
+        cast_fp32_to_fp16(ep, ignored_ops={torch.ops.aten.exp, torch.ops.aten.log1p})
+
+        # There should be NO cast between exp and log1p
+        exp_node = next(
+            n
+            for n in ep.graph.nodes
+            if n.op == "call_function" and n.target == torch.ops.aten.exp.default
+        )
+        log1p_node = next(
+            n
+            for n in ep.graph.nodes
+            if n.op == "call_function" and n.target == torch.ops.aten.log1p.default
+        )
+
+        # log1p's direct argument should be exp_node directly, not an intermediate cast
+        assert log1p_node.args[0] is exp_node
+
+    def test_ignored_creation_op(self):
+        """Ignored creation op remains FP32."""
+        model = _CreationModel().eval()
+        x = torch.randn(2, 2)
+        ep = _export(model, x)
+
+        cast_fp32_to_fp16(ep, ignored_ops={torch.ops.aten.full_like})
+
+        full_node = next(
+            n for n in ep.graph.nodes if n.op == "call_function" and "full_like" in str(n.target)
+        )
+        assert full_node.meta["val"].dtype == torch.float32
+
+    def test_cast_to_16_bit_precision_forwards_ignored_ops(self):
+        """cast_to_16_bit_precision forwards ignored_ops to FP16 casting."""
+        model = _ActivationOverflowModel().eval()
+        x = torch.tensor([[15.0]])
+        ep = _export(model, x)
+
+        cast_to_16_bit_precision(ep, ignored_ops={torch.ops.aten.exp, torch.ops.aten.log1p})
+        out = _run_ep(ep, x.half())
+        assert not torch.isinf(out).any()
+        assert torch.allclose(out.float(), x, atol=1e-3)
+
+
+# =============================================================================
+# Dynamic Activation Range Calibration tests
+# =============================================================================
+class TestDynamicActivationCalibration:
+    """End-to-end tests for dynamic activation range calibration in FP16 casting."""
+
+    def test_dynamic_calibration_prevents_activation_overflow(self):
+        """Supplying calibration data automatically prevents FP16 overflow."""
+        model = _ActivationOverflowModel().eval()
+        x = torch.tensor([[15.0]])
+        ref = model(x)
+
+        ep = _export(model, x)
+        cast_fp32_to_fp16(ep, calibration_data=[x])
+        out = _run_ep(ep, x.half())
+
+        assert not torch.isinf(out).any(), "Expected finite output with calibration_data"
+        assert torch.allclose(out.float(), ref, atol=1e-3)
+
+        # Inspect graph: overflowing ops remain in FP32 with boundary casts
+        exp_node = next(
+            n
+            for n in ep.graph.nodes
+            if n.op == "call_function" and n.target == torch.ops.aten.exp.default
+        )
+        log1p_node = next(
+            n
+            for n in ep.graph.nodes
+            if n.op == "call_function" and n.target == torch.ops.aten.log1p.default
+        )
+        assert exp_node.meta["val"].dtype == torch.float32
+        assert log1p_node.meta["val"].dtype == torch.float32
+
+        # Check cast to FP32 before exp
+        cast_to_fp32 = exp_node.args[0]
+        assert cast_to_fp32.target == torch.ops.aten._to_copy.default
+        assert cast_to_fp32.kwargs.get("dtype") == torch.float32
+
+        # Check cast back to FP16 after log1p before graph output
+        output_node = next(n for n in ep.graph.nodes if n.op == "output")
+        cast_to_fp16 = output_node.args[0][0]
+        assert cast_to_fp16.target == torch.ops.aten._to_copy.default
+        assert cast_to_fp16.kwargs.get("dtype") == torch.float16
+
+    def test_dynamic_calibration_dataloader(self):
+        """PyTorch DataLoader yielding sample tuples works seamlessly."""
+        model = _ActivationOverflowModel().eval()
+        x = torch.tensor([[15.0]])
+        ref = model(x)
+
+        dataset = [(x,), (x,)]
+        loader = torch.utils.data.DataLoader(dataset, batch_size=1)
+
+        ep = _export(model, x)
+        cast_fp32_to_fp16(ep, calibration_data=loader)
+        out = _run_ep(ep, x.half())
+
+        assert not torch.isinf(out).any()
+        assert torch.allclose(out.float(), ref, atol=1e-3)
+
+        exp_node = next(
+            n
+            for n in ep.graph.nodes
+            if n.op == "call_function" and n.target == torch.ops.aten.exp.default
+        )
+        assert exp_node.meta["val"].dtype == torch.float32
+
+    def test_dynamic_calibration_no_overflow_model(self):
+        """Model without overflow retains >= 95% FP16 ops and expected weight reduction."""
+        model = SimpleModel().eval()
+        x = torch.randn(1, 1, 28, 28)
+        ep = _export(model, x)
+        before_bytes = _total_param_bytes(ep)
+
+        cast_fp32_to_fp16(ep, calibration_data=[x])
+        out = _run_ep(ep, x.half())
+        ref = _run_ep(_export(model, x), x)
+
+        snr = _snr_db(ref, out)
+        assert snr > 30, f"SNR too low: {snr:.1f} dB"
+
+        ratio = _fp16_ratio(_count_op_dtypes(ep))
+        assert ratio >= 0.95, f"Expected >= 95% FP16 ops, got {ratio:.0%}"
+
+        reduction = 1 - _total_param_bytes(ep) / before_bytes
+        assert reduction >= 0.45, f"Weight reduction only {reduction:.0%}"
+
+    def test_dynamic_calibration_with_ignored_ops(self):
+        """Passing both calibration_data and ignored_ops respects both exclusions."""
+        model = _ActivationOverflowModel().eval()
+        x = torch.tensor([[1.0]])  # x=1 does not overflow exp
+        ep = _export(model, x)
+
+        # Explicitly ignore exp via ignored_ops even though calibration doesn't overflow
+        cast_fp32_to_fp16(ep, ignored_ops={torch.ops.aten.exp}, calibration_data=[x])
+
+        exp_node = next(
+            n
+            for n in ep.graph.nodes
+            if n.op == "call_function" and n.target == torch.ops.aten.exp.default
+        )
+        assert exp_node.meta["val"].dtype == torch.float32
+        assert exp_node.args[0].target == torch.ops.aten._to_copy.default
+        assert exp_node.args[0].kwargs.get("dtype") == torch.float32
+
+    def test_cast_to_16_bit_precision_forwards_calibration_data(self):
+        """cast_to_16_bit_precision forwards calibration_data to FP16 casting."""
+        model = _ActivationOverflowModel().eval()
+        x = torch.tensor([[15.0]])
+        ref = model(x)
+
+        ep = _export(model, x)
+        cast_to_16_bit_precision(ep, calibration_data=[x])
+        out = _run_ep(ep, x.half())
+
+        assert not torch.isinf(out).any()
+        assert torch.allclose(out.float(), ref, atol=1e-3)
+
+        exp_node = next(
+            n
+            for n in ep.graph.nodes
+            if n.op == "call_function" and n.target == torch.ops.aten.exp.default
+        )
+        assert exp_node.meta["val"].dtype == torch.float32
+
+    def test_attention_logit_overflow_preserved_in_fp32(self):
+        """Attention dot-product logits exceeding 65504 are preserved in FP32."""
+
+        class _AttentionBlock(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.q = nn.Linear(32, 32)
+                self.k = nn.Linear(32, 32)
+                self.v = nn.Linear(32, 32)
+
+            def forward(self, x):
+                q = self.q(x)
+                k = self.k(x)
+                v = self.v(x)
+                scores = torch.matmul(q, k.transpose(-2, -1))
+                attn = torch.softmax(scores, dim=-1)
+                return torch.matmul(attn, v)
+
+        torch.manual_seed(42)
+        model = _AttentionBlock().eval()
+        with torch.no_grad():
+            model.q.weight.mul_(150.0)
+            model.k.weight.mul_(150.0)
+
+        x = torch.randn(2, 4, 32)
+        ref = model(x)
+        assert not torch.isinf(ref).any()
+
+        ep = _export(model, x)
+        cast_fp32_to_fp16(ep, calibration_data=[x])
+        out = _run_ep(ep, x.half())
+
+        assert not torch.isinf(out).any()
+        assert torch.allclose(out.float(), ref, atol=1e-2, rtol=1e-2)
+
+        # The overflowing matmul and softmax should remain in FP32
+        softmax_node = next(
+            n for n in ep.graph.nodes if n.op == "call_function" and "_softmax" in str(n.target)
+        )
+        assert softmax_node.meta["val"].dtype == torch.float32
+
+        # Check cast-back to FP16 exists after softmax
+        softmax_cast = next(
+            n
+            for n in ep.graph.nodes
+            if n.op == "call_function"
+            and n.target == torch.ops.aten._to_copy.default
+            and n.args[0] is softmax_node
+        )
+        assert softmax_cast.kwargs.get("dtype") == torch.float16
+
+    def test_dynamic_calibration_union_of_overflowing_nodes_across_samples(self):
+        """Union of overflowing nodes across distinct calibration samples stays in FP32."""
+
+        class _TwoBranchModel(nn.Module):
+            def forward(self, x):
+                # Branch A
+                branch_a = torch.log1p(torch.exp(x[:, 0]))
+                # Branch B
+                branch_b = torch.log1p(torch.exp(x[:, 1]))
+                return branch_a + branch_b
+
+        model = _TwoBranchModel().eval()
+        # Sample A overflows branch A (exp(15) > 65504), but not branch B (exp(1) ~ 2.7)
+        sample_a = torch.tensor([[15.0, 1.0]])
+        # Sample B overflows branch B (exp(15) > 65504), but not branch A (exp(1) ~ 2.7)
+        sample_b = torch.tensor([[1.0, 15.0]])
+
+        # Baseline: calibrating with only sample A keeps branch A in FP32 and casts branch B to FP16
+        ep_single = _export(model, sample_a)
+        cast_fp32_to_fp16(ep_single, calibration_data=[sample_a])
+        exp_single = [
+            n
+            for n in ep_single.graph.nodes
+            if n.op == "call_function" and n.target == torch.ops.aten.exp.default
+        ]
+        assert [n.meta["val"].dtype for n in exp_single] == [torch.float32, torch.float16]
+
+        # Calibrating with both samples preserves the union (both branches) in FP32
+        ep = _export(model, sample_a)
+        cast_fp32_to_fp16(ep, calibration_data=[sample_a, sample_b])
+
+        # Verify both exp nodes remain in FP32
+        exp_nodes = [
+            n
+            for n in ep.graph.nodes
+            if n.op == "call_function" and n.target == torch.ops.aten.exp.default
+        ]
+        assert len(exp_nodes) == 2
+        for node in exp_nodes:
+            assert node.meta["val"].dtype == torch.float32
+            # Boundary cast to FP32 before exp
+            assert node.args[0].target == torch.ops.aten._to_copy.default
+            assert node.args[0].kwargs.get("dtype") == torch.float32
+
+        # Verify both log1p nodes remain in FP32
+        log1p_nodes = [
+            n
+            for n in ep.graph.nodes
+            if n.op == "call_function" and n.target == torch.ops.aten.log1p.default
+        ]
+        assert len(log1p_nodes) == 2
+        for node in log1p_nodes:
+            assert node.meta["val"].dtype == torch.float32
+
+        # Verify numerical correctness for both samples
+        for sample in [sample_a, sample_b]:
+            ref = model(sample)
+            out = _run_ep(ep, sample.half())
+            assert not torch.isinf(out).any()
+            assert torch.allclose(out.float(), ref, atol=1e-3)

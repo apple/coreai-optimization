@@ -140,16 +140,22 @@ class ExportBackend(_StrEnum, metaclass=_DeprecatedMemberEnumMeta):
     Each member is a string value representing the backend format.
 
     Attributes:
+        Torch: Plain PyTorch model for fast inference (e.g. running evals). Weight
+            compression is folded into dense weights; activation fake quantization
+            is kept.
         CoreML: Core ML format with compression metadata buffers.
         CoreAI: Core AI format with custom ops.
 
     """
 
-    _TORCH = auto()
+    Torch = auto()
     CoreML = auto()
     CoreAI = auto()
 
-    __deprecated_aliases__: ClassVar[dict[str, str]] = {"MIL": "CoreML", "MLIR": "CoreAI"}
+    __deprecated_aliases__: ClassVar[dict[str, str]] = {
+        "MIL": "CoreML",
+        "MLIR": "CoreAI",
+    }
 
     if TYPE_CHECKING:
         # Surface the deprecated aliases above for static type checkers.
@@ -163,8 +169,27 @@ class ExportBackend(_StrEnum, metaclass=_DeprecatedMemberEnumMeta):
 class CoreMLExportError(ValueError):
     """Raised when a model cannot be exported to the CoreML backend."""
 
-    def __init__(self, dtype: Any, context: str) -> None:
-        super().__init__(
-            f"CoreML export does not support dtype {dtype} on {context}. "
-            f"Use backend=ExportBackend.CoreAI instead."
-        )
+    def __init__(self, message: str) -> None:
+        super().__init__(f"{message} Use backend=ExportBackend.CoreAI instead.")
+
+    @classmethod
+    def from_dtype(cls, dtype: Any, context: str) -> CoreMLExportError:
+        """Build the error for an unsupported weight/activation/LUT dtype."""
+        return cls(f"CoreML export does not support dtype {dtype} on {context}.")
+
+    @classmethod
+    def from_config(cls, config: object, context: str) -> CoreMLExportError:
+        """Build the error for an unsupported quantization config attribute (e.g. granularity)."""
+        return cls(f"CoreML export does not support {type(config).__name__} on {context}.")
+
+
+class DependencyVersionWarning(UserWarning):
+    """Base category for the dependency version checks run at import."""
+
+
+class UntestedTorchVersionWarning(DependencyVersionWarning):
+    """The installed torch is newer than the highest version coreai-opt tests against."""
+
+
+class TorchaoTorchIncompatibilityWarning(DependencyVersionWarning):
+    """The installed torchao and torch are a known-incompatible pair."""

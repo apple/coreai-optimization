@@ -6,16 +6,19 @@
 import logging
 import os
 import tempfile
-from collections.abc import Callable
+import warnings
+from collections.abc import Callable, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from os import PathLike
+from typing import Any
 
 import torch
 import torch.multiprocessing as mp
 import torch.nn.utils.parametrize as P
 from tqdm import tqdm
 
+from coreai_opt._utils.config_utils import ConfigLevel as _ConfigLevel
 from coreai_opt._utils.eager_utils import (
     EagerCompressionComponentBuilderMixin as _EagerCompressionComponentBuilderMixin,
 )
@@ -27,25 +30,31 @@ from coreai_opt._utils.insertion.torch_function import (
 )
 from coreai_opt._utils.spec_utils import PartialConstructor as _PartialConstructor
 from coreai_opt._utils.torch_utils import (
-    move_model_to_eval as _move_model_to_eval,
+    fold_compression_parametrizations as _fold_compression_parametrizations,
+    move_model_to_train as _move_model_to_train,
     remove_compression_parametrizations as _remove_compression_parametrizations,
 )
+from coreai_opt.base_model_compressor import _CompressorLifecycle
 from coreai_opt.common import ExportBackend
-from coreai_opt.config.compression_config import ModuleCompressionConfig
+from coreai_opt.config.compression_config import ModuleCompressionConfig, ModuleConfigDict
 from coreai_opt.config.spec import CompressionTargetTensor
 from coreai_opt.config.spec.base import CompressionSpec
 from coreai_opt.palettization.base_palettizer import _BasePalettizer
 from coreai_opt.palettization.config.palettization_config import (
     KMeansPalettizerConfig,
+    PATSchedule,
 )
 from coreai_opt.palettization.spec.fake_palettize import (
     _disable_fake_palett,
-    _disable_observer,
     _enable_fake_palett,
-    _enable_observer,
+    _FakePalettizeImplBase,
 )
 
-from ._prepare_for_export import prepare_for_mil_export, prepare_for_mlir_export
+from ._prepare_for_export import (
+    prepare_for_mil_export as _prepare_for_mil_export,
+    prepare_for_mlir_export as _prepare_for_mlir_export,
+)
+from ._vector_kmeans import vector_kmeans_backend as _vector_kmeans_backend
 from .kmeans_fake_palettize import _KMeansFakePalettize
 from .supported_ops_registry import _KMeansPalettizerSupportedOpsRegistry
 
@@ -60,19 +69,19 @@ class _FakePalettInfo:
     """Metadata about _KMeansFakePalettize module and its associated module / param"""
 
     module: torch.nn.Module
-    module_name: str
     attr_name: str
     idx: int
     fp_module: _KMeansFakePalettize
     weight: torch.Tensor
 
-    @property
-    def layer_name(self) -> str:
-        return f"{self.module_name}.{self.attr_name}" if self.module_name else self.attr_name
+
+def _clusters_on_gpu(fp_module: _KMeansFakePalettize) -> bool:
+    """Whether this module's tensor clusters on the GPU: vector palettization with CUDA."""
+    return fp_module.cluster_dim > 1 and torch.cuda.is_available()
 
 
 def _calculate_centroids_for_module(
-    args: tuple[_KMeansFakePalettize, torch.Tensor, str],
+    args: tuple[_KMeansFakePalettize, torch.Tensor],
 ) -> _KMeansFakePalettize:
     """Compute centroids for a single _KMeansFakePalettize module.
 
@@ -83,24 +92,39 @@ def _calculate_centroids_for_module(
     Invokes ``fp_module.forward(weight)`` to mirror the sequential path.
 
     Args:
-        args (tuple[_KMeansFakePalettize, torch.Tensor, str]): Tuple of
-            ``(fp_module, weight, layer_name)``.
+        args (tuple[_KMeansFakePalettize, torch.Tensor]): Tuple of
+            ``(fp_module, weight)``.
 
     Returns:
         _KMeansFakePalettize: The mutated module, ready to be swapped into
             the parent's parametrization slot.
     """
-    fp_module, weight, layer_name = args
+    fp_module, weight = args
 
     try:
-        fp_module(weight)
+        with torch.no_grad():
+            fp_module(weight)
     except Exception as e:
-        raise RuntimeError(f"Centroid calculation failed for layer {layer_name!r}") from e
-
-    if fp_module._disabled:
-        fp_module._disabled_reason = f"layer {layer_name!r}"
+        raise RuntimeError(
+            f"Centroid calculation failed for weight {fp_module.tensor_fqn!r}"
+        ) from e
 
     return fp_module
+
+
+def _warn_unpalettized_tensors(num_tensors: int) -> None:
+    """Warn that ``prepare()`` left ``num_tensors`` tensors unpalettized.
+
+    Each such tensor is already logged when its FakePalettize module is disabled; this
+    one-line summary makes the outcome visible and points to those logs.
+    """
+    warnings.warn(
+        f"prepare() left {num_tensors} tensor(s) unpalettized because their shapes are "
+        "incompatible with the configured granularity or cluster_dim. See the WARNING logs "
+        "of the 'coreai_opt' logger for the affected tensors.",
+        UserWarning,
+        stacklevel=2,
+    )
 
 
 class KMeansPalettizer(_BasePalettizer, _EagerCompressionComponentBuilderMixin):
@@ -138,10 +162,11 @@ class KMeansPalettizer(_BasePalettizer, _EagerCompressionComponentBuilderMixin):
             optimization_type_name="palettize",
         )
 
-        # Store example inputs for sensitivity-based centroid recomputation
-        self._example_inputs = None
-
         self._num_workers = 1
+
+        self._step_count: int = 0
+        self._fp_to_schedule: dict[_KMeansFakePalettize, PATSchedule] = {}
+        self._module_config_dict: ModuleConfigDict[ModuleCompressionConfig] = {}
 
     @classmethod
     def get_op_type_resolver(cls) -> Callable[[Callable], str | None]:
@@ -150,9 +175,10 @@ class KMeansPalettizer(_BasePalettizer, _EagerCompressionComponentBuilderMixin):
 
     def prepare(
         self,
-        example_inputs: tuple[torch.Tensor],
+        example_inputs: tuple[Any, ...],
         sensitivity_path: str | None = None,
         num_workers: int = 1,
+        state_dict: Mapping[str, torch.Tensor] | None = None,
     ) -> torch.nn.Module:
         """
         Prepare the model for palettization.
@@ -168,9 +194,14 @@ class KMeansPalettizer(_BasePalettizer, _EagerCompressionComponentBuilderMixin):
                 vanilla (non-weighted) k-means clustering is used.
             num_workers: ``1`` runs clustering sequentially. Values greater than
                 ``1`` use ``torch.multiprocessing`` to parallelize clustering
-                across layers. It is recommended to use more than one worker
-                process to parallelize the clustering, especially when multiple
-                CPUs are available. Defaults to ``1``.
+                across layers. It is recommended to use more than one worker process to parallelize
+                the clustering, especially when multiple CPUs are available. Vector
+                palettization (``cluster_dim > 1``) that clusters on a GPU runs in the
+                main process instead, concurrently with the workers. Defaults to ``1``.
+            state_dict: Optional state dict from a model previously prepared
+                with the same config. When provided, buffers are loaded from it
+                instead of running k-means clustering. Fake palettization is left
+                enabled, as a regular ``prepare`` leaves it.
 
         Returns:
             The prepared nn.Module with fake palettization
@@ -178,6 +209,7 @@ class KMeansPalettizer(_BasePalettizer, _EagerCompressionComponentBuilderMixin):
 
         Raises:
             RuntimeError: If the model has already been prepared.
+            RuntimeError: If ``state_dict`` does not match the prepared model.
             ValueError: If ``num_workers`` is less than 1.
         """
         if num_workers < 1:
@@ -191,12 +223,12 @@ class KMeansPalettizer(_BasePalettizer, _EagerCompressionComponentBuilderMixin):
         # Save so calibration_mode's recompute can use the same parallelism.
         self._num_workers = num_workers
 
+        # Cache config dict before prepare() modifies module types.
+        self._module_config_dict = self._config.build_module_config_dict(self._model)
+
         # Prepare the model
         logger.info("Preparing model for palettization")
         prepared_model = self._handler.prepare(self._model, example_inputs=example_inputs)
-
-        # Save example inputs for later use in calibration
-        self._example_inputs = tuple([ip.detach().clone() for ip in example_inputs])
 
         # Load precomputed sensitivities if provided
         if sensitivity_path is not None:
@@ -207,20 +239,21 @@ class KMeansPalettizer(_BasePalettizer, _EagerCompressionComponentBuilderMixin):
             sensitivities = torch.load(sensitivity_path, weights_only=True)
             self._set_sensitivities_in_fake_palettize_modules(sensitivities)
 
-        self._model.apply(_enable_observer)
-        self._model.apply(_disable_fake_palett)
+        if state_dict is None:
+            self._model.apply(_disable_fake_palett)
 
-        if self._num_workers > 1:
-            self._calculate_centroids_parallel(num_workers)
+            self._calculate_centroids()
+
+            # Remove FakePalettize modules that were disabled during the forward
+            # pass due to incompatible granularity or cluster dimensions.
+            num_skipped = self._remove_disabled_fake_palett_modules(self._model)
         else:
-            self._calculate_centroids_sequential(example_inputs)
-
-        # Remove FakePalettize modules that were disabled during the forward
-        # pass due to incompatible granularity or cluster dimensions.
-        self._remove_disabled_fake_palett_modules(self._model)
+            num_skipped = self._remove_incompatible_fake_palett_modules()
+            self._load_prepared_state_dict(self._model, state_dict)
+        if num_skipped:
+            _warn_unpalettized_tensors(num_skipped)
 
         self._model.apply(_enable_fake_palett)
-        self._model.apply(_disable_observer)
 
         # Mark the model as prepared to prevent re-preparation
         self._mark_model_as_prepared(prepared_model)
@@ -229,6 +262,36 @@ class KMeansPalettizer(_BasePalettizer, _EagerCompressionComponentBuilderMixin):
         self._model = prepared_model
 
         return self._model
+
+    def _remove_incompatible_fake_palett_modules(self) -> int:
+        """Remove the modules a normal ``prepare()`` would remove, without clustering.
+
+        Uses a shape-only (meta) compatibility probe, so the structure comes from the
+        config and weight shapes, never from a state dict. Logs each removed weight, as a
+        normal ``prepare()`` does.
+
+        Returns:
+            int: The number of removed modules.
+        """
+        for info in self._collect_fake_palett_info(to_cpu=False):
+            compatible = info.fp_module.check_compatible(info.weight)
+            info.fp_module._disabled = not compatible
+            if not compatible:
+                logger.warning(
+                    "Tensor '%s' (shape: %s) incompatible with configured spec. "
+                    "Skipping palettization.",
+                    info.fp_module.tensor_fqn,
+                    tuple(info.weight.shape),
+                )
+        return self._remove_disabled_fake_palett_modules(self._model)
+
+    def _uninitialized_compression_modules(self, model: torch.nn.Module) -> list[str]:
+        """Return the palettized weights that have no centroids."""
+        return [
+            info.fp_module.tensor_fqn
+            for info in self._collect_fake_palett_info(to_cpu=False)
+            if info.fp_module.centroids is None
+        ]
 
     @contextmanager
     def calibration_mode(
@@ -279,64 +342,131 @@ class KMeansPalettizer(_BasePalettizer, _EagerCompressionComponentBuilderMixin):
                 "Model must be prepared before entering calibration mode. Call prepare() first."
             )
 
-        # Save model checkpoint before modifying gradients
-        checkpoint_path = self._save_model_checkpoint(self._model)
-        self._model.zero_grad()
+        if self._lifecycle is not _CompressorLifecycle.IDLE:
+            raise RuntimeError(
+                f"Cannot enter calibration_mode() while palettizer is {self._lifecycle.value}"
+            )
+        self._lifecycle = _CompressorLifecycle.CALIBRATING
+        checkpoint_path: str | None = None
+        try:
+            # Save model checkpoint before modifying gradients
+            checkpoint_path = self._save_model_checkpoint(self._model)
+            self._model.zero_grad()
 
-        # Helper class for loss computation
-        class CalibrationHelper:
-            def __init__(self, loss_fn):
-                self.loss_fn = loss_fn
-                self.step_called = False
+            # Helper class for loss computation
+            class CalibrationHelper:
+                def __init__(self, loss_fn):
+                    self.loss_fn = loss_fn
+                    self.step_called = False
 
-            def step(self, output: torch.Tensor, target: torch.Tensor):
-                """Compute loss and backward pass."""
-                loss = self.loss_fn(output, target)
-                loss.backward()
-                self.step_called = True
+                def step(self, output: torch.Tensor, target: torch.Tensor):
+                    """Compute loss and backward pass."""
+                    loss = self.loss_fn(output, target)
+                    loss.backward()
+                    self.step_called = True
 
-        # Disable observers and fake palettization for sensitivity computation
-        self._model.apply(_disable_observer)
-        self._model.apply(_disable_fake_palett)
+            # Disable fake palettization for sensitivity computation
+            self._model.apply(_disable_fake_palett)
 
-        calibration_helper = CalibrationHelper(loss_fn)
+            calibration_helper = CalibrationHelper(loss_fn)
 
-        with self._register_grad_square_hooks(self._model):
-            try:
+            with self._register_grad_square_hooks(self._model):
                 yield calibration_helper
-            finally:
-                # Ensure step() was called at least once
-                if not calibration_helper.step_called:
+
+            # Ensure step() was called at least once
+            if not calibration_helper.step_called:
+                raise RuntimeError(
+                    "calibration_mode requires at least one call to step(). "
+                    "No calibration data was processed."
+                )
+
+            # Construct sensitivities
+            sensitivities = self._construct_sensitivities(sensitivity_path)
+
+            # Restore model from checkpoint
+            self._load_model_checkpoint(self._model, checkpoint_path)
+            checkpoint_path = None
+
+            # Set sensitivities in fake palettize modules
+            self._set_sensitivities_in_fake_palettize_modules(sensitivities)
+
+            # Recompute centroids with sensitivities, matching the
+            # parallelism the user opted into at prepare() time.
+            self._calculate_centroids()
+
+        finally:
+            self._model.zero_grad()
+            self._model.apply(_enable_fake_palett)
+            self._lifecycle = _CompressorLifecycle.IDLE
+            if checkpoint_path is not None:
+                try:
+                    self._load_model_checkpoint(self._model, checkpoint_path)
+                except Exception as e:
                     raise RuntimeError(
-                        "calibration_mode requires at least one call to step(). "
-                        "No calibration data was processed."
-                    )
+                        "Failed to restore the model to its pre-calibration state after "
+                        "calibration_mode aborted. The model is now in an inconsistent "
+                        "state and must not be used — reload it before retrying."
+                    ) from e
 
-                # Construct sensitivities
-                sensitivities = self._construct_sensitivities(sensitivity_path)
+    @contextmanager
+    def training_mode(self):
+        """Context manager wrapping a training loop. Mutually exclusive with
+        calibration_mode().
+        """
+        if not self._is_model_prepared(self._model):
+            raise RuntimeError(
+                "Model must be prepared before entering training mode. Call prepare() first."
+            )
 
-                # Restore model from checkpoint
-                self._load_model_checkpoint(self._model, checkpoint_path)
+        if self._lifecycle is not _CompressorLifecycle.IDLE:
+            raise RuntimeError(
+                f"Cannot enter training_mode() while palettizer is {self._lifecycle.value}"
+            )
+        self._lifecycle = _CompressorLifecycle.TRAINING
+        with _move_model_to_train(self._model):
+            try:
+                self._build_fp_to_schedule()
+                self._apply_schedule()
+                yield self
+            finally:
+                self._lifecycle = _CompressorLifecycle.IDLE
 
-                # Set sensitivities in fake palettize modules
-                self._set_sensitivities_in_fake_palettize_modules(sensitivities)
+    def step(self) -> None:
+        """Advance the schedule by one step. Must be called inside training_mode()."""
+        if self._lifecycle is not _CompressorLifecycle.TRAINING:
+            raise RuntimeError("step() must be called inside a training_mode() context.")
+        self._step_count += 1
+        self._apply_schedule()
 
-                # Zero out gradients to clean up squared gradient values from hooks
-                self._model.zero_grad()
+    def _build_fp_to_schedule(self) -> None:
+        if self._fp_to_schedule:
+            return
+        for module_name, module in self._model.named_modules(remove_duplicate=True):
+            if not P.is_parametrized(module):
+                continue
+            for parametrizations in module.parametrizations.values():
+                for param in parametrizations:
+                    if not isinstance(param, _KMeansFakePalettize):
+                        continue
+                    schedule = self._resolve_schedule(module_name)
+                    if schedule is not None:
+                        self._fp_to_schedule[param] = schedule
+                    break
 
-                # Enable observers to recompute LUTs with sensitivities
-                self._model.apply(_enable_observer)
+    def _resolve_schedule(self, module_name: str) -> PATSchedule | None:
+        """Look up the PAT schedule for a module via the config hierarchy."""
+        for level in _ConfigLevel.priority_order():
+            config = self._module_config_dict[level].get(module_name)
+            if config is not None:
+                return config.pat_schedule
+        return None
 
-                # Recompute centroids with sensitivities, matching the
-                # parallelism the user opted into at prepare() time.
-                if self._num_workers > 1:
-                    self._calculate_centroids_parallel(self._num_workers)
-                else:
-                    self._calculate_centroids_sequential(self._example_inputs)
-
-                # Restore normal operation
-                self._model.apply(_enable_fake_palett)
-                self._model.apply(_disable_observer)
+    def _apply_schedule(self) -> None:
+        for fp_module, schedule in self._fp_to_schedule.items():
+            new_state = schedule._compute_state(self._step_count)
+            # On the warm-up -> enabled transition, re-cluster from the current
+            # (warmed-up) weights instead of the frozen prepare-time centroids.
+            fp_module.enable_fake_palett(new_state, reinitialize=new_state)
 
     def _validate_mmap_dir_constraints(
         self,
@@ -360,15 +490,15 @@ class KMeansPalettizer(_BasePalettizer, _EagerCompressionComponentBuilderMixin):
     ) -> torch.nn.Module:
         """Convert palettized model to backend-specific representations.
 
-        Only call ``finalize`` when exporting to a target backend. For torch-based
-        evaluation, use the model returned by ``prepare()`` directly rather than
-        calling ``finalize``.
+        Use ``backend=ExportBackend.Torch`` for fast torch inference (e.g. running
+        evals): palettized weights are folded into dense weights, so the model no
+        longer reconstructs them from the LUT on every forward pass.
 
         Args:
             model (nn.Module | None): Model to finalize. If None, uses the
                 internal prepared model.
-            backend (ExportBackend): Target export backend for the palettized
-                model. Supports CoreAI (default) and CoreML backends.
+            backend (ExportBackend): Target backend for the palettized model.
+                Supports CoreAI (default), CoreML and Torch backends.
             mmap_dir (str | None): If provided, finalized palettized weights are
                 written under this directory and re-loaded as mmap-backed
                 tensors so they don't have to be held in RAM. Only supported
@@ -401,23 +531,20 @@ class KMeansPalettizer(_BasePalettizer, _EagerCompressionComponentBuilderMixin):
 
         # Backend-specific processing
         match backend:
-            case ExportBackend._TORCH:
-                pass
+            case ExportBackend.Torch:
+                _fold_compression_parametrizations(finalized_model, _FakePalettizeImplBase)
 
             case ExportBackend.CoreAI:
-                finalized_model = prepare_for_mlir_export(finalized_model, mmap_dir=mmap_dir)
+                finalized_model = _prepare_for_mlir_export(finalized_model, mmap_dir=mmap_dir)
 
             case ExportBackend.CoreML:
-                finalized_model = prepare_for_mil_export(finalized_model)
+                finalized_model = _prepare_for_mil_export(finalized_model)
 
             case _:
                 msg = f"Unsupported backend: {backend}"
                 raise NotImplementedError(msg)
 
-        # Clear the prepared flag so the finalized model can be further processed
-        # (e.g., by Quantizer for activation quantization after weight palettization)
-        if hasattr(finalized_model, "_coreai_opt_prepared"):
-            delattr(finalized_model, "_coreai_opt_prepared")
+        self._unmark_model_as_prepared(finalized_model)
 
         return finalized_model
 
@@ -432,56 +559,30 @@ class KMeansPalettizer(_BasePalettizer, _EagerCompressionComponentBuilderMixin):
         # Serialize the spec, then layer in the owning module's compressor-specific
         # settings (e.g. enable_fast_kmeans_mode, rounding_precision).
         args = spec.model_dump_preserve_objects()
-        args.update(module_config._get_compressor_specific_settings())
+        args.update(module_config._get_fake_module_kwargs())
         return _KMeansFakePalettize.with_args(**args)
 
-    def _calculate_centroids_sequential(self, example_inputs: tuple[torch.Tensor]) -> None:
-        """Run a forward pass to calculate centroids, with a per-layer progress bar."""
-        fp_modules: list[_KMeansFakePalettize] = []
-        for _, module in self._model.named_modules(remove_duplicate=True):
-            if not P.is_parametrized(module):
-                continue
-            for parametrizations in module.parametrizations.values():
-                for p in parametrizations:
-                    if isinstance(p, _KMeansFakePalettize):
-                        fp_modules.append(p)
-                        break
+    def _collect_fake_palett_info(self, *, to_cpu: bool) -> list[_FakePalettInfo]:
+        """Collect one ``_FakePalettInfo`` per ``_KMeansFakePalettize`` parametrization.
 
-        progress = tqdm(total=len(fp_modules), desc="Palettizing layers (num_workers=1)")
-        seen: set[int] = set()
-
-        def _tick(module, _inputs, _output):
-            if id(module) not in seen:
-                seen.add(id(module))
-                progress.update(1)
-
-        handles = [m.register_forward_hook(_tick) for m in fp_modules]
-        try:
-            with _move_model_to_eval(self._model):
-                with torch.no_grad():
-                    self._model(*example_inputs)
-        finally:
-            for h in handles:
-                h.remove()
-            progress.close()
-
-    def _calculate_centroids_parallel(self, num_workers: int) -> None:
-        """Compute centroids for all _KMeansFakePalettize modules in parallel."""
-        # Track parametrization slot (module, attr_name, idx) so the worker's
-        # mutated module can be swapped back in. Whole-module swap means every
-        # buffer and plain attribute round-trips automatically.
+        Records the parametrization slot (module, attr_name, idx) so a
+        (worker-mutated) module can be swapped back in, plus the layer's dense
+        weight. ``to_cpu`` moves each weight to CPU, required when the weight is
+        shipped to a spawned worker process.
+        """
         fp_info: list[_FakePalettInfo] = []
-        for module_name, module in self._model.named_modules(remove_duplicate=True):
+        for _module_name, module in self._model.named_modules(remove_duplicate=True):
             if not P.is_parametrized(module):
                 continue
             for attr_name, parametrizations in module.parametrizations.items():
                 for idx, p in enumerate(parametrizations):
                     if isinstance(p, _KMeansFakePalettize):
-                        weight = parametrizations.original.detach().cpu()
+                        weight = parametrizations.original.detach()
+                        if to_cpu:
+                            weight = weight.cpu()
                         fp_info.append(
                             _FakePalettInfo(
                                 module=module,
-                                module_name=module_name,
                                 attr_name=attr_name,
                                 idx=idx,
                                 fp_module=p,
@@ -489,39 +590,109 @@ class KMeansPalettizer(_BasePalettizer, _EagerCompressionComponentBuilderMixin):
                             )
                         )
                         break
+        return fp_info
 
+    def _calculate_centroids(self) -> None:
+        """Compute centroids for every ``_KMeansFakePalettize`` module.
+
+        With a CUDA GPU, vector-palettized tensors (``cluster_dim > 1``) run on it in this
+        process, one after another, since a single GPU serializes them anyway, while scalar
+        tensors run across ``num_workers`` worker processes at the same time. Without a GPU,
+        all tensors run across the workers. Routing is per tensor, so the states of one
+        module can go different ways. Without a GPU, vector tensors use scikit-learn, or
+        the torch backend on CPU (with a warning) if scikit-learn is not installed.
+        """
+        fp_info = self._collect_fake_palett_info(to_cpu=False)
         if not fp_info:
             return
 
-        # Cap worker count at the number of layers to avoid idle processes.
-        effective_workers = min(num_workers, len(fp_info))
+        on_gpu = [_clusters_on_gpu(info.fp_module) for info in fp_info]
+        gpu_info = [info for info, gpu in zip(fp_info, on_gpu, strict=True) if gpu]
+        cpu_info = [info for info, gpu in zip(fp_info, on_gpu, strict=True) if not gpu]
+        if gpu_info:
+            logger.info(
+                "Clustering %d vector-palettized tensors on the GPU (unweighted Lloyd "
+                "iterations: %s) and %d tensors on CPU (num_workers=%d)",
+                len(gpu_info),
+                _vector_kmeans_backend(has_sensitivities=False),
+                len(cpu_info),
+                self._num_workers,
+            )
+        elif any(info.fp_module.cluster_dim > 1 for info in cpu_info):
+            # Warn once, before any workers start, if scikit-learn is missing.
+            _vector_kmeans_backend(has_sensitivities=False)
+
+        if self._num_workers <= 1 or not cpu_info:
+            self._calculate_centroids_sequential(fp_info)
+            return
+
+        # Cap worker count at the number of tensors to avoid idle processes.
+        effective_workers = min(self._num_workers, len(cpu_info))
         logger.info(
-            f"Calculating centroids for {len(fp_info)} layers "
+            f"Calculating centroids for {len(cpu_info)} layers "
             f"in parallel with {effective_workers} workers"
         )
-
-        # spawn (not fork) so workers don't inherit the parent's CUDA context
-        # or other process-global state.
-        pool_args = [(info.fp_module, info.weight, info.layer_name) for info in fp_info]
+        # spawn (not fork) so workers don't inherit the parent's CUDA context or other
+        # process-global state.
+        pool_args = [(info.fp_module, info.weight.cpu()) for info in cpu_info]
         ctx = mp.get_context("spawn")
         with ctx.Pool(processes=effective_workers) as pool:
+            pending = pool.imap(_calculate_centroids_for_module, pool_args)
+            # The GPU tensors cluster here while the workers handle the CPU tensors.
+            self._calculate_centroids_sequential(gpu_info)
             results = list(
                 tqdm(
-                    pool.imap(_calculate_centroids_for_module, pool_args),
-                    total=len(fp_info),
-                    desc=f"Palettizing layers (num_workers={num_workers})",
+                    pending,
+                    total=len(cpu_info),
+                    desc=f"Palettizing layers (num_workers={effective_workers})",
                 )
             )
+        self._apply_centroid_results(cpu_info, results)
 
+    def _calculate_centroids_sequential(self, fp_info: list[_FakePalettInfo]) -> None:
+        """Compute centroids for the given ``_KMeansFakePalettize`` modules in-process.
+
+        Each layer's centroids are computed by invoking ``fp_module(weight)`` directly.
+        Palettization centroids depend only on the layer weight, so this needs no model
+        forward -- and therefore no example inputs.
+
+        Args:
+            fp_info (list[_FakePalettInfo]): The modules to compute centroids for.
+        """
+        if not fp_info:
+            return
+        results = [
+            _calculate_centroids_for_module((info.fp_module, info.weight))
+            for info in tqdm(fp_info, desc="Palettizing layers (num_workers=1)")
+        ]
+        self._apply_centroid_results(fp_info, results)
+
+    def _apply_centroid_results(
+        self,
+        fp_info: list[_FakePalettInfo],
+        results: list[_KMeansFakePalettize],
+    ) -> None:
+        """Swap each computed ``_KMeansFakePalettize`` back into its slot.
+
+        ``ParametrizationList`` supports item assignment, so this swaps the
+        module into the live model without touching the surrounding
+        parametrization registration. In the parallel path ``results`` holds the
+        workers' returned copies; in-process they are the same live objects
+        (mutated in place), so the assignment is a harmless no-op there.
+
+        Workers cluster on CPU, so each module is moved to its weight's device here;
+        ``indices`` stay CPU-resident.
+        """
         for info, new_fp in zip(fp_info, results, strict=True):
-            if getattr(new_fp, "_disabled", False):
-                logger.warning(
-                    f"Disabling palettization for a module: "
-                    f"{getattr(new_fp, '_disabled_reason', '')}"
-                )
-            # ParametrizationList supports item assignment; this swaps the
-            # worker's mutated module into the live model without touching
-            # the surrounding parametrization registration.
+            if new_fp.is_disabled():
+                logger.warning("Disabling palettization for weight '%s'", new_fp.tensor_fqn)
+
+            # Set new_fp contents to the correct device except for indices (which remains on cpu).
+            # Temporarily set new_fp.indices to None to prevent moving it to the device before it
+            # is set back to cpu.
+            indices, new_fp.indices = new_fp.indices, None
+            new_fp.to(info.weight.device)
+            new_fp.indices = indices
             info.module.parametrizations[info.attr_name][info.idx] = new_fp
 
     @staticmethod
@@ -616,7 +787,10 @@ class KMeansPalettizer(_BasePalettizer, _EagerCompressionComponentBuilderMixin):
                     for p in parametrizations:
                         if isinstance(p, _KMeansFakePalettize):
                             param_name = ".".join(
-                                [module_name, "parametrizations", attr_name, "original"]
+                                filter(
+                                    None,
+                                    [module_name, "parametrizations", attr_name, "original"],
+                                )
                             )
                             if param_name not in sensitivity_dict:
                                 logger.error(f"No sensitivity value found for {param_name}")
@@ -698,7 +872,10 @@ class KMeansPalettizer(_BasePalettizer, _EagerCompressionComponentBuilderMixin):
                             continue
                         if p.sensitivities is not None:
                             param_name = ".".join(
-                                [module_name, "parametrizations", attr_name, "original"]
+                                filter(
+                                    None,
+                                    [module_name, "parametrizations", attr_name, "original"],
+                                )
                             )
                             sensitivity_dict[param_name] = p.sensitivities.cpu()
                         break
@@ -718,25 +895,31 @@ class KMeansPalettizer(_BasePalettizer, _EagerCompressionComponentBuilderMixin):
             return checkpoint_path
 
     @staticmethod
-    def _load_model_checkpoint(model: torch.nn.Module, checkpoint_path: str):
+    def _load_model_checkpoint(model: torch.nn.Module, checkpoint_path: str) -> None:
         """Restore model checkpoint from specified checkpoint path."""
-        if checkpoint_path is not None and os.path.exists(checkpoint_path):
-            logger.debug(
-                f"Restoring model from checkpoint {checkpoint_path} "
-                "before setting sensitivities and recomputing centroids"
-            )
+        if checkpoint_path is None or not os.path.exists(checkpoint_path):
+            raise RuntimeError(f"Failed to load model checkpoint from path: {checkpoint_path}")
+        logger.debug(
+            f"Restoring model from checkpoint {checkpoint_path} "
+            "before setting sensitivities and recomputing centroids"
+        )
+        try:
             model.load_state_dict(torch.load(checkpoint_path, weights_only=True))
-            # Clean up temporary checkpoint file
+        finally:
             logger.debug(f"Removing temporary checkpoint {checkpoint_path}")
-            os.unlink(checkpoint_path)
-        else:
-            logger.error(f"Failed to load model checkpoint from path: {checkpoint_path}")
+            if os.path.exists(checkpoint_path):
+                os.unlink(checkpoint_path)
 
     @staticmethod
-    def _remove_disabled_fake_palett_modules(model: torch.nn.Module) -> None:
-        """Remove FakePalettize modules that were disabled during the forward pass."""
+    def _remove_disabled_fake_palett_modules(model: torch.nn.Module) -> int:
+        """Remove FakePalettize modules that were disabled during the forward pass.
+
+        Returns:
+            int: The number of removed modules.
+        """
         disabled_fp = {
             m for m in model.modules() if isinstance(m, _KMeansFakePalettize) and m.is_disabled()
         }
         if disabled_fp:
             _remove_compression_parametrizations(model, disabled_fp)
+        return len(disabled_fp)

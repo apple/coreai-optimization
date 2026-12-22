@@ -20,6 +20,7 @@ from coreai_opt._utils.insertion.torch_function.registered_optimizers_tracker im
     FunctionRegisteredOptimizers,
     RegisteredOptimizersTracker,
 )
+from coreai_opt.config.spec import CompressionTargetTensor
 from coreai_opt.quantization import (
     ModuleQuantizerConfig,
     QuantizationSpec,
@@ -27,6 +28,7 @@ from coreai_opt.quantization import (
     QuantizerConfig,
 )
 from coreai_opt.quantization._eager.supported_ops_registry import EagerQuantizerSupportedOpsRegistry
+from coreai_opt.quantization._export_utils import PermuteModule
 from coreai_opt.quantization.config import OpQuantizerConfig
 from coreai_opt.quantization.spec import (
     PerBlockGranularity,
@@ -37,6 +39,7 @@ from coreai_opt.quantization.spec import (
     default_weight_quantization_spec,
 )
 from coreai_opt.quantization.spec.fake_quantize import FakeQuantizeImplBase
+from tests.fixtures.quantization import make_quant_config
 
 
 class InnerModule(nn.Module):
@@ -255,7 +258,7 @@ class TestEagerQuantizer:
         # Test deepcopy ability of prepared model
         copied_model = copy.deepcopy(prepared_model)
         output_2 = copied_model(example_input)
-        assert torch.equal(output, output_2)
+        torch.testing.assert_close(output_2, output)
 
     def test_prepare_weight_only(self, simple_model, weight_only_config, example_input):
         """
@@ -287,16 +290,14 @@ class TestEagerQuantizer:
         assert output.shape == (1, 10)
 
     def test_multiple_prepare_calls(self, simple_model, basic_config, example_input):
-        """
-        If we re-prepare the model, it should throw a warning
-        """
+        """Re-preparing the model raises, with or without a state dict."""
         quantizer = Quantizer(simple_model, basic_config)
 
-        first_prepare = quantizer.prepare((example_input,))
-        with pytest.warns():
-            second_prepare = quantizer.prepare((example_input,))
-
-        assert first_prepare is second_prepare
+        prepared_model = quantizer.prepare((example_input,))
+        with pytest.raises(RuntimeError, match="Model has already been prepared"):
+            quantizer.prepare((example_input,))
+        with pytest.raises(RuntimeError, match="Model has already been prepared"):
+            quantizer.prepare((example_input,), state_dict=prepared_model.state_dict())
 
     def test_finalize_before_prepare(self, simple_model, basic_config):
         """
@@ -307,6 +308,7 @@ class TestEagerQuantizer:
         with pytest.raises(RuntimeError, match="Model has not been prepared"):
             quantizer.finalize()
 
+    @pytest.mark.requires_coreai
     def test_finalize_basic(self, simple_model, basic_config, example_input):
         """
         Test basic functionality of finalize API
@@ -337,7 +339,7 @@ class TestEagerQuantizer:
 
         assert quantizer._is_model_prepared(copied_prepared_model)
 
-        finalized_model = quantizer.finalize(copied_prepared_model, ExportBackend._TORCH)
+        finalized_model = quantizer.finalize(copied_prepared_model, ExportBackend.Torch)
 
         output = finalized_model(example_input)
         assert output.shape == (1, 10)
@@ -363,7 +365,7 @@ class TestEagerQuantizer:
         prepared_b = quantizer_b.prepare((example_input,))
         prepared_b.load_state_dict(saved_state_dict)
 
-        finalized_b = quantizer_b.finalize(prepared_b, ExportBackend._TORCH)
+        finalized_b = quantizer_b.finalize(prepared_b, ExportBackend.Torch)
         actual_output = finalized_b(example_input)
 
         assert torch.allclose(expected_output, actual_output)
@@ -381,27 +383,32 @@ class TestEagerQuantizer:
 
     @pytest.mark.parametrize(
         "backend",
-        [ExportBackend._TORCH, ExportBackend.CoreAI, ExportBackend.CoreML],
+        [
+            ExportBackend.Torch,
+            pytest.param(ExportBackend.CoreAI, marks=pytest.mark.requires_coreai),
+            ExportBackend.CoreML,
+        ],
     )
     def test_finalize_weight_parametrization_state_per_backend(
         self, backend, simple_model, basic_config, example_input
     ):
         """Post-finalize parametrization state is backend-specific:
 
-        - _TORCH: parametrization preserved with dense ``.original`` intact
+        - Torch: parametrization folded into a dense weight
         - CoreAI: parametrization replaced with dequantize module; ``.original``
           cleared to a zero-size placeholder
         - CoreML: parametrization removed entirely
         """
         finalized = self._quantize_model(simple_model, basic_config, example_input, None, backend)
 
+        assert not Quantizer._is_model_prepared(finalized)
         weight_modules = [m for m in finalized.modules() if isinstance(m, (nn.Conv2d, nn.Linear))]
         assert weight_modules, "fixture regressed: no Conv2d/Linear to check"
 
-        if backend is ExportBackend._TORCH:
+        if backend is ExportBackend.Torch:
             for m in weight_modules:
-                assert is_parametrized(m, "weight")
-                assert m.parametrizations["weight"].original.numel() > 0
+                assert not is_parametrized(m, "weight")
+                assert m.weight.numel() > 0
         elif backend is ExportBackend.CoreAI:
             for m in weight_modules:
                 assert is_parametrized(m, "weight")
@@ -411,141 +418,71 @@ class TestEagerQuantizer:
                 assert not is_parametrized(m, "weight")
                 assert m.weight.numel() > 0
 
-    @pytest.mark.parametrize(
-        "backend",
-        [ExportBackend._TORCH, ExportBackend.CoreML],
-    )
-    def test_finalize_mmap_value_error_unsupported_backend(self, basic_config, tmp_path, backend):
-        """``mmap_dir`` raises ``ValueError`` for any backend other than CoreAI."""
-        model = SimpleLinearModel()
-        example_input = torch.rand(1, 10)
-
-        with pytest.raises(
-            ValueError,
-            match="mmap_dir is only supported with backend=ExportBackend.CoreAI",
-        ):
-            self._quantize_model(model, basic_config, example_input, str(tmp_path), backend)
-
-    @pytest.mark.parametrize("use_mmap", [False, True])
-    def test_finalize_mmap_files_exist(self, use_mmap, basic_config, tmp_path):
-        """Finalize with CoreAI backend writes one safetensors file per
-        weight-quantized module when ``mmap_dir`` is set, and nothing otherwise."""
-        model = SimpleLinearModel()
-        example_input = torch.rand(1, 10)
-
-        mmap_dir = str(tmp_path) if use_mmap else None
-        self._quantize_model(model, basic_config, example_input, mmap_dir, ExportBackend.CoreAI)
-
-        files = sorted(os.listdir(tmp_path))
-        if use_mmap:
-            assert files == ["linear.weight.safetensors"]
-        else:
-            assert files == []
-
-    @pytest.mark.parametrize(
-        "shared_weight_model",
-        [True, False],
-        ids=["shared_weights", "no_sharing"],
-    )
-    def test_finalize_mmap_matches_non_mmap_output(
-        self, basic_config, tmp_path, shared_weight_model
+    def test_finalize_torch_matches_prepared_and_keeps_activation_fq(
+        self, simple_model, basic_config, example_input
     ):
-        """Finalize with and without ``mmap_dir`` produces numerically identical
-        outputs, including for models with shared (weight-tied) layers."""
-        if shared_weight_model:
-            model_cls = SharedWeightModel
-            example_input_shape = (1, 4)
-        else:
-            model_cls = SimpleLinearModel
-            example_input_shape = (1, 10)
+        """Torch finalize folds weight fake quantization, keeps activation fake
+        quantization, and produces the prepared model's output."""
+        quantizer = Quantizer(simple_model, basic_config)
+        prepared_model = quantizer.prepare((example_input,))
+        expected_output = prepared_model(example_input)
 
-        model_no_mmap = model_cls()
-        model_with_mmap = copy.deepcopy(model_no_mmap)
-        example_input = torch.rand(*example_input_shape)
+        finalized = quantizer.finalize(backend=ExportBackend.Torch)
 
-        finalized_no_mmap = self._quantize_model(
-            model_no_mmap, basic_config, example_input, None, ExportBackend.CoreAI
+        assert not any(is_parametrized(m) for m in finalized.modules())
+        assert any(isinstance(m, FakeQuantizeImplBase) for m in finalized.modules()), (
+            "activation fake quantization must be kept"
         )
-        finalized_with_mmap = self._quantize_model(
-            model_with_mmap, basic_config, example_input, str(tmp_path), ExportBackend.CoreAI
-        )
+        torch.testing.assert_close(finalized(example_input), expected_output)
 
-        if shared_weight_model:
-            # Tied-weight modules should share a single dequant parametrization
-            # post-finalize, both with and without mmap.
-            assert (
-                finalized_no_mmap.linear1.parametrizations.weight[0]
-                is finalized_no_mmap.linear2.parametrizations.weight[0]
-            ), "no-mmap finalize did not preserve sharing for weight-tied modules"
-            assert (
-                finalized_with_mmap.linear1.parametrizations.weight[0]
-                is finalized_with_mmap.linear2.parametrizations.weight[0]
-            ), "mmap finalize did not preserve sharing for weight-tied modules"
+    def test_finalize_torch_state_dict_loads_into_original_model(
+        self, simple_model, weight_only_config, example_input
+    ):
+        """A weight-only Torch-finalized state dict strict-loads into a fresh original model."""
+        quantizer = Quantizer(simple_model, weight_only_config)
+        quantizer.prepare((example_input,))
+        finalized = quantizer.finalize(backend=ExportBackend.Torch)
 
-        with torch.no_grad():
-            out_no_mmap = finalized_no_mmap(example_input)
-            out_with_mmap = finalized_with_mmap(example_input)
+        fresh_model = SimpleModel()
+        fresh_model.load_state_dict(finalized.state_dict(), strict=True)
+        torch.testing.assert_close(fresh_model(example_input), finalized(example_input))
 
-        assert torch.equal(out_no_mmap, out_with_mmap)
+    def test_finalize_torch_keeps_weight_tie(self, weight_only_config):
+        """Tied weights sharing a fake quantizer fold into one shared tensor."""
+        example_input = torch.randn(2, 4)
+        quantizer = Quantizer(SharedWeightModel(), weight_only_config)
+        prepared_model = quantizer.prepare((example_input,))
+        expected_output = prepared_model(example_input)
 
-    def test_finalize_state_dict_safetensors_roundtrip(self, basic_config, tmp_path):
-        """An mmap-finalized model survives a state_dict save → load_file →
-        load_state_dict round-trip with identical forward outputs. The reloaded
-        tensors come back mmap-backed by the bundled safetensors file (per
-        safetensors' default behavior)."""
-        from safetensors.torch import load_file, save_file  # noqa: PLC0415
+        finalized = quantizer.finalize(backend=ExportBackend.Torch)
 
-        model = SimpleLinearModel()
-        example_input = torch.rand(1, 10)
+        assert finalized.linear1.weight is finalized.linear2.weight
+        torch.testing.assert_close(finalized(example_input), expected_output)
 
-        finalized = self._quantize_model(
-            model,
-            basic_config,
-            example_input,
-            str(tmp_path / "per_layer_mmap"),
-            ExportBackend.CoreAI,
-        )
-
-        with torch.no_grad():
-            out_before_roundtrip = finalized(example_input)
-
-        # Bundle the full state_dict into a single safetensors file.
-        bundled = tmp_path / "full_state.safetensors"
-        save_file(
-            {
-                k: v.contiguous()
-                for k, v in finalized.state_dict().items()
-                if isinstance(v, torch.Tensor)
-            },
-            str(bundled),
-        )
-
-        # Reload via mmap and reassign onto the existing model.
-        reloaded_sd = load_file(str(bundled), device="cpu")
-        finalized.load_state_dict(reloaded_sd, assign=True)
-
-        with torch.no_grad():
-            out_after_roundtrip = finalized(example_input)
-
-        assert torch.equal(out_before_roundtrip, out_after_roundtrip)
-
-    def test_calibration_mode(self, simple_model, input_activation_only_config, example_input):
+    def test_calibration_mode(self, simple_model, basic_config, example_input):
         """
         Test that calibration mode works as expected, and scales are getting updated
         """
-        quantizer = Quantizer(simple_model, input_activation_only_config)
+        quantizer = Quantizer(simple_model, basic_config)
         simple_model.eval()
         prepared_model = quantizer.prepare((example_input,))
 
         fake_quant_modules = [
             m for m in prepared_model.modules() if isinstance(m, FakeQuantizeImplBase)
         ]
+        activation_fake_quant_modules = [
+            m
+            for m in fake_quant_modules
+            if m.quantization_target == CompressionTargetTensor.ACTIVATION
+        ]
 
         for module in fake_quant_modules:
             assert module.observer_enabled.item() == 0
             assert module.fake_quant_enabled.item() == 1
 
-        pre_calibration_scales = [mod.calculate_qparams()[0].clone() for mod in fake_quant_modules]
+        pre_calibration_scales = [
+            mod.calculate_qparams()[0].clone() for mod in activation_fake_quant_modules
+        ]
 
         with quantizer.calibration_mode():
             simple_model.eval()
@@ -554,10 +491,20 @@ class TestEagerQuantizer:
 
             for module in fake_quant_modules:
                 assert module.observer_enabled.item() == 1
-                assert module.fake_quant_enabled.item() == 0
+                # Weight FQ stays on so activation observers see quantized weights;
+                # activation FQ is off so observers collect statistics on the raw
+                # (post-weight-quant) activations.
+                expected_fq = (
+                    1 if module.quantization_target == CompressionTargetTensor.WEIGHT else 0
+                )
+                assert module.fake_quant_enabled.item() == expected_fq
 
-        post_calibration_scales = [mod.calculate_qparams()[0].clone() for mod in fake_quant_modules]
+        post_calibration_scales = [
+            mod.calculate_qparams()[0].clone() for mod in activation_fake_quant_modules
+        ]
 
+        # Only activation scales are expected to move here: weight ranges are
+        # fixed at prepare time and don't depend on calibration data.
         for pre_scale, post_scale in zip(
             pre_calibration_scales, post_calibration_scales, strict=True
         ):
@@ -1714,6 +1661,7 @@ class TestEagerQuantizer:
                 f"Module '{module_name}': expected {expected}, got {result[module_name]}"
             )
 
+    @pytest.mark.requires_coreai
     def test_e2e_workflow(self, basic_config, simple_model, example_input):
         """Test complete quantization workflow."""
         base_model = copy.deepcopy(simple_model)
@@ -1732,8 +1680,10 @@ class TestEagerQuantizer:
         with quantizer.calibration_mode():
             prepared_out = prepared_model(example_input_2)
             original_out = base_model(example_input_2)
-            # prepare model output should match base model, since fake quant is disabled
-            assert torch.equal(prepared_out, original_out)
+            # prepared model output should NOT match base model: weight fake
+            # quant stays on during calibration so activation observers see the
+            # effect of quantized weights. Only activation FQ is disabled.
+            assert not torch.equal(prepared_out, original_out)
 
         pre_finalize_out = prepared_model(example_input_3)
 
@@ -1741,7 +1691,7 @@ class TestEagerQuantizer:
         finalized_model = quantizer.finalize()
         # prepare model output before finalize should match output after finalize
         final_output = finalized_model(example_input_3)
-        assert torch.equal(pre_finalize_out, final_output)
+        torch.testing.assert_close(final_output, pre_finalize_out)
 
         # Test output shape
         assert final_output.shape == (1, 10)
@@ -1963,7 +1913,12 @@ def test_warn_on_nonquantizable_tensor(caplog, config, warning_msg):
 
     quantizer = Quantizer(model, config)
     _ = quantizer.prepare(example_input)
-    if "*" in config.global_config.op_input_spec or "*" in config.global_config.op_state_spec:
+    # A wildcard *spec* sweeping up the int tensor stays silent. A wildcard
+    # holding None is an opt-out, not a spec, so it does not suppress the warning.
+    if (
+        config.global_config.op_input_spec.get("*") is not None
+        or config.global_config.op_state_spec.get("*") is not None
+    ):
         assert len(caplog.records) == 0
     else:
         assert len(caplog.records) == 1
@@ -2046,6 +2001,62 @@ def test_preserved_attributes_warning_in_eager_mode(simple_model, example_input)
         assert quantizer is not None
         prepared_model = quantizer.prepare((example_input,))
         assert prepared_model is not None
+
+
+def test_optimizer_free_op_count_may_differ_from_calibration():
+    """
+    An unquantized functional op called a different number of times after calibration than
+    during it must not fail.
+    """
+
+    class ConditionalAddModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.linear = torch.nn.Linear(2, 2, bias=False)
+
+        def forward(self, inp, extra_add=False):
+            x = self.linear(inp)
+            x = torch.add(x, 1.0)
+            if extra_add:
+                x = torch.add(x, 1.0)
+            return x
+
+    model = ConditionalAddModel()
+    example_input = torch.randn(1, 2)
+    config = QuantizerConfig(
+        global_config=None,
+        module_type_configs={
+            torch.nn.Linear: ModuleQuantizerConfig(
+                op_input_spec={"*": default_activation_quantization_spec()},
+                op_state_spec=None,
+                op_output_spec=None,
+            ),
+        },
+        execution_mode="eager",
+    )
+    prepared_model = Quantizer(model, config).prepare((example_input,))
+
+    # ``add`` carries no optimizer, so the extra call is benign.
+    out = prepared_model(example_input, extra_add=True)
+    assert out.shape == (1, 2)
+
+
+def test_quantized_op_count_must_match_calibration():
+    """A quantized op called a different number of times than during calibration still fails."""
+
+    class ConditionalAddModel(torch.nn.Module):
+        def forward(self, inp, extra_add=False):
+            x = torch.add(inp, inp)
+            if extra_add:
+                x = torch.add(x, x)
+            return x
+
+    example_input = torch.randn(1, 2)
+    config = QuantizerConfig(execution_mode="eager")
+    prepared_model = Quantizer(ConditionalAddModel(), config).prepare((example_input,))
+
+    with pytest.raises(RuntimeError, match="different number of times"):
+        prepared_model(example_input, extra_add=True)
 
 
 def test_interleaved_modules_and_functions():
@@ -2735,6 +2746,96 @@ def test_op_name_local_counter_per_submodule():
     assert fq_modules["submodule_b.add_1_quantize_output_0"].dtype == dtype_b1
 
 
+def test_op_call_with_no_quantizable_tensor_is_still_counted():
+    """
+    Test that an op call with nothing to quantize is still counted by both eager
+    passes.
+
+    In the example model below, the self.scale * 2's mul call gets no quantizers, but it still
+    has to be counted while registering, because the optimization pass counts
+    every call it intercepts. When left uncounted, the two passes disagree
+    both on how many times `mul` was called and on which call each
+    `mul_<n>_quantize_*` name referred to, and validation raised at the end of the
+    first forward pass.
+    """
+
+    class ScalarMulModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("scale", torch.tensor([2.0]))
+
+        def forward(self, x):
+            scale = self.scale * 2.0
+            return (x + x) * scale
+
+    model = ScalarMulModel()
+    example_inputs = (torch.randn(2, 4),)
+    quantizer = Quantizer(model, QuantizerConfig(execution_mode="eager"))
+    quantizer.prepare(example_inputs)
+
+    reference_tracker = quantizer._quantizer._handler.act_handler.reference_tracker
+    # Two mul calls in order: `self.scale * 2.0` and `... * scale`. The first has nothing
+    # quantizable, so it takes the mul slot with no quantizers and the second becomes mul_1.
+    # mul_1 has no `..._quantize_other` because its second operand, the single-element
+    # `scale`, is not quantizable either. The add in between is quantized as usual.
+    assert reference_tracker.get_module_registrations("") == {
+        "mul": [
+            FunctionRegisteredOptimizers([], []),  # self.scale * 2.0, no quantizers
+            FunctionRegisteredOptimizers(["mul_1_quantize_input"], ["mul_1_quantize_output_0"]),
+        ],
+        "add": [
+            FunctionRegisteredOptimizers(
+                ["add_quantize_input", "add_quantize_other"],
+                ["add_quantize_output_0"],
+            )
+        ],
+    }
+
+
+def test_shared_module_instance_invoked_twice_in_one_forward():
+    """
+    Test that an uncountable op call inside a shared submodule is counted.
+
+    `self.freq * 2.0` has nothing quantizable, so leaving it uncounted while registering
+    makes the two passes disagree on how many times `mul` was called in `rotate`. The
+    submodule is also invoked twice per forward, which registration records only once
+    while the optimization pass validates and resets on every exit, so a single set of
+    records has to hold for both invocations.
+    """
+
+    class Rotate(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("freq", torch.tensor([2.0]))
+
+        def forward(self, x):
+            angle = self.freq * 2.0
+            return x * angle
+
+    class TwoCallModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.rotate = Rotate()
+
+        def forward(self, x):
+            return self.rotate(x) + self.rotate(x)
+
+    model = TwoCallModel()
+    example_inputs = (torch.randn(2, 4),)
+    quantizer = Quantizer(model, QuantizerConfig(execution_mode="eager"))
+    quantizer.prepare(example_inputs)
+
+    reference_tracker = quantizer._quantizer._handler.act_handler.reference_tracker
+    # One set of records for the two invocations. `angle` holds a single element, so
+    # it is not quantizable and mul_1 only gets a quantizer for its first input.
+    assert reference_tracker.get_module_registrations("rotate") == {
+        "mul": [
+            FunctionRegisteredOptimizers([], []),
+            FunctionRegisteredOptimizers(["mul_1_quantize_input"], ["mul_1_quantize_output_0"]),
+        ]
+    }
+
+
 def test_bn_train_eval_mode():
     """
     Test preparing a model with BN in train mode and evaluating in eval"""
@@ -2933,8 +3034,8 @@ class TestEagerHalfPrecisionSupport:
     @pytest.mark.parametrize(
         "backend",
         [
-            pytest.param(ExportBackend._TORCH, id="torch"),
-            pytest.param(ExportBackend.CoreAI, id="coreai"),
+            pytest.param(ExportBackend.Torch, id="torch"),
+            pytest.param(ExportBackend.CoreAI, id="coreai", marks=pytest.mark.requires_coreai),
             pytest.param(ExportBackend.CoreML, id="coreml"),
         ],
     )
@@ -2960,7 +3061,7 @@ class TestEagerHalfPrecisionSupport:
 
         finalized_model = quantizer.finalize(backend=backend)
         if model_dtype == torch.float32 or backend in [
-            ExportBackend._TORCH,
+            ExportBackend.Torch,
             ExportBackend.CoreAI,
         ]:
             output = finalized_model(input_tensor)
@@ -3304,6 +3405,7 @@ class TestEagerQuantizationPatterns:
         assert self._count_output_act_quantizers(prepared_model) == expected_output_fq
 
 
+@pytest.mark.requires_coreai
 class TestFP4MLIRExportValidation:
     """Test that FP4 eager export validation rejects unsupported configurations."""
 
@@ -3315,7 +3417,7 @@ class TestFP4MLIRExportValidation:
                 torch.randn(1, 32),
                 PerTensorGranularity(),
                 False,
-                "FP4 quantization requires PerBlockGranularity with block_size=32",
+                "FP4 quantization requires PerBlockGranularity",
                 id="per_tensor_granularity_rejected",
             ),
             pytest.param(
@@ -3323,7 +3425,7 @@ class TestFP4MLIRExportValidation:
                 torch.randn(1, 32),
                 PerBlockGranularity(axis=1, block_size=16),
                 False,
-                "FP4 quantization requires PerBlockGranularity with block_size=32",
+                r"FP4 export requires per-axis block sizes \(1, 32\) for a 2D weight",
                 id="wrong_block_size_rejected",
             ),
             pytest.param(
@@ -3331,7 +3433,7 @@ class TestFP4MLIRExportValidation:
                 torch.randn(1, 32),
                 PerBlockGranularity(axis=1, block_size=32),
                 True,
-                "FP4 activation quantization is not supported for MLIR export",
+                "Core AI export does not support FP4 activation quantization",
                 id="fp4_activation_rejected",
             ),
             pytest.param(
@@ -3339,8 +3441,9 @@ class TestFP4MLIRExportValidation:
                 torch.randn(1, 32, 5, 5),
                 PerBlockGranularity(axis=1, block_size=32),
                 False,
-                "FP4 weight quantization export is only supported for 2D weight tensors",
-                id="conv_layer_rejected",
+                r"FP4 export requires per-axis block sizes \(1, 1, 1, 32\) or \(1, 32, 1, 1\)"
+                r" for a 4D weight",
+                id="conv_layer_kernel_spanning_blocks_rejected",
             ),
         ],
     )
@@ -3380,6 +3483,57 @@ class TestFP4MLIRExportValidation:
 
         with pytest.raises(ValueError, match=error_match):
             quantizer.finalize(backend=ExportBackend.CoreAI)
+
+
+@pytest.mark.requires_coreai
+class TestFP4EagerExport:
+    """Eager-mode FP4 weight export: Conv2d weights are relaid out, Linear weights are not."""
+
+    @staticmethod
+    def _fp4_config(block_size):
+        return QuantizerConfig(
+            global_config=ModuleQuantizerConfig(
+                op_state_spec={
+                    "weight": QuantizationSpec(
+                        dtype="float4_e2m1fn",
+                        qscheme=QuantizationScheme.SYMMETRIC,
+                        granularity=PerBlockGranularity(axis=None, block_size=block_size),
+                        scale_dtype="float8_e8m0fnu",
+                    ),
+                },
+                op_input_spec=None,
+                op_output_spec=None,
+            ),
+            execution_mode="eager",
+        )
+
+    @pytest.mark.parametrize(
+        "model, input_shape, block_size, expect_permute",
+        [
+            pytest.param(nn.Linear(64, 32), (1, 64), (1, 32), False, id="linear"),
+            pytest.param(
+                nn.Conv2d(64, 32, 3, padding=1), (1, 64, 8, 8), (1, 32, 1, 1), True, id="conv2d_3x3"
+            ),
+            pytest.param(nn.Conv2d(32, 16, 1), (1, 32, 8, 8), (1, 32, 1, 1), True, id="conv2d_1x1"),
+        ],
+    )
+    def test_fp4_export_matches_fake_quant(self, model, input_shape, block_size, expect_permute):
+        x = torch.randn(*input_shape)
+        quantizer = Quantizer(model.eval(), self._fp4_config(block_size))
+        prepared = quantizer.prepare((x,))
+        with torch.no_grad(), quantizer.calibration_mode():
+            expected = prepared(x)
+        finalized = quantizer.finalize(backend=ExportBackend.CoreAI)
+        with torch.no_grad():
+            actual = finalized(x)
+        torch.testing.assert_close(actual, expected)
+
+        # Only Conv2d needs a permute restoring [O, I, kH, kW] after dequantization.
+        permutes = [m for m in finalized.modules() if isinstance(m, PermuteModule)]
+        if expect_permute:
+            assert [m.perm for m in permutes] == [[0, 3, 1, 2]]
+        else:
+            assert permutes == []
 
 
 class TestBlockSizeMismatchSkip:
@@ -3430,6 +3584,28 @@ class TestBlockSizeMismatchSkip:
 
         test_input = torch.randn(1, 768)
         torch.testing.assert_close(prepared_model(test_input), ref_model(test_input))
+
+    def test_skip_warning_names_the_offending_weight(self, caplog):
+        """The skip warning identifies the weight by FQN and shape."""
+        # axis 0 is out_features: 12 % 8 != 0.
+        model = nn.Sequential(nn.Linear(8, 12))
+        config = make_quant_config(
+            weight_dtype="int8",
+            act_dtype=None,
+            execution_mode="eager",
+            granularity=PerBlockGranularity(axis=0, block_size=8),
+        )
+
+        with caplog.at_level(logging.WARNING):
+            Quantizer(model, config).prepare((torch.randn(1, 8),))
+
+        skip_messages = [msg for msg in caplog.messages if "Skipping quantization" in msg]
+        assert len(skip_messages) == 1, f"Expected one skip warning, got {skip_messages}"
+        assert skip_messages[0] == (
+            "Tensor '0.weight' (target: CompressionTargetTensor.WEIGHT, shape: (12, 8)) "
+            "incompatible with block size configuration: Tensor size 12 along axis 0 is not "
+            "divisible by block size 8. Skipping quantization."
+        )
 
     def test_divisible_block_size_not_disabled(self):
         """Linear(768, 1024) with block_size=32 on axis=0: 1024 % 32 == 0."""

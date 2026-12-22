@@ -6,9 +6,10 @@
 import itertools
 import warnings
 from collections import defaultdict
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from os import PathLike
+from typing import Any
 
 import torch
 import torch.nn as nn
@@ -20,24 +21,31 @@ from torchao.quantization.pt2e import (
     enable_observer,
 )
 
-from coreai_opt._utils.config_utils import (
-    ALL_TENSORS as _ALL_TENSORS,
-)
-from coreai_opt._utils.eager_utils import (
-    EagerCompressionComponentBuilderMixin as _EagerCompressionComponentBuilderMixin,
-)
+from coreai_opt._utils.config_utils import ALL_TENSORS
+from coreai_opt._utils.eager_utils import EagerCompressionComponentBuilderMixin
 from coreai_opt._utils.insertion.torch_function import (
     TorchFunctionEagerHandler,
 )
-from coreai_opt._utils.spec_utils import PartialConstructor as _PartialConstructor
-from coreai_opt._utils.torch_utils import move_model_to_eval, move_model_to_train
+from coreai_opt._utils.insertion.torch_function.modes import StateOptimizerFuncMap
+from coreai_opt._utils.spec_utils import PartialConstructor
+from coreai_opt._utils.torch_utils import (
+    fold_compression_parametrizations,
+    move_model_to_eval,
+    move_model_to_train,
+)
 from coreai_opt.common import ExportBackend
 from coreai_opt.config.compression_config import ModuleCompressionConfig
 from coreai_opt.config.spec import CompressionTargetTensor
 from coreai_opt.config.spec.base import CompressionSpec
 from coreai_opt.quantization._axis_defaults import (
     apply_weight_axis_defaults_eager as _apply_weight_axis_defaults,
-    validate_activation_axes as _validate_activation_axes,
+    validate_activation_axes,
+)
+from coreai_opt.quantization._fake_quant_utils import (
+    disable_activation_fake_quant,
+    enable_weight_fake_quant,
+    reset_activation_running_ranges,
+    warn_unquantized_tensors,
 )
 from coreai_opt.quantization.base_quantizer import _BaseQuantizer
 from coreai_opt.quantization.config import (
@@ -51,19 +59,15 @@ from coreai_opt.quantization.spec.fake_quantize import (
 )
 
 from ._placement import DECOMPOSED_FUNCS, GraphPlannedPlacement
-from ._prepare_for_export import (
-    prepare_for_mlir_export as _prepare_for_mlir_export,
-)
-from ._prepare_for_mil_export import (
-    prepare_for_mil_export as _prepare_for_mil_export,
-)
+from ._prepare_for_export import prepare_for_mlir_export
+from ._prepare_for_mil_export import prepare_for_mil_export
 from ._utils import remove_act_fq_from_reference_tracker, remove_fake_quant_modules
 from .supported_ops_registry import (
     EagerQuantizerSupportedOpsRegistry,
 )
 
 
-class EagerQuantizer(_BaseQuantizer, _EagerCompressionComponentBuilderMixin):
+class EagerQuantizer(_BaseQuantizer, EagerCompressionComponentBuilderMixin):
     """Eager mode quantization-aware training (QAT) quantizer.
 
     Uses `__torch_function__` to trace model execution and insert fake quantizers
@@ -74,8 +78,6 @@ class EagerQuantizer(_BaseQuantizer, _EagerCompressionComponentBuilderMixin):
         >>> model = nn.Sequential(nn.Linear(10, 5), nn.ReLU())
         >>> quantizer = EagerQuantizer(model)
         >>>
-        >>> # When activation quantization is in use, example_inputs should be
-        >>> # representative of the data the model would typically see.
         >>> example_inputs = ...
         >>>
         >>> # Prepare for QAT
@@ -161,7 +163,7 @@ class EagerQuantizer(_BaseQuantizer, _EagerCompressionComponentBuilderMixin):
         # identification.
         for spec in op_input_specs_to_check + op_output_specs_to_check:
             for key in spec:
-                if isinstance(key, str) and key != _ALL_TENSORS:
+                if isinstance(key, str) and key != ALL_TENSORS:
                     error_msg = (
                         "Only integer indices or '*' are supported for op_input_spec "
                         f"and op_output_spec currently. Got {spec}"
@@ -178,14 +180,23 @@ class EagerQuantizer(_BaseQuantizer, _EagerCompressionComponentBuilderMixin):
             )
 
     def prepare(
-        self, example_inputs: tuple[torch.Tensor], _pattern_aware: bool = False
+        self,
+        example_inputs: tuple[Any, ...],
+        *,
+        state_dict: Mapping[str, torch.Tensor] | None = None,
+        _pattern_aware: bool = False,
     ) -> nn.Module:
         """Prepare model for quantization by inserting fake quantizers.
 
         Args:
             example_inputs: Sample inputs used to trace the model and configure
-                quantizers. When activation quantization is in use, these should
-                be representative of the data the model would typically see.
+                quantizers. With activation quantization, they also initialize the
+                activation ranges. The first batch observed after ``prepare()``
+                (e.g. in ``calibration_mode()`` or ``training_mode()``) replaces
+                them, unless ``state_dict`` restores observed ranges.
+            state_dict: Optional state dict of a model previously prepared with the
+                same config. When provided, its quantization state (e.g. calibrated
+                qparams) is loaded after preparing.
             _pattern_aware: Experimental. Place activation quantizers where graph mode
                 would, planned on a ``torch.export`` of the model; falls back to per-op
                 placement with a warning when the model cannot be exported or the plan
@@ -193,14 +204,15 @@ class EagerQuantizer(_BaseQuantizer, _EagerCompressionComponentBuilderMixin):
 
         Returns:
             Model with fake quantizers inserted
+
+        Raises:
+            RuntimeError: If the model has already been prepared.
+            RuntimeError: If ``state_dict`` does not match the prepared model.
         """
         if self._is_model_prepared(self._model):
-            warnings.warn(
-                "Model has already been prepared for quantization. "
-                "This call to prepare will be a no-op",
-                stacklevel=2,
+            raise RuntimeError(
+                "Model has already been prepared. Cannot re-prepare a prepared model."
             )
-            return self._model
 
         # Move model to eval mode and disable gradients during the initial forward pass to insert
         # quantization layers. The model will be put back into its original mode when exiting
@@ -216,7 +228,7 @@ class EagerQuantizer(_BaseQuantizer, _EagerCompressionComponentBuilderMixin):
                 activation_post_pass=activation_post_pass,
             )
 
-            self._postprocess_prepared_model(self._model)
+            self._postprocess_prepared_model(self._model, self._handler.state_optimizer_funcs)
 
             self._model.apply(enable_observer)
             self._model.apply(disable_fake_quant)
@@ -227,6 +239,10 @@ class EagerQuantizer(_BaseQuantizer, _EagerCompressionComponentBuilderMixin):
             # pass due to incompatible tensor shapes (e.g., non-divisible block sizes).
             self._remove_disabled_fake_quant_modules()
 
+        if state_dict is not None:
+            self._load_prepared_state_dict(self._model, state_dict)
+        else:
+            self._model.apply(reset_activation_running_ranges)
         self._model.apply(enable_fake_quant)
         self._model.apply(disable_observer)
 
@@ -234,14 +250,19 @@ class EagerQuantizer(_BaseQuantizer, _EagerCompressionComponentBuilderMixin):
         return self._model
 
     @staticmethod
-    def _postprocess_prepared_model(model: nn.Module) -> None:
+    def _postprocess_prepared_model(
+        model: nn.Module,
+        state_optimizer_funcs: StateOptimizerFuncMap,
+    ) -> None:
         """Apply post-processing fixes after eager prepare.
 
         Args:
             model (nn.Module): The model after eager prepare().
+            state_optimizer_funcs (StateOptimizerFuncMap): Functions observed consuming
+                the state tensor of each optimizer, used to resolve weight-axis defaults.
         """
-        _apply_weight_axis_defaults(model)
-        _validate_activation_axes(model)
+        _apply_weight_axis_defaults(state_optimizer_funcs)
+        validate_activation_axes(model)
 
     def finalize(
         self,
@@ -253,13 +274,13 @@ class EagerQuantizer(_BaseQuantizer, _EagerCompressionComponentBuilderMixin):
         """Convert quantized model to backend-specific representations.
 
         Converts fake quantization modules into backend-specific quantization ops.
-        Only call ``finalize`` when exporting to a target backend. For torch-based evaluation, use
-        the model returned by ``prepare()`` directly rather than calling ``finalize``.
+        For ``backend=ExportBackend.Torch``, weight fake quantization is folded into
+        dense weights and activation fake quantization is kept.
 
         Args:
             model: Model to finalize (uses internal model if None).
-            backend: Target export backend for the quantized model. Supports
-                CoreAI (default) and CoreML.
+            backend: Target backend for the quantized model. Supports
+                CoreAI (default), CoreML and Torch.
             mmap_dir (str | None): If provided, serialize finalized quantized
                 weights to safetensors files under this directory and re-load
                 them via mmap. Only supported with the CoreAI backend. The
@@ -288,24 +309,30 @@ class EagerQuantizer(_BaseQuantizer, _EagerCompressionComponentBuilderMixin):
 
         # Backend specific logic
         match backend:
-            case ExportBackend._TORCH:
+            case ExportBackend.Torch:
+                # Activation fake quantization lives in standalone modules, not
+                # parametrizations, so only weight fake quantization is folded.
+                fold_compression_parametrizations(model, FakeQuantizeImplBase)
                 finalized_model = model
             case ExportBackend.CoreAI:
-                finalized_model = _prepare_for_mlir_export(model, mmap_dir=mmap_dir)
+                finalized_model = prepare_for_mlir_export(model, mmap_dir=mmap_dir)
             case ExportBackend.CoreML:
-                finalized_model = _prepare_for_mil_export(model)
+                finalized_model = prepare_for_mil_export(model)
             case _:
                 msg = f"Unsupported backend {backend}"
                 raise ValueError(msg)
 
+        self._unmark_model_as_prepared(finalized_model)
         return finalized_model
 
     @contextmanager
     def calibration_mode(self, model: nn.Module | None = None) -> Generator:
         """Context manager for calibration phase.
 
-        Enables observers and disables fake quantization for calibration
-        data collection.
+        Enables observers and disables activation fake quantization for
+        calibration data collection. Weight fake quantization stays enabled so
+        that activation observers see the effect of quantized weights when
+        computing activation ranges.
 
         Args:
             model: Model to calibrate (uses internal model if None)
@@ -322,7 +349,8 @@ class EagerQuantizer(_BaseQuantizer, _EagerCompressionComponentBuilderMixin):
             )
         with move_model_to_eval(self._model):
             self._model.apply(enable_observer)
-            self._model.apply(disable_fake_quant)
+            self._model.apply(enable_weight_fake_quant)
+            self._model.apply(disable_activation_fake_quant)
             try:
                 yield
             finally:
@@ -396,6 +424,7 @@ class EagerQuantizer(_BaseQuantizer, _EagerCompressionComponentBuilderMixin):
         }
         if not disabled_fq:
             return
+        warn_unquantized_tensors(len(disabled_fq))
 
         # Scrub stale activation optimizer names from the reference tracker
         # before removing the modules from the model.
@@ -411,5 +440,5 @@ class EagerQuantizer(_BaseQuantizer, _EagerCompressionComponentBuilderMixin):
         spec: CompressionSpec | None,
         target: CompressionTargetTensor,
         module_config: ModuleCompressionConfig,
-    ) -> _PartialConstructor | None:
+    ) -> PartialConstructor | None:
         return QuantizationComponentFactory.construct_partial(spec=spec, target=target)

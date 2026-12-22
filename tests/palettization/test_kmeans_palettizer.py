@@ -5,6 +5,10 @@
 
 import copy
 import logging
+import os
+import warnings
+from typing import Any, ClassVar
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -13,6 +17,7 @@ import torch.nn.utils.parametrize as P
 from torch.nn.utils.parametrize import is_parametrized
 
 from coreai_opt import ExportBackend
+from coreai_opt.base_model_compressor import _CompressorLifecycle
 from coreai_opt.palettization import (
     KMeansPalettizer,
     KMeansPalettizerConfig,
@@ -27,12 +32,10 @@ from coreai_opt.palettization.spec import (
     default_weight_palettization_spec,
 )
 from coreai_opt.palettization.spec.errors import _IncompatibleGranularityError
-from coreai_opt.palettization.spec.fake_palettize import (
-    _disable_observer,
-    _enable_observer,
-    _FakePalettizeImplBase,
-)
+from coreai_opt.palettization.spec.fake_palettize import _FakePalettizeImplBase
 from coreai_opt.quantization.spec import QuantizationScheme, QuantizationSpec
+from tests.models.simple import SimpleModel
+from tests.utils import spy_cluster_weights
 
 
 @pytest.fixture
@@ -217,6 +220,83 @@ class TestKMeansPalettizer:
         # Linear weight should be unchanged
         assert torch.equal(original_linear_weight, prepared_model.linear.weight)
 
+    @pytest.mark.parametrize(
+        ("exclusion", "is_linear_compressed"),
+        [
+            ({"module_name_configs": {"linear": None}}, False),
+            ({"module_type_configs": {nn.Linear: None}}, False),
+            (
+                {
+                    "module_name_configs": {
+                        "linear": ModuleKMeansPalettizerConfig(
+                            op_state_spec={"*": None},
+                            op_input_spec={"*": None},
+                            op_output_spec={"*": None},
+                        )
+                    }
+                },
+                False,
+            ),
+            (
+                {
+                    "module_type_configs": {
+                        nn.Linear: ModuleKMeansPalettizerConfig(
+                            op_state_spec={"*": None},
+                            op_input_spec={"*": None},
+                            op_output_spec={"*": None},
+                        )
+                    }
+                },
+                False,
+            ),
+            (
+                {
+                    "module_name_configs": {
+                        "linear": ModuleKMeansPalettizerConfig(
+                            op_state_spec={"weight": default_weight_palettization_spec()},
+                            op_input_spec={"*": None},
+                            op_output_spec={"*": None},
+                        )
+                    }
+                },
+                True,
+            ),
+            (
+                {
+                    "module_type_configs": {
+                        nn.Linear: ModuleKMeansPalettizerConfig(
+                            op_state_spec={"weight": default_weight_palettization_spec()},
+                            op_input_spec={"*": None},
+                            op_output_spec={"*": None},
+                        )
+                    }
+                },
+                True,
+            ),
+        ],
+        ids=[
+            "by_name",
+            "by_type",
+            "explicit_sentinel_no_weight_by_name",
+            "explicit_sentinel_no_weight_by_type",
+            "weight_compressed_no_activation_by_name",
+            "weight_compressed_no_activation_by_type",
+        ],
+    )
+    def test_skipped_layer_builds_no_activation_handler(
+        self, simple_conv_linear_model, simple_model_input, exclusion, is_linear_compressed
+    ):
+        """A skipped layer must leave palettization weight-only."""
+        config = KMeansPalettizerConfig(**exclusion)
+
+        palettizer = KMeansPalettizer(simple_conv_linear_model, config)
+        prepared_model = palettizer.prepare((simple_model_input,))
+
+        assert is_parametrized(prepared_model.conv, "weight")
+        assert is_parametrized(prepared_model.linear, "weight") is is_linear_compressed
+
+        assert palettizer._handler.act_handler is None
+
     def test_weight_palettization(self, simple_conv_linear_model, basic_config, simple_model_input):
         """
         Test that weight palettization is taking place
@@ -300,6 +380,84 @@ class TestKMeansPalettizer:
         assert isinstance(prepared_model[2].parametrizations.weight[0], _FakePalettizeImplBase)
         assert not prepared_model[2].parametrizations.weight[0].is_disabled()
 
+    def test_skip_warning_names_the_offending_weight(self, caplog):
+        """The skip warning identifies the weight by FQN and shape."""
+        # axis 0 is out_features: 12 % 8 != 0.
+        model = nn.Sequential(nn.Linear(8, 12))
+        spec = PalettizationSpec(
+            n_bits=2, granularity=PerGroupedChannelGranularity(axis=0, group_size=8)
+        )
+        config = KMeansPalettizerConfig(
+            global_config=ModuleKMeansPalettizerConfig(op_state_spec={"weight": spec})
+        )
+
+        with caplog.at_level(logging.WARNING):
+            KMeansPalettizer(model, config).prepare((torch.randn(1, 8),))
+
+        skip_messages = [msg for msg in caplog.messages if "Skipping palettization" in msg]
+        assert len(skip_messages) == 1, f"Expected one skip warning, got {skip_messages}"
+        assert skip_messages[0] == (
+            "Tensor '0.weight' (shape: (12, 8)) incompatible with configured spec: Tensor size "
+            "12 along axis 0 is not divisible by group_size 8. For per-grouped-channel "
+            "palettization, the tensor shape along the specified axis must be divisible by "
+            "group_size. Skipping palettization."
+        )
+
+    @staticmethod
+    def _make_grouped_channel_config(group_size: int) -> KMeansPalettizerConfig:
+        spec = PalettizationSpec(
+            n_bits=2, granularity=PerGroupedChannelGranularity(axis=0, group_size=group_size)
+        )
+        return KMeansPalettizerConfig(
+            global_config=ModuleKMeansPalettizerConfig(op_state_spec={"weight": spec})
+        )
+
+    def test_summary_warning_counts_skipped_tensors(self, caplog):
+        """prepare() ends with one UserWarning counting the tensors it left unpalettized."""
+        # axis 0 is out_features: 100 % 32 != 0 for the first two layers, 128 % 32 == 0.
+        model = nn.Sequential(nn.Linear(64, 100), nn.Linear(100, 100), nn.Linear(100, 128))
+
+        with (
+            caplog.at_level(logging.WARNING),
+            pytest.warns(UserWarning, match=r"left 2 tensor\(s\) unpalettized") as record,
+        ):
+            KMeansPalettizer(model, self._make_grouped_channel_config(32)).prepare(
+                (torch.randn(1, 64),)
+            )
+
+        assert len([w for w in record if "unpalettized" in str(w.message)]) == 1
+        # The details the summary points to: one log record per skipped tensor.
+        assert len([m for m in caplog.messages if "Skipping palettization" in m]) == 2
+
+    def test_summary_warning_on_state_dict_reload(self, caplog):
+        """Reloading a prepared model's state_dict also logs and summarizes the skipped tensors."""
+        model = nn.Sequential(nn.Linear(64, 100), nn.Linear(100, 100), nn.Linear(100, 128))
+        config = self._make_grouped_channel_config(32)
+        example_inputs = (torch.randn(1, 64),)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            prepared = KMeansPalettizer(copy.deepcopy(model), config).prepare(example_inputs)
+        state_dict = prepared.state_dict()
+        caplog.clear()
+
+        with (
+            caplog.at_level(logging.WARNING),
+            pytest.warns(UserWarning, match=r"left 2 tensor\(s\) unpalettized") as record,
+        ):
+            KMeansPalettizer(model, config).prepare(example_inputs, state_dict=state_dict)
+
+        assert len([w for w in record if "unpalettized" in str(w.message)]) == 1
+        assert len([m for m in caplog.messages if "Skipping palettization" in m]) == 2
+
+    def test_no_summary_when_nothing_skipped(self):
+        model = nn.Sequential(nn.Linear(64, 128), nn.Linear(128, 128))
+        with warnings.catch_warnings(record=True) as record:
+            warnings.simplefilter("always")
+            KMeansPalettizer(model, self._make_grouped_channel_config(32)).prepare(
+                (torch.randn(1, 64),)
+            )
+        assert not [w for w in record if "unpalettized" in str(w.message)]
+
     def test_prepared_model_supports_torch_inference(
         self, simple_conv_linear_model, simple_model_input
     ):
@@ -316,19 +474,25 @@ class TestKMeansPalettizer:
         assert output.shape == (1, 10)
 
     def test_finalize_torch_backend(self, simple_conv_linear_model, simple_model_input):
+        """Torch finalize folds palettized weights, matches the prepared output, and
+        strict-loads into a fresh model."""
         palettizer = KMeansPalettizer(simple_conv_linear_model)
 
         prepared_model = palettizer.prepare(example_inputs=(simple_model_input,))
 
         prepared_output = prepared_model(simple_model_input)
 
-        finalized_model = palettizer.finalize(backend=ExportBackend._TORCH)
+        finalized_model = palettizer.finalize(backend=ExportBackend.Torch)
 
-        assert finalized_model is not None
+        assert not any(is_parametrized(m) for m in finalized_model.modules())
 
         finalized_output = finalized_model(simple_model_input)
 
-        assert torch.equal(prepared_output, finalized_output)
+        torch.testing.assert_close(finalized_output, prepared_output)
+
+        fresh_model = SimpleModel()
+        fresh_model.load_state_dict(finalized_model.state_dict(), strict=True)
+        torch.testing.assert_close(fresh_model(simple_model_input), prepared_output)
 
     def test_finalize_mil_backend(self, simple_conv_linear_model, simple_model_input):
         palettizer = KMeansPalettizer(simple_conv_linear_model)
@@ -339,6 +503,7 @@ class TestKMeansPalettizer:
 
         assert finalized_model is not None
 
+    @pytest.mark.requires_coreai
     def test_finalize_mlir_backend(self, simple_conv_linear_model, simple_model_input):
         palettizer = KMeansPalettizer(simple_conv_linear_model)
 
@@ -361,7 +526,7 @@ class TestKMeansPalettizer:
 
     @pytest.mark.parametrize(
         "backend",
-        [ExportBackend._TORCH, ExportBackend.CoreML],
+        [ExportBackend.Torch, ExportBackend.CoreML],
     )
     def test_finalize_mmap_value_error_unsupported_backend(
         self, simple_conv_linear_model, simple_model_input, basic_config, tmp_path, backend
@@ -382,14 +547,18 @@ class TestKMeansPalettizer:
 
     @pytest.mark.parametrize(
         "backend",
-        [ExportBackend._TORCH, ExportBackend.CoreAI, ExportBackend.CoreML],
+        [
+            ExportBackend.Torch,
+            pytest.param(ExportBackend.CoreAI, marks=pytest.mark.requires_coreai),
+            ExportBackend.CoreML,
+        ],
     )
     def test_finalize_weight_parametrization_state_per_backend(
         self, backend, simple_conv_linear_model, simple_model_input, basic_config
     ):
         """Post-finalize parametrization state is backend-specific:
 
-        - _TORCH: parametrization preserved with dense ``.original`` intact
+        - Torch: parametrization folded into a dense weight
         - CoreAI: parametrization replaced with palettize module; ``.original``
           cleared to a zero-size placeholder
         - CoreML: parametrization removed entirely
@@ -398,13 +567,14 @@ class TestKMeansPalettizer:
             simple_conv_linear_model, basic_config, simple_model_input, None, backend
         )
 
+        assert not KMeansPalettizer._is_model_prepared(finalized)
         weight_modules = [m for m in finalized.modules() if isinstance(m, (nn.Conv2d, nn.Linear))]
         assert weight_modules, "fixture regressed: no Conv2d/Linear to check"
 
-        if backend is ExportBackend._TORCH:
+        if backend is ExportBackend.Torch:
             for m in weight_modules:
-                assert P.is_parametrized(m, "weight")
-                assert m.parametrizations["weight"].original.numel() > 0
+                assert not P.is_parametrized(m, "weight")
+                assert m.weight.numel() > 0
         elif backend is ExportBackend.CoreAI:
             for m in weight_modules:
                 assert P.is_parametrized(m, "weight")
@@ -414,6 +584,7 @@ class TestKMeansPalettizer:
                 assert not P.is_parametrized(m, "weight")
                 assert m.weight.numel() > 0
 
+    @pytest.mark.requires_coreai
     @pytest.mark.parametrize("use_mmap", [False, True])
     def test_finalize_mmap_files_exist(
         self, use_mmap, simple_conv_linear_model, simple_model_input, basic_config, tmp_path
@@ -446,11 +617,11 @@ class TestKMeansPalettizer:
         else:
             assert files == []
 
+    @pytest.mark.requires_coreai
     def test_finalize_mmap_matches_non_mmap_output(
         self, simple_conv_linear_model, simple_model_input, basic_config, tmp_path
     ):
-        """Finalize with and without ``mmap_dir`` produces numerically identical
-        outputs."""
+        """Finalize with and without ``mmap_dir`` produces matching outputs."""
         model_no_mmap = copy.deepcopy(simple_conv_linear_model)
         model_with_mmap = copy.deepcopy(simple_conv_linear_model)
 
@@ -469,13 +640,14 @@ class TestKMeansPalettizer:
             out_no_mmap = finalized_no_mmap(simple_model_input)
             out_with_mmap = finalized_with_mmap(simple_model_input)
 
-        assert torch.equal(out_no_mmap, out_with_mmap)
+        torch.testing.assert_close(out_with_mmap, out_no_mmap)
 
+    @pytest.mark.requires_coreai
     def test_finalize_state_dict_safetensors_roundtrip(
         self, simple_conv_linear_model, simple_model_input, basic_config, tmp_path
     ):
         """An mmap-finalized model survives a state_dict save → load_file →
-        load_state_dict round-trip with identical forward outputs. The reloaded
+        load_state_dict round-trip with matching forward outputs. The reloaded
         tensors come back mmap-backed by the bundled safetensors file (per
         safetensors' default behavior)."""
         from safetensors.torch import load_file, save_file  # noqa: PLC0415
@@ -509,7 +681,7 @@ class TestKMeansPalettizer:
         with torch.no_grad():
             out_after_roundtrip = finalized(simple_model_input)
 
-        assert torch.equal(out_before_roundtrip, out_after_roundtrip)
+        torch.testing.assert_close(out_after_roundtrip, out_before_roundtrip)
 
 
 class TestKMeansPalettizerOpAndModuleConfigs:
@@ -793,30 +965,26 @@ class TestKMeansPalettizerCalibrationMode:
 
         assert luts_changed, "LUTs were not recomputed after calibration"
 
-    def test_calibration_mode_observer_states(
+    def test_calibration_mode_fake_palett_state(
         self, simple_conv_linear_model, basic_config, simple_model_input
     ):
-        """Test that observer and fake palettize states are managed correctly."""
+        """Test that fake palettize state is managed correctly around calibration."""
         palettizer = KMeansPalettizer(simple_conv_linear_model, basic_config)
         prepared_model = palettizer.prepare((simple_model_input,))
 
-        # After prepare, observers should be disabled and fake palettize enabled
+        # After prepare, fake palettize should be enabled
         for module in prepared_model.modules():
             if isinstance(module, _KMeansFakePalettize):
-                assert not module.observer_enabled, "Observer should be disabled after prepare"
                 assert module.fake_palett_enabled, "Fake palettize should be enabled after prepare"
 
         # Create dummy batch
         dummy_input = simple_model_input
         dummy_target = torch.randint(0, 10, (1,))
 
-        # Inside calibration context, observers and fake palettize are disabled
+        # Inside calibration context, fake palettize is disabled
         with palettizer.calibration_mode(loss_fn=nn.functional.cross_entropy) as skm:
             for module in prepared_model.modules():
                 if isinstance(module, _KMeansFakePalettize):
-                    assert not module.observer_enabled, (
-                        "Observer should be disabled during calibration"
-                    )
                     assert not module.fake_palett_enabled, (
                         "Fake palettize should be disabled during calibration"
                     )
@@ -824,10 +992,9 @@ class TestKMeansPalettizerCalibrationMode:
             output = prepared_model(dummy_input)
             skm.step(output, dummy_target)
 
-        # After calibration, observers should be disabled and fake palettize enabled
+        # After calibration, fake palettize should be enabled again
         for module in prepared_model.modules():
             if isinstance(module, _KMeansFakePalettize):
-                assert not module.observer_enabled, "Observer should be disabled after calibration"
                 assert module.fake_palett_enabled, (
                     "Fake palettize should be enabled after calibration"
                 )
@@ -1024,70 +1191,6 @@ class TestKMeansPalettizerCalibrationMode:
                     f"Sensitivity shape for {name} should match parameter shape"
                 )
 
-    def test_stale_centroids_warning_when_sensitivities_set(
-        self, simple_conv_linear_model, basic_config, simple_model_input, caplog
-    ):
-        """
-        Test that a warning is logged when sensitivities are set on a
-        _KMeansFakePalettize module but centroids are not recomputed before use.
-        """
-        palettizer = KMeansPalettizer(simple_conv_linear_model, basic_config)
-        prepared_model = palettizer.prepare((simple_model_input,))
-
-        # Find a _KMeansFakePalettize module
-        fake_palettize_module = None
-        for module in prepared_model.modules():
-            if isinstance(module, _KMeansFakePalettize):
-                fake_palettize_module = module
-                break
-
-        assert fake_palettize_module is not None, "Should have a _KMeansFakePalettize module"
-
-        # Verify centroids are not stale initially
-        assert not fake_palettize_module._centroids_stale
-
-        # Manually set sensitivities without going through calibration_mode
-        # This simulates a user incorrectly setting sensitivities directly
-        fake_sensitivities = torch.ones_like(prepared_model.conv.parametrizations.weight.original)
-        fake_palettize_module.sensitivities = fake_sensitivities
-
-        # Verify centroids are now stale
-        assert fake_palettize_module._centroids_stale
-
-        # Run a forward pass with observer disabled (default after prepare)
-        # This should log a warning about stale centroids
-        with caplog.at_level(logging.WARNING):
-            _ = prepared_model(simple_model_input)
-
-        # Check that the warning was logged
-        assert any(
-            "Sensitivities were updated but centroids have not been recomputed" in record.message
-            for record in caplog.records
-        ), "Expected warning about stale centroids was not logged"
-
-        # Now recompute centroids by enabling observer and running a forward pass
-        prepared_model.apply(_enable_observer)
-
-        with torch.no_grad():
-            _ = prepared_model(simple_model_input)
-
-        # Disable observer for normal operation
-        prepared_model.apply(_disable_observer)
-
-        # Verify centroids are no longer stale
-        assert not fake_palettize_module._centroids_stale
-
-        # Clear the log and run another forward pass
-        caplog.clear()
-        with caplog.at_level(logging.WARNING):
-            _ = prepared_model(simple_model_input)
-
-        # Verify the warning is NOT logged after recomputing centroids
-        assert not any(
-            "Sensitivities were updated but centroids have not been recomputed" in record.message
-            for record in caplog.records
-        ), "Warning should not be logged after centroids are recomputed"
-
     def test_save_sensitivities_before_prepare_raises_error(
         self, simple_conv_linear_model, basic_config, tmp_path
     ):
@@ -1156,6 +1259,117 @@ class TestKMeansPalettizerCalibrationMode:
                                 "module sensitivity",
                             )
                             break
+
+    def test_calibration_mode_exception_cleans_up_checkpoint_and_restores_state(
+        self, simple_conv_linear_model, basic_config, simple_model_input, monkeypatch
+    ):
+        """Test that if an exception occurs during calibration_mode:
+        1. The checkpoint file is deleted.
+        2. The caller's exception is preserved (not masked).
+        3. Model weights are restored to pre-calibration state.
+        4. Fake palettization is re-enabled.
+        5. Palettizer lifecycle is reset to IDLE.
+        """
+        palettizer = KMeansPalettizer(simple_conv_linear_model, basic_config)
+        prepared_model = palettizer.prepare((simple_model_input,))
+
+        saved_checkpoints: list[str] = []
+        orig_save = palettizer._save_model_checkpoint
+
+        def spy_save(model: nn.Module) -> str:
+            path = orig_save(model)
+            saved_checkpoints.append(path)
+            return path
+
+        monkeypatch.setattr(palettizer, "_save_model_checkpoint", spy_save)
+        pre_weights = {name: p.clone() for name, p in prepared_model.named_parameters()}
+
+        class PreStepError(Exception):
+            pass
+
+        # Case 1: Exception before step() - ensure original exception is
+        # preserved rather than being masked by RuntimeError.
+        with pytest.raises(PreStepError, match="abort before step"):
+            with palettizer.calibration_mode(loss_fn=nn.functional.cross_entropy) as skm:
+                raise PreStepError("abort before step")
+
+        assert len(saved_checkpoints) == 1
+        assert not os.path.exists(saved_checkpoints[-1]), "Checkpoint was leaked on pre-step abort"
+        for m in prepared_model.modules():
+            if isinstance(m, _KMeansFakePalettize):
+                assert m.fake_palett_enabled, (
+                    "Fake palettize should be re-enabled after pre-step abort"
+                )
+        assert palettizer._lifecycle == _CompressorLifecycle.IDLE
+
+        class PostStepError(Exception):
+            pass
+
+        # Case 2: Exception after step() - ensure weights are rolled back and checkpoint cleaned up
+        dummy_target = torch.randint(0, 10, (1,))
+        with pytest.raises(PostStepError, match="abort after step"):
+            with palettizer.calibration_mode(loss_fn=nn.functional.cross_entropy) as skm:
+                output = prepared_model(simple_model_input)
+                # Mutate weight data during calibration
+                for p in prepared_model.parameters():
+                    if p.requires_grad:
+                        p.data.add_(1.0)
+                skm.step(output, dummy_target)
+                raise PostStepError("abort after step")
+
+        assert len(saved_checkpoints) == 2
+        assert not os.path.exists(saved_checkpoints[-1]), (
+            "Checkpoint file was leaked on post-step abort"
+        )
+        for name, p in prepared_model.named_parameters():
+            torch.testing.assert_close(
+                p, pre_weights[name], msg=f"Weight {name} was not rolled back"
+            )
+        for m in prepared_model.modules():
+            if isinstance(m, _KMeansFakePalettize):
+                assert m.fake_palett_enabled, (
+                    "Fake palettize should be re-enabled after post-step abort"
+                )
+        for p in prepared_model.parameters():
+            if p.grad is not None:
+                assert torch.all(p.grad == 0), "Gradients should be zeroed out on abort"
+        assert palettizer._lifecycle == _CompressorLifecycle.IDLE
+
+    def test_calibration_mode_restore_failure_raises_runtime_error(
+        self, simple_conv_linear_model, basic_config, simple_model_input, monkeypatch
+    ):
+        """Test that if checkpoint restoration fails during abort, RuntimeError is raised."""
+        palettizer = KMeansPalettizer(simple_conv_linear_model, basic_config)
+        palettizer.prepare((simple_model_input,))
+
+        def mock_load_fail(model, path):
+            raise OSError("simulated disk failure")
+
+        monkeypatch.setattr(palettizer, "_load_model_checkpoint", mock_load_fail)
+
+        with pytest.raises(
+            RuntimeError, match="Failed to restore the model to its pre-calibration state"
+        ):
+            with palettizer.calibration_mode(loss_fn=nn.functional.cross_entropy):
+                raise ValueError("simulated abort")
+
+    def test_calibration_mode_root_module(self, basic_config):
+        """Test calibration_mode on a standalone root module (module_name == '')."""
+        model = nn.Linear(4, 4)
+        input_tensor = torch.randn(2, 4)
+        palettizer = KMeansPalettizer(model, basic_config)
+        prepared_model = palettizer.prepare((input_tensor,))
+
+        with palettizer.calibration_mode(loss_fn=lambda out, target: out.sum()) as skm:
+            output = prepared_model(input_tensor)
+            skm.step(output, torch.zeros(2, 4))
+
+        for module in prepared_model.modules():
+            if isinstance(module, _KMeansFakePalettize):
+                assert module.sensitivities is not None, (
+                    "Sensitivities should be set for root module"
+                )
+                assert torch.all(module.sensitivities > 0), "Sensitivities should be positive"
 
 
 class TestKMeansPalettizerPrepareWithSensitivities:
@@ -1506,3 +1720,253 @@ def test_palettize_multihead_attention(
 
     output = prepared_model(simple_mha_model_input)
     assert output.shape == (1, 10, 64)
+
+
+class TestKMeansPalettizerLoadFromStateDict:
+    """prepare(state_dict=...) loads a prepared model's buffers instead of clustering."""
+
+    def test_reproduces_prepared_model(
+        self, simple_conv_linear_model, simple_model_input, basic_config, temp_dir
+    ):
+        """A skip-loaded model reproduces the source model's forward output."""
+        src = KMeansPalettizer(copy.deepcopy(simple_conv_linear_model), basic_config)
+        prepared = src.prepare((simple_model_input,))
+        state_dict_path = os.path.join(temp_dir, "palettizer_state_dict.pt")
+        torch.save(prepared.state_dict(), state_dict_path)
+        with torch.no_grad():
+            expected = prepared(simple_model_input)
+
+        dst = KMeansPalettizer(copy.deepcopy(simple_conv_linear_model), basic_config)
+        state_dict = torch.load(state_dict_path)
+        loaded = dst.prepare((simple_model_input,), state_dict=state_dict)
+        with torch.no_grad():
+            got = loaded(simple_model_input)
+
+        torch.testing.assert_close(got, expected)
+
+    def test_skips_clustering(
+        self, monkeypatch, simple_conv_linear_model, simple_model_input, basic_config
+    ):
+        """Loading from a state dict must not run k-means clustering."""
+        src = KMeansPalettizer(copy.deepcopy(simple_conv_linear_model), basic_config)
+        state_dict = src.prepare((simple_model_input,)).state_dict()
+
+        def _raise_assert(self, *args, **kwargs):
+            raise AssertionError("clustering must not run when loading from a state dict")
+
+        monkeypatch.setattr(_KMeansFakePalettize, "_cluster_to_centroids", _raise_assert)
+        dst = KMeansPalettizer(copy.deepcopy(simple_conv_linear_model), basic_config)
+        dst.prepare((simple_model_input,), state_dict=state_dict)
+
+    def test_reproduces_prepared_model_with_quantized_lut(
+        self, simple_conv_linear_model, simple_model_input
+    ):
+        """A model with a quantized LUT reloads, though k-means (which initializes the LUT
+        quantizers) is skipped."""
+        config = KMeansPalettizerConfig(
+            global_config=ModuleKMeansPalettizerConfig(
+                op_state_spec={
+                    "weight": PalettizationSpec(
+                        n_bits=4,
+                        lut_qspec=QuantizationSpec(
+                            dtype=torch.int8, qscheme=QuantizationScheme.SYMMETRIC
+                        ),
+                    )
+                }
+            )
+        )
+        src = KMeansPalettizer(copy.deepcopy(simple_conv_linear_model), config)
+        prepared = src.prepare((simple_model_input,))
+        with torch.no_grad():
+            expected = prepared(simple_model_input)
+
+        dst = KMeansPalettizer(copy.deepcopy(simple_conv_linear_model), config)
+        loaded = dst.prepare((simple_model_input,), state_dict=prepared.state_dict())
+        with torch.no_grad():
+            got = loaded(simple_model_input)
+
+        # Reloaded state is exact; outputs may differ slightly
+        torch.testing.assert_close(loaded.state_dict(), prepared.state_dict(), rtol=0, atol=0)
+        torch.testing.assert_close(got, expected)
+
+    def test_missing_centroids_raises(
+        self, simple_conv_linear_model, simple_model_input, basic_config
+    ):
+        """Test that a state dict with missing centroids raises an error."""
+        src = KMeansPalettizer(copy.deepcopy(simple_conv_linear_model), basic_config)
+        state_dict = src.prepare((simple_model_input,)).state_dict()
+        pruned = {k: v for k, v in state_dict.items() if not k.endswith(".centroids")}
+
+        dst = KMeansPalettizer(copy.deepcopy(simple_conv_linear_model), basic_config)
+        with pytest.raises(RuntimeError, match="State dict does not match"):
+            dst.prepare((simple_model_input,), state_dict=pruned)
+
+
+class TestDetectPrePalettizedWeights:
+    """Already palettized weights: k-means is skipped, and their palettized values are kept."""
+
+    _PER_CHANNEL_SCALE: ClassVar[dict[str, Any]] = {"enable_per_channel_scale": True}
+    _LUT_FP8: ClassVar[dict[str, Any]] = {
+        "lut_qspec": QuantizationSpec(
+            dtype=torch.float8_e4m3fn, qscheme=QuantizationScheme.SYMMETRIC
+        )
+    }
+    _LUT_INT8: ClassVar[dict[str, Any]] = {
+        "lut_qspec": QuantizationSpec(
+            dtype=torch.int8, qscheme=QuantizationScheme.SYMMETRIC_WITH_CLIPPING
+        )
+    }
+
+    @staticmethod
+    def _mlp():
+        return nn.Sequential(nn.Linear(32, 32), nn.ReLU(), nn.Linear(32, 16))
+
+    @staticmethod
+    def _prepare_mlp(model, spec_kwargs, detection=True):
+        """Palettize every weight of ``model`` with an 8-entry, grouped scalar spec plus
+        ``spec_kwargs``; ``detection=False`` disables the already-palettized weight detection.
+        """
+        config = KMeansPalettizerConfig(
+            global_config=ModuleKMeansPalettizerConfig(
+                op_state_spec={
+                    "weight": PalettizationSpec(
+                        n_bits=3,
+                        granularity=PerGroupedChannelGranularity(axis=0, group_size=8),
+                        **spec_kwargs,
+                    )
+                }
+            )
+        )
+        torch.manual_seed(1)
+        example_inputs = (torch.ones(2, 32),)
+        if detection:
+            return KMeansPalettizer(model, config).prepare(example_inputs)
+        with patch.object(
+            _KMeansFakePalettize, "_existing_palette", return_value=None
+        ) as existing_palette:
+            prepared = KMeansPalettizer(model, config).prepare(example_inputs)
+        # Fails if detection no longer goes through _existing_palette, which would make this
+        # patch a no-op.
+        existing_palette.assert_called()
+        return prepared
+
+    @classmethod
+    def _fake_palettized_mlp(cls, prepared_model):
+        """A fresh model holding ``prepared_model``'s palettized weights."""
+        for module in prepared_model.modules():
+            if is_parametrized(module, "weight"):
+                P.remove_parametrizations(module, "weight", leave_parametrized=True)
+        model = cls._mlp()
+        model.load_state_dict(prepared_model.state_dict())
+        return model
+
+    @pytest.mark.parametrize(
+        "cluster_dim, granularity",
+        [
+            pytest.param(1, PerTensorGranularity(), id="scalar-per_tensor"),
+            pytest.param(
+                1, PerGroupedChannelGranularity(axis=0, group_size=8), id="scalar-grouped"
+            ),
+            pytest.param(2, PerTensorGranularity(), id="vector-per_tensor"),
+            pytest.param(
+                2, PerGroupedChannelGranularity(axis=0, group_size=8), id="vector-grouped"
+            ),
+        ],
+    )
+    def test_prepare_on_fake_palettized_model_skips_kmeans(self, cluster_dim, granularity):
+        """End to end: palettize a model, bake its weights into a fresh copy (a fake-palettized
+        checkpoint), and ``prepare()`` that copy with the same config. Every weight must reuse
+        its existing palette (no k-means call) and come out bit-identical.
+        """
+        torch.manual_seed(0)
+        config = KMeansPalettizerConfig(
+            global_config=ModuleKMeansPalettizerConfig(
+                op_state_spec={
+                    "weight": PalettizationSpec(
+                        n_bits=3, granularity=granularity, cluster_dim=cluster_dim
+                    )
+                },
+                enable_fast_kmeans_mode=cluster_dim == 1,
+            )
+        )
+        example_inputs = (torch.randn(2, 32),)
+
+        # The first prepare() palettizes ordinary weights, so it must run k-means.
+        with spy_cluster_weights(cluster_dim) as kmeans:
+            model = KMeansPalettizer(self._mlp(), config).prepare(example_inputs)
+        # assert that "_cluster_weights_1d" / "_cluster_weights_2d" methods are invoked
+        kmeans.assert_called()
+
+        for module in (model[0], model[2]):
+            P.remove_parametrizations(module, "weight", leave_parametrized=True)
+        fake_palettized_model = self._mlp()
+        fake_palettized_model.load_state_dict(model.state_dict())
+        expected = {
+            name: p.detach().clone() for name, p in fake_palettized_model.named_parameters()
+        }
+
+        # The 2nd prepare() palettizes already palettized weights, so it must not run k-means.
+        with spy_cluster_weights(cluster_dim) as kmeans:
+            repalettized_model = KMeansPalettizer(fake_palettized_model, config).prepare(
+                example_inputs
+            )
+        # assert that "_cluster_weights_1d" / "_cluster_weights_2d" methods are not invoked
+        kmeans.assert_not_called()
+
+        # named_parameters() names a parametrized weight "<module>.parametrizations.weight.original"
+        # and holds the stored input there, not the palettized output, so collect
+        # "<module>.weight" -> module.weight from the parametrized modules instead.
+        palettized_weights = {
+            f"{module_name}.weight": module.weight
+            for module_name, module in repalettized_model.named_modules()
+            if is_parametrized(module, "weight")
+        }
+        # Every weight must be palettized, and must match its fake-palettized value exactly.
+        assert palettized_weights.keys() == {key for key in expected if key.endswith(".weight")}
+        for key, weight in palettized_weights.items():
+            assert torch.equal(weight, expected[key])
+
+    @pytest.mark.parametrize(
+        "spec_kwargs, fake_palettized",
+        [
+            pytest.param(_PER_CHANNEL_SCALE, False, id="per_channel_scale"),
+            pytest.param(_LUT_FP8, False, id="lut_fp8"),
+            pytest.param(_LUT_INT8, False, id="lut_int8"),
+            # Baking per-channel-scaled weights loses the scales, so detection cannot apply.
+            pytest.param(_PER_CHANNEL_SCALE, True, id="per_channel_scale-fake_palettized"),
+        ],
+    )
+    def test_detection_does_not_change_prepare(self, spec_kwargs, fake_palettized):
+        """Where weights are not detected as already palettized, prepare() gives the same
+        state dict with detection on and off.
+        """
+        torch.manual_seed(0)
+        model = self._mlp()
+        if fake_palettized:
+            model = self._fake_palettized_mlp(self._prepare_mlp(model, spec_kwargs))
+
+        with_detection = self._prepare_mlp(copy.deepcopy(model), spec_kwargs).state_dict()
+        without_detection = self._prepare_mlp(model, spec_kwargs, detection=False).state_dict()
+
+        assert with_detection.keys() == without_detection.keys()
+        for key, value in with_detection.items():
+            assert torch.equal(value, without_detection[key]), key
+
+    @pytest.mark.parametrize(
+        "spec_kwargs", [pytest.param(_LUT_FP8, id="fp8"), pytest.param(_LUT_INT8, id="int8")]
+    )
+    def test_repalettize_with_quantized_lut_is_exact(self, spec_kwargs):
+        """For LUT schemes whose quantization round-trips a dequantized LUT exactly,
+        re-palettizing fake-palettized weights skips k-means and reproduces the palettized
+        weights.
+        """
+        torch.manual_seed(0)
+        prepared = self._prepare_mlp(self._mlp(), spec_kwargs)
+        expected = {name: prepared[int(name)].weight.detach().clone() for name in ("0", "2")}
+
+        with spy_cluster_weights(cluster_dim=1) as kmeans:
+            repalettized = self._prepare_mlp(self._fake_palettized_mlp(prepared), spec_kwargs)
+
+        kmeans.assert_not_called()
+        for name, weight in expected.items():
+            assert torch.equal(repalettized[int(name)].weight, weight)

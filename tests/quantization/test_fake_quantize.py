@@ -30,9 +30,11 @@ from coreai_opt.quantization.spec.factory import QuantizationComponentFactory
 from coreai_opt.quantization.spec.fake_quantize import (
     _DefaultFakeQuantizeImpl,
     _FusedFakeQuantizeIntSTE,
+    fp4_forward,
 )
 from coreai_opt.quantization.spec.qparams_calculator import StaticQParamsCalculator
 from coreai_opt.quantization.spec.range_calculator import MinMaxRangeCalculator
+from tests.test_utils.markers import requires_torch_compile
 
 
 @pytest.mark.parametrize(
@@ -69,7 +71,6 @@ def test_fake_quant_dequant_no_reduction(qscheme, granularity, qformulation):
     qparam_calculator = StaticQParamsCalculator(range_calculator=range_calculator, **kwargs)
     fq = _DefaultFakeQuantizeImpl(
         qparams_calculator=qparam_calculator,
-        quantization_target=CompressionTargetTensor.WEIGHT,
         **kwargs,
     )
 
@@ -105,7 +106,6 @@ def test_set_granularity():
     qparam_calculator = StaticQParamsCalculator(range_calculator=range_calculator, **kwargs)
     fq = _DefaultFakeQuantizeImpl(
         qparams_calculator=qparam_calculator,
-        quantization_target=CompressionTargetTensor.WEIGHT,
         **kwargs,
     )
     x = torch.randn(2, 5)
@@ -189,7 +189,6 @@ class TestDefaultFakeQuantize:
         qparam_calculator = StaticQParamsCalculator(range_calculator=range_calculator, **kwargs)
         return _DefaultFakeQuantizeImpl(
             qparams_calculator=qparam_calculator,
-            quantization_target=CompressionTargetTensor.WEIGHT,
             **kwargs,
         )
 
@@ -356,6 +355,28 @@ def test_float_quantized_values(dtype, expected_quantized_values):
     assert torch.all(quantized_tensor == expected_quantized_values)
 
 
+def test_torchao_fp4_rounding_maps_nan_onto_the_grid():
+    """The kernel ``fp4_forward`` wraps has no NaN encoding, so a NaN comes back as 1.5."""
+    from torchao.prototype.mx_formats.kernels import (  # noqa: PLC0415
+        f4_unpacked_to_f32,
+        f32_to_f4_unpacked,
+    )
+
+    nan = torch.tensor([float("nan")])
+
+    assert f4_unpacked_to_f32(f32_to_f4_unpacked(nan)).tolist() == [1.5]
+
+
+def test_fp4_forward_preserves_nan():
+    """A NaN survives the E2M1 rounding."""
+    tensor = torch.tensor([float("nan"), -float("nan"), 0.75, 6.0])
+
+    rounded = fp4_forward(tensor)
+
+    assert torch.isnan(rounded[:2]).all()
+    assert torch.all(rounded[2:] == torch.tensor([1.0, 6.0]))
+
+
 @pytest.mark.parametrize("dtype", [torch.float8_e4m3fn, torch.float8_e5m2])
 @pytest.mark.parametrize("granularity", [PerTensorGranularity(), PerChannelGranularity(axis=0)])
 def test_float8_matches_torchao_primitives(dtype, granularity):
@@ -508,7 +529,9 @@ class TestFusedFakeQuantizeIntSTEMatchesTorchBuiltin:
         torch.testing.assert_close(tensor_coreai_opt.grad, tensor_torch.grad)
 
 
-@pytest.mark.parametrize("dtype", [torch.int8, torch.uint8, torch.int4, torch.uint4])
+@pytest.mark.parametrize(
+    "dtype", [torch.int8, torch.uint8, torch.int4, torch.uint4, torch.int6, torch.uint6]
+)
 @pytest.mark.parametrize(
     "granularity",
     [
@@ -555,3 +578,121 @@ def test_zp_minval_round_trip_delta_upper_bound(dtype, granularity, qscheme):
 
     assert torch.equal(scale_zp, scale_minval)
     assert torch.all(torch.abs(y_minval - y_zp) <= scale_zp + 1e-5)
+
+
+def _activation_fake_quantizer(qparam_calculator_cls: str = "dynamic"):
+    spec = QuantizationSpec(
+        dtype=torch.int8,
+        qscheme=QuantizationScheme.SYMMETRIC,
+        granularity=PerTensorGranularity(),
+        qparam_calculator_cls=qparam_calculator_cls,
+    )
+    return QuantizationComponentFactory.create_fake_quantizer(
+        spec, CompressionTargetTensor.ACTIVATION
+    )
+
+
+@requires_torch_compile
+def test_forward_compiles_without_graph_break():
+    fq = _activation_fake_quantizer()
+    x = torch.randn(4, 16)
+    compiled = torch.compile(fq, fullgraph=True, backend="eager")
+    torch.testing.assert_close(compiled(x), fq(x), atol=0, rtol=0)
+
+
+def test_flag_writers_reach_forward():
+    torch.manual_seed(0)
+    x = torch.randn(4, 16)
+    fq = _activation_fake_quantizer()
+    quantized = fq(x)
+    assert not torch.equal(quantized, x)
+
+    fq.disable_fake_quant()
+    assert torch.equal(fq(x), x)
+    fq.enable_fake_quant()
+    assert torch.equal(fq(x), quantized)
+
+    disabled = _activation_fake_quantizer()
+    disabled._disabled.fill_(True)
+    fq.load_state_dict(disabled.state_dict())
+    assert fq.is_disabled()
+    assert torch.equal(fq(x), x)
+
+
+def test_unpickling_module_without_flag_mirrors():
+    """A module pickled before the flag mirrors existed restores them from its buffers."""
+    fq = _activation_fake_quantizer()
+    fq.disable_fake_quant()
+    x = torch.randn(4, 16)
+    state = fq.__getstate__().copy()
+    for name in ("_disabled_flag", "_observer_on", "_fake_quant_on"):
+        del state[name]
+
+    restored = _activation_fake_quantizer()
+    restored.__setstate__(state)
+    assert torch.equal(restored(x), x)
+
+
+@requires_torch_compile
+@pytest.mark.parametrize("qparam_calculator_cls", ["static", "moving_average"])
+def test_compiled_observer_toggle_controls_stats_collection(qparam_calculator_cls):
+    """A compiled stateful quantizer updates its qparams only while the observer is enabled."""
+    torch.manual_seed(0)
+    x = torch.randn(4, 16)
+    fq = _activation_fake_quantizer(qparam_calculator_cls)
+    fq(x)  # first forward allocates the qparam buffers, as calibration would
+    compiled = torch.compile(fq, fullgraph=True, backend="aot_eager")
+    scale = lambda: fq.qparams_calculator.scale.clone()  # noqa: E731
+
+    before = scale()
+    compiled(4 * x)
+    assert not torch.equal(scale(), before), "enabled observer should update the qparams"
+
+    fq.disable_observer()
+    frozen = scale()
+    frozen_out = compiled(16 * x)
+    assert torch.equal(scale(), frozen), "disabled observer should not update the qparams"
+    torch.testing.assert_close(frozen_out, fq(16 * x), atol=0, rtol=0)
+
+    fq.enable_observer()
+    compiled(16 * x)
+    assert not torch.equal(scale(), frozen), "re-enabled observer should update the qparams again"
+
+
+@requires_torch_compile
+@pytest.mark.parametrize("qparam_calculator_cls", ["moving_average", "global_minmax"])
+def test_compiled_forward_after_range_reset(qparam_calculator_cls):
+    """Observing after ``prepare()``'s range reset works under ``torch.compile``.
+
+    ``prepare()`` runs one eager forward on ``example_inputs``, then marks each activation
+    running range as unset (``reset_running_range``). This test recreates that state and
+    checks two things:
+
+    - The first observed forward compiles without graph breaks: ``fullgraph=True`` raises on any.
+    - The next observed forward reuses that graph: ``fail_on_recompile`` raises on a recompile.
+    """
+    x = torch.randn(4, 16)
+    fq = _activation_fake_quantizer(qparam_calculator_cls)
+    fq(x)
+    fq.qparams_calculator.reset_running_range()
+
+    torch.compiler.reset()
+    compiled = torch.compile(fq, fullgraph=True, backend="aot_eager")
+    compiled(x)
+    with torch.compiler.set_stance("fail_on_recompile"):
+        compiled(x)
+
+
+@requires_torch_compile
+def test_compiled_dynamic_quantizer_ignores_observer_toggle():
+    """A dynamic quantizer recomputes qparams every call, so toggling the observer is a no-op."""
+    torch.manual_seed(0)
+    x = torch.randn(4, 16)
+    fq = _activation_fake_quantizer()
+    compiled = torch.compile(fq, fullgraph=True, backend="aot_eager")
+    expected = compiled(x)
+
+    fq.disable_observer()
+    torch.testing.assert_close(compiled(x), expected, atol=0, rtol=0)
+    fq.enable_observer()
+    torch.testing.assert_close(compiled(x), expected, atol=0, rtol=0)

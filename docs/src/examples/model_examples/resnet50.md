@@ -34,18 +34,13 @@ config = QuantizerConfig()
 If weight-only quantization were applied, the model would be ready for evaluation after preparation.
 However, as we are also using activation quantization, we must calibrate the prepared model first.
 
-**Note**: When performing activation quantization, the example inputs used to prepare the model should be representative of the data the model would typically see.
-This is due to the example inputs also serving as a starting point for quantization parameters in activation quantizers.
-
-Further calibration is still required; however, using even a single representative data sample point as the example input can reduce the number of calibration samples needed later during calibration.
-
 ```python
 from coreai_opt.quantization import Quantizer
 
 # Instantiate the quantizer
 quantizer = Quantizer(fp32_model, config)
 
-# Prepare the model using a single representative data sample
+# Prepare the model
 prepared_model = quantizer.prepare(example_inputs)
 ```
 
@@ -53,9 +48,9 @@ prepared_model = quantizer.prepare(example_inputs)
 
 Calibration is necessary when activation quantization is enabled. In order to determine proper quantization parameters for activation quantizers, representative data must be passed through the prepared model in the `calibration_mode()` context.
 
-Inside `calibration_mode()`, fake quantization is disabled and observers track tensor ranges seen at each activation quantizer.
-Each forward pass updates the activation scales without introducing quantization noise into the output.
-On exit, observers are disabled and fake quantization is re-enabled.
+Inside `calibration_mode()`, activation fake quantization is disabled while weight fake quantization stays on, and observers track tensor ranges seen at each activation quantizer.
+Each forward pass updates the activation scales using activations produced with quantized weights upstream, without injecting activation quantization noise into the observed values.
+On exit, observers are disabled and activation fake quantization is re-enabled.
 
 ```python
 with quantizer.calibration_mode():
@@ -195,7 +190,7 @@ finalized_model = quantizer.finalize(
 ```
 
 At this point, the model is ready to be exported or traced for downstream conversion with `coreai-torch` or `coremltools`.
-Refer to [Integration with Core AI](../introduction/integration_coreai.md) for more details.
+Refer to [Integration with Core AI](../../introduction/integration_coreai.md) for more details.
 
 ## Summary
 

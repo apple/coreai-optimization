@@ -13,12 +13,14 @@ explicit axes when required.
 
 import logging
 from collections import defaultdict
+from dataclasses import dataclass
 
 import torch
 import torch.nn as nn
-import torch.nn.utils.parametrize as P
 from torch.fx import GraphModule
 
+from coreai_opt._utils.insertion.torch_function.modes import StateOptimizerFuncMap
+from coreai_opt._utils.torch_utils import ATEN_OP_TO_MODULE_TYPE, F_FUNC_TO_MODULE_TYPE
 from coreai_opt.config.spec import CompressionTargetTensor
 from coreai_opt.quantization.spec.fake_quantize import FakeQuantizeImplBase
 from coreai_opt.quantization.spec.granularity import (
@@ -35,43 +37,38 @@ _ConsumerInfo = tuple[type[nn.Module] | torch._ops.OpOverload | None, str]
 _WeightFQMap = defaultdict[FakeQuantizeImplBase, list[_ConsumerInfo]]
 
 
-# Per-channel defaults: quantize along the OUTPUT channel axis.
+@dataclass(frozen=True)
+class _WeightAxisSpec:
+    """Default axis indices for a single ``nn.Module`` type.
+
+    Attributes:
+        per_channel_axis (int): Output-channel axis for per-channel granularity.
+        per_block_axis (int): Input-channel (reduction) axis for per-block granularity.
+    """
+
+    per_channel_axis: int
+    per_block_axis: int
+
+    def default_axis_for(self, granularity: QuantizationGranularity) -> int | None:
+        """Return the default axis for the given granularity, or ``None`` if not applicable."""
+        if isinstance(granularity, PerChannelGranularity):
+            return self.per_channel_axis
+        if isinstance(granularity, PerBlockGranularity):
+            return self.per_block_axis
+        return None
+
+
 # Conv weights are [out_ch, in_ch, ...]; ConvTranspose weights are [in_ch, out_ch, ...].
 # Embedding weights are [num_embeddings, embedding_dim].
-_PER_CHANNEL_WEIGHT_AXIS_DEFAULTS: dict[type[nn.Module], int] = {
-    nn.Conv1d: 0,
-    nn.Conv2d: 0,
-    nn.Conv3d: 0,
-    nn.ConvTranspose1d: 1,
-    nn.ConvTranspose2d: 1,
-    nn.ConvTranspose3d: 1,
-    nn.Linear: 0,
-    nn.Embedding: 0,
-}
-
-# Per-block defaults: quantize along the INPUT channel axis (reduction dimension)
-# Embedding weights are [num_embeddings, embedding_dim].
-_PER_BLOCK_WEIGHT_AXIS_DEFAULTS: dict[type[nn.Module], int] = {
-    nn.Conv1d: 1,
-    nn.Conv2d: 1,
-    nn.Conv3d: 1,
-    nn.ConvTranspose1d: 0,
-    nn.ConvTranspose2d: 0,
-    nn.ConvTranspose3d: 0,
-    nn.Linear: 1,
-    nn.Embedding: 1,
-}
-
-# Maps aten OpOverload -> nn.Module type for graph-mode op to module type resolution.
-_ATEN_OP_TO_MODULE_TYPE: dict[torch._ops.OpOverload, type[nn.Module]] = {
-    torch.ops.aten.conv1d.default: nn.Conv1d,
-    torch.ops.aten.conv2d.default: nn.Conv2d,
-    torch.ops.aten.conv3d.default: nn.Conv3d,
-    torch.ops.aten.conv_transpose1d.default: nn.ConvTranspose1d,
-    torch.ops.aten.conv_transpose2d.input: nn.ConvTranspose2d,
-    torch.ops.aten.conv_transpose3d.input: nn.ConvTranspose3d,
-    torch.ops.aten.linear.default: nn.Linear,
-    torch.ops.aten.embedding.default: nn.Embedding,
+_WEIGHT_AXIS_SPECS: dict[type[nn.Module], _WeightAxisSpec] = {
+    nn.Conv1d: _WeightAxisSpec(0, 1),
+    nn.Conv2d: _WeightAxisSpec(0, 1),
+    nn.Conv3d: _WeightAxisSpec(0, 1),
+    nn.ConvTranspose1d: _WeightAxisSpec(1, 0),
+    nn.ConvTranspose2d: _WeightAxisSpec(1, 0),
+    nn.ConvTranspose3d: _WeightAxisSpec(1, 0),
+    nn.Linear: _WeightAxisSpec(0, 1),
+    nn.Embedding: _WeightAxisSpec(0, 1),
 }
 
 
@@ -123,7 +120,7 @@ def _raise_axis_default_errors(unresolved: list[str], conflicting: list[str]) ->
         return
     parts: list[str] = []
     if unresolved:
-        names = ", ".join(sorted(unresolved))
+        names = ", ".join(sorted(set(unresolved)))
         parts.append(
             f"Weight fake-quantize modules with unresolved axis=None remain "
             f"after applying defaults: {names}. The ops consuming these "
@@ -131,7 +128,7 @@ def _raise_axis_default_errors(unresolved: list[str], conflicting: list[str]) ->
             f"the granularity configuration (e.g., PerChannelGranularity(axis=0))."
         )
     if conflicting:
-        names = ", ".join(sorted(conflicting))
+        names = ", ".join(sorted(set(conflicting)))
         parts.append(
             f"Conflicting default axes for shared weight fake-quantize modules: "
             f"{names}. All consumers of a shared weight must resolve to the same "
@@ -182,50 +179,44 @@ def _collect_weight_fq_entries_graph(model: GraphModule) -> _WeightFQMap:
     return fq_map
 
 
-def _collect_weight_fq_entries_eager(model: nn.Module) -> _WeightFQMap:
-    """Collect weight fake-quantize entries from an eager-mode model.
+def _collect_weight_fq_entries_eager(
+    state_optimizer_funcs: StateOptimizerFuncMap,
+) -> _WeightFQMap:
+    """Collect weight fake-quantize entries from the functions consuming each eager weight.
 
-    Iterates ``named_modules()`` to find modules with parametrized weights.
-    For each, finds ``FakeQuantizeImplBase`` instances on
-    ``module.parametrizations["weight"]`` and records the owner module's
-    base type.
+    Each consuming function is mapped to a module type through
+    ``F_FUNC_TO_MODULE_TYPE``, mirroring how graph mode maps the consuming aten
+    op. A weight owned by a custom module that calls ``F.linear`` therefore gets
+    the ``nn.Linear`` default.
 
     Args:
-        model (nn.Module): The prepared eager-mode model.
+        state_optimizer_funcs (StateOptimizerFuncMap): Functions observed consuming
+            the state tensor of each optimizer during the eager prepare forward pass.
 
     Returns:
         _WeightFQMap: Map from fake-quantize instance to its consumers.
-            Each consumer is a ``(module_type, name)`` tuple where
-            ``module_type`` is the base type of the parametrized owner
-            module.
+            Each consumer is a ``(module_type, tensor_fqn)`` tuple where
+            ``module_type`` is ``None`` for functions without a known module type.
     """
     fq_map: _WeightFQMap = defaultdict(list)
-
-    for name, module in model.named_modules():
-        if not P.is_parametrized(module, "weight"):
+    for optimizer, funcs in state_optimizer_funcs.items():
+        if not isinstance(optimizer, FakeQuantizeImplBase):
             continue
-
-        owner_type = type(module).__bases__[0]
-
-        for fq in module.parametrizations["weight"]:
-            if not isinstance(fq, FakeQuantizeImplBase):
-                continue
-            if fq.quantization_target != CompressionTargetTensor.WEIGHT:
-                continue
-            fq_map[fq].append((owner_type, name))
-
+        if optimizer.quantization_target != CompressionTargetTensor.WEIGHT:
+            continue
+        for func in funcs:
+            fq_map[optimizer].append((F_FUNC_TO_MODULE_TYPE.get(func), optimizer.tensor_fqn))
     return fq_map
 
 
 def _apply_defaults(fq_map: _WeightFQMap) -> None:
     """Apply default weight axes and raise on unresolved or conflicting entries.
 
-    For each FQ in the map, selects the per-channel or per-block defaults
-    table based on the granularity type. Resolves each consumer's identifier
-    to a module type (aten ``OpOverload`` entries from graph-mode are mapped via
-    ``_ATEN_OP_TO_MODULE_TYPE``), then looks up the default axis. When a
-    single FQ has multiple consumers (shared weight), all consumers must
-    agree on the same default axis.
+    For each FQ in the map, resolves each consumer's identifier to a module
+    type (aten ``OpOverload`` entries from graph-mode are mapped via
+    ``_ATEN_OP_TO_MODULE_TYPE``), then looks up the default axis from
+    ``_WEIGHT_AXIS_SPECS``. When a single FQ has multiple consumers (shared
+    weight), all consumers must agree on the same default axis.
 
     Args:
         fq_map (_WeightFQMap): Map from fake-quantize instance to its
@@ -243,26 +234,18 @@ def _apply_defaults(fq_map: _WeightFQMap) -> None:
         if not _granularity_needs_axis_default(fq.granularity):
             continue
 
-        # get appropriate defaults table
-        if isinstance(fq.granularity, PerChannelGranularity):
-            axis_defaults = _PER_CHANNEL_WEIGHT_AXIS_DEFAULTS
-        elif isinstance(fq.granularity, PerBlockGranularity):
-            axis_defaults = _PER_BLOCK_WEIGHT_AXIS_DEFAULTS
-        else:
-            continue
-
         # Resolve each consumer to a module type and look up its default axis
         resolved_axes: set[int] = set()
         all_consumer_names: list[str] = []
         for module_type_or_op, name in consumers:
             # graph-mode consumers are aten ops, so map them to module types first
             if isinstance(module_type_or_op, torch._ops.OpOverload):
-                module_type = _ATEN_OP_TO_MODULE_TYPE.get(module_type_or_op)
+                module_type = ATEN_OP_TO_MODULE_TYPE.get(module_type_or_op)
             else:
                 module_type = module_type_or_op
 
-            # pick a default based on this consumer
-            default_axis = axis_defaults.get(module_type) if module_type is not None else None
+            spec = _WEIGHT_AXIS_SPECS.get(module_type) if module_type is not None else None
+            default_axis = spec.default_axis_for(fq.granularity) if spec is not None else None
             if default_axis is not None:
                 resolved_axes.add(default_axis)
 
@@ -293,14 +276,20 @@ def apply_weight_axis_defaults_graph(model: GraphModule) -> None:
     _apply_defaults(_collect_weight_fq_entries_graph(model))
 
 
-def apply_weight_axis_defaults_eager(model: nn.Module) -> None:
+def apply_weight_axis_defaults_eager(
+    state_optimizer_funcs: StateOptimizerFuncMap,
+) -> None:
     """Resolve ``axis=None`` on weight fake-quantize parametrizations in eager mode.
+
+    Args:
+        state_optimizer_funcs (StateOptimizerFuncMap): Functions observed consuming
+            the state tensor of each optimizer during the eager prepare forward pass.
 
     Raises:
         ValueError: If any weight fake-quantize modules still have
             ``axis=None`` after the defaults pass.
     """
-    _apply_defaults(_collect_weight_fq_entries_eager(model))
+    _apply_defaults(_collect_weight_fq_entries_eager(state_optimizer_funcs))
 
 
 def validate_activation_axes(model: nn.Module) -> None:

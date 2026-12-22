@@ -102,16 +102,31 @@ class GatedMLPModel(nn.Module):
     Inspired by the MLP block in Qwen3 and similar transformer architectures.
     """
 
-    def __init__(self, dim: int = 32, hidden_dim: int = 64) -> None:
+    def __init__(
+        self,
+        dim: int = 32,
+        hidden_dim: int = 64,
+        bias: bool = False,
+        extra_buffers: bool = False,
+        persistent_buffers: bool = True,
+    ) -> None:
         super().__init__()
-        self.gate_proj = nn.Linear(dim, hidden_dim, bias=False)
-        self.up_proj = nn.Linear(dim, hidden_dim, bias=False)
-        self.down_proj = nn.Linear(hidden_dim, dim, bias=False)
+        self.gate_proj = nn.Linear(dim, hidden_dim, bias=bias)
+        self.up_proj = nn.Linear(dim, hidden_dim, bias=bias)
+        self.down_proj = nn.Linear(hidden_dim, dim, bias=bias)
+
+        self.extra_buffers = extra_buffers
+        if extra_buffers:
+            self.register_buffer("proj", torch.randn(dim, dim), persistent=persistent_buffers)
+            self.register_buffer("shift", torch.randn(dim), persistent=persistent_buffers)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         up_tensor = self.up_proj(x)
         gate_tensor = nn.functional.silu(self.gate_proj(x))
-        return self.down_proj(up_tensor * gate_tensor)
+        out = self.down_proj(up_tensor * gate_tensor)
+        if self.extra_buffers:
+            out = torch.matmul(out, self.proj) + self.shift
+        return out
 
 
 @pytest.fixture
@@ -127,10 +142,10 @@ def gated_mlp_model_input():
 
 
 class SimpleLinearModel(torch.nn.Module):
-    def __init__(self):
+    def __init__(self, bias: bool = True):
         super().__init__()
-        self.l1 = nn.Linear(64, 128)
-        self.l2 = nn.Linear(128, 64)
+        self.l1 = nn.Linear(64, 128, bias=bias)
+        self.l2 = nn.Linear(128, 64, bias=bias)
 
     def forward(self, x):
         x = self.l1(x)
@@ -148,6 +163,41 @@ def simple_linear_model():
 def simple_linear_model_input():
     """Fixture providing example input tensor."""
     return torch.randn(4, 64)
+
+
+class WeightReadOutsideOp(nn.Module):
+    """An nn.Linear whose weight is also accessed directly
+    in forward()."""
+
+    def __init__(self, dim: int = 64) -> None:
+        super().__init__()
+        self.fc = nn.Linear(dim, dim, bias=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.fc(x) + self.fc.weight.sum()
+
+class LinearBatchNormModel(torch.nn.Module):
+    """Linear model with a BatchNorm between its two layers.
+
+    Same layer shapes as :class:`SimpleLinearModel`, plus BatchNorm's persistent
+    buffers (``running_mean``, ``running_var``, ``num_batches_tracked``), which makes
+    it useful for testing behavior that depends on buffers and not on parameters alone.
+    """
+
+    def __init__(self, bias: bool = False):
+        super().__init__()
+        self.l1 = nn.Linear(64, 128, bias=bias)
+        self.bn = nn.BatchNorm1d(128)
+        self.l2 = nn.Linear(128, 64, bias=bias)
+
+    def forward(self, x):
+        return self.l2(self.bn(self.l1(x)))
+
+
+@pytest.fixture
+def linear_batchnorm_model():
+    """Fixture providing a linear model carrying BatchNorm running-stat buffers."""
+    return LinearBatchNormModel()
 
 
 class SimpleMHAModel(nn.Module):
@@ -171,3 +221,67 @@ def simple_mha_model():
 def simple_mha_model_input():
     """Fixture providing example input tensor for MHA model."""
     return torch.randn(1, 10, 64)
+
+
+class PlainEmbeddingModel(nn.Module):
+    """Simple model with standard nn.Embedding."""
+
+    def __init__(self, vocab_size: int = 256, embed_dim: int = 64) -> None:
+        super().__init__()
+        self.embed_tokens = nn.Embedding(vocab_size, embed_dim)
+
+    def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+        return self.embed_tokens(input_ids)
+
+
+class ScaledEmbeddingModel(nn.Module):
+    """Simple model with embedding output scaled by sqrt(hidden_size)."""
+
+    def __init__(self, vocab_size: int = 256, embed_dim: int = 64) -> None:
+        super().__init__()
+        self.embed_tokens = nn.Embedding(vocab_size, embed_dim)
+        self.embed_scale = embed_dim**0.5
+
+    def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+        return self.embed_tokens(input_ids) * torch.tensor(
+            self.embed_scale, dtype=self.embed_tokens.weight.dtype
+        )
+
+
+class TiedEmbeddingModel(nn.Module):
+    """Simple model with embedding weight tied with an lm_head Linear."""
+
+    def __init__(self, vocab_size: int = 256, embed_dim: int = 64) -> None:
+        super().__init__()
+        self.embed_tokens = nn.Embedding(vocab_size, embed_dim)
+        self.lm_head = nn.Linear(embed_dim, vocab_size, bias=False)
+        # Tie weights.
+        self.lm_head.weight = self.embed_tokens.weight
+
+    def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+        hidden = self.embed_tokens(input_ids)
+        return self.lm_head(hidden)
+
+
+@pytest.fixture
+def plain_embedding_model():
+    """Fixture providing a plain nn.Embedding model."""
+    return PlainEmbeddingModel()
+
+
+@pytest.fixture
+def scaled_embedding_model():
+    """Fixture providing a sqrt(hidden_size)-scaled embedding model."""
+    return ScaledEmbeddingModel()
+
+
+@pytest.fixture
+def tied_embedding_model():
+    """Fixture providing an embedding model with weight tied to an lm_head."""
+    return TiedEmbeddingModel()
+
+
+@pytest.fixture
+def embedding_model_input():
+    """Fixture providing example token-id input for the embedding models."""
+    return torch.randint(0, 256, (1, 8), dtype=torch.int32)

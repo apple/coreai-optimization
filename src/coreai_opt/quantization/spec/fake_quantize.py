@@ -28,13 +28,13 @@ from coreai_opt._utils.torch_utils import (
 from coreai_opt.config.spec import CompressionSimulatorBase, CompressionTargetTensor
 from coreai_opt.quantization._utils import get_quantization_shapes as _get_quantization_shapes
 from coreai_opt.quantization.spec.errors import _BlockSizeMismatchError
+from coreai_opt.quantization.spec.qscheme import QuantizationScheme
 
 from .granularity import QuantizationGranularity
 from .qformulation import QuantizationFormulation
 from .qparams_calculator import QParamsCalculatorBase, StatelessQParamsCalculatorBase
-from .qscheme import QuantizationScheme
 
-__all__ = ["FakeQuantizeImplBase"]
+__all__ = ["FakeQuantizeImplBase", "fp4_forward"]
 
 logger = logging.getLogger(__name__)
 
@@ -47,28 +47,26 @@ class FakeQuantizeImplBase(CompressionSimulatorBase, FakeQuantizeBase):
     def __init__(
         self,
         dtype: torch.dtype,
-        qscheme: QuantizationScheme,
         qformulation: QuantizationFormulation,
         granularity: QuantizationGranularity,
         target_dtype: torch.dtype,
         quant_min: int | float,
         quant_max: int | float,
         qparams_calculator: QParamsCalculatorBase,
-        quantization_target: CompressionTargetTensor,
         n_bits: int | None = None,
         **kwargs,
     ):
         super().__init__()
         self.dtype = dtype
-        self.qscheme = qscheme
+        # TODO: also held by MSEQParamsCalculator; derive both from one shared object.
         self.qformulation = qformulation
         self._granularity = granularity
         self.target_dtype = target_dtype
         self.quant_min = quant_min
         self.quant_max = quant_max
         self.qparams_calculator = qparams_calculator
-        self.quantization_target = quantization_target
         self.register_buffer("_disabled", torch.tensor(False))
+        self._sync_flags_from_buffers()
 
         # Infer n_bits from dtype if not provided
         if n_bits is None:
@@ -76,9 +74,28 @@ class FakeQuantizeImplBase(CompressionSimulatorBase, FakeQuantizeBase):
         self.n_bits = n_bits
 
     @property
+    def qscheme(self) -> QuantizationScheme:
+        """The quantization scheme, delegated to the qparams_calculator."""
+        return self.qparams_calculator.qscheme
+
+    @property
+    def quantization_target(self) -> CompressionTargetTensor:
+        """Getter for quantization target."""
+        return self.qparams_calculator.quantization_target
+
+    @property
     def granularity(self) -> QuantizationGranularity:
         """Getter for granularity."""
         return self._granularity
+
+    @property
+    def is_stateless(self) -> bool:
+        """Whether the qparams calculator holds no buffers.
+
+        A stateless calculator recomputes the qparams on every forward, measuring from
+        the tensor being quantized.
+        """
+        return isinstance(self.qparams_calculator, StatelessQParamsCalculatorBase)
 
     @granularity.setter
     def granularity(self, granularity: QuantizationGranularity) -> None:
@@ -94,9 +111,39 @@ class FakeQuantizeImplBase(CompressionSimulatorBase, FakeQuantizeBase):
         fq = "on" if self.fake_quant_enabled.item() else "off"
         return f"qformulation={self.qformulation}, observer={obs}, fake_quant={fq}"
 
+    def get_block_size(self, tensor_shape: torch.Size) -> tuple[int, ...]:
+        """Resolve this module's granularity to a concrete block extent per dimension."""
+        return self.granularity.get_block_size(tensor_shape, self.quantization_target)
+
     def is_disabled(self) -> bool:
         """Return True if fake quantization has been disabled."""
-        return self._disabled.item()
+        return self._disabled_flag
+
+    def _sync_flags_from_buffers(self) -> None:
+        """Refresh the Python flag mirrors from the flag buffers.
+
+        ``_disabled``, ``observer_enabled`` and ``fake_quant_enabled`` are tensor buffers, so
+        they are saved in ``state_dict``. Branching on a buffer in ``forward`` needs ``.item()``,
+        which costs a host-device sync on every call and is a ``torch.compile`` graph break.
+        ``forward`` therefore reads these Python mirrors instead, and every method that writes
+        a flag buffer also updates its mirror.
+        """
+        self._disabled_flag = bool(self._disabled.item())
+        self._observer_on = bool(self.observer_enabled[0] == 1)
+        self._fake_quant_on = bool(self.fake_quant_enabled[0] == 1)
+
+    def _load_from_state_dict(self, *args, **kwargs) -> None:
+        super()._load_from_state_dict(*args, **kwargs)
+        self._sync_flags_from_buffers()
+
+    def __setstate__(self, state: dict) -> None:
+        super().__setstate__(state)
+        if "_disabled_flag" not in state:  # pickled before the flag mirrors existed
+            self._sync_flags_from_buffers()
+
+    def enable_fake_quant(self, enabled: bool = True) -> None:
+        super().enable_fake_quant(enabled)
+        self._fake_quant_on = enabled
 
     def disable_observer(self) -> None:
         """Disable the observer, unless the qparams calculator is stateless.
@@ -107,7 +154,7 @@ class FakeQuantizeImplBase(CompressionSimulatorBase, FakeQuantizeBase):
         that flag to route between live recompute and the stateful
         ``get_qparams()`` cache (which stateless doesn't have).
         """
-        if isinstance(self.qparams_calculator, StatelessQParamsCalculatorBase):
+        if self.is_stateless:
             return
         super().disable_observer()
 
@@ -118,29 +165,33 @@ class FakeQuantizeImplBase(CompressionSimulatorBase, FakeQuantizeBase):
         ``quantizer.py:_maybe_apply_qat_schedule``); ``disable_observer()``
         itself routes through the override above.
         """
-        if not enabled and isinstance(self.qparams_calculator, StatelessQParamsCalculatorBase):
+        if not enabled and self.is_stateless:
             return
         super().enable_observer(enabled)
+        self._observer_on = enabled
 
-    def _warn_and_disable(self, error: _BlockSizeMismatchError) -> None:
-        """Log a warning and permanently disable this module."""
+    def _warn_and_disable(self, error: _BlockSizeMismatchError, shape: torch.Size) -> None:
+        """Log a warning naming the offending tensor and permanently disable this module."""
         logger.warning(
-            "Tensor (target: %s) incompatible with block size "
+            "Tensor '%s' (target: %s, shape: %s) incompatible with block size "
             "configuration: %s. Skipping quantization.",
+            self.tensor_fqn,
             self.quantization_target,
+            tuple(shape),
             error,
         )
         self._disabled.fill_(True)
+        self._disabled_flag = True  # the mirror ``forward`` reads; see _sync_flags_from_buffers
 
     def forward(self, tensor: torch.Tensor) -> torch.Tensor:
         """
         Performs fake quantization of the given tensor using the qparams
         (scale, zero point, minval) computed by the QParamsCalculator.
         """
-        if self._disabled.item():
+        if self._disabled_flag:
             return tensor
 
-        if self.observer_enabled[0] == 1:
+        if self._observer_on:
             # Call the forward function of the qparams_calculator
             # to collect observer statistics when the observer is
             # enabled
@@ -150,14 +201,14 @@ class FakeQuantizeImplBase(CompressionSimulatorBase, FakeQuantizeBase):
                 try:
                     scale, zero_point, minval = self.qparams_calculator(tensor)
                 except _BlockSizeMismatchError as e:
-                    self._warn_and_disable(e)
+                    self._warn_and_disable(e, tensor.shape)
                     return tensor
         else:
             # When the observer is not enabled, call the get_qparams
             # function to retrieved the stored statistics
             scale, zero_point, minval = self.qparams_calculator.get_qparams()
 
-        if self.fake_quant_enabled[0] == 1:
+        if self._fake_quant_on:
             # Cast incoming tensor to fp32 to perform qdq operations in high precision.
             # Cast the tensor to return back to the original dtype.
             orig_dtype = tensor.dtype
@@ -356,7 +407,7 @@ class _DefaultFakeQuantizeImpl(FakeQuantizeImplBase):
 
         This function quantizes the values in tensor but keeps the quantized tensor dtype in FP.
         """
-        block_size = self.granularity.get_block_size(tensor.shape)
+        block_size = self.get_block_size(tensor.shape)
         original_shape, blockwise_shape, reduced_shape = _get_quantization_shapes(
             tensor, block_size
         )
@@ -381,7 +432,7 @@ class _DefaultFakeQuantizeImpl(FakeQuantizeImplBase):
         output_dtype: torch.dtype,
     ) -> torch.Tensor:
         """Integer dequantization. See :func:`_dequantize_int` for the math."""
-        block_size = self.granularity.get_block_size(tensor.shape)
+        block_size = self.get_block_size(tensor.shape)
         original_shape, blockwise_shape, reduced_shape = _get_quantization_shapes(
             tensor, block_size
         )
@@ -403,7 +454,7 @@ class _DefaultFakeQuantizeImpl(FakeQuantizeImplBase):
         """
         Floating-point quantization: cast_to_low_precision(clamp(input / scale, min, max))
         """
-        block_size = self.granularity.get_block_size(tensor.shape)
+        block_size = self.get_block_size(tensor.shape)
         original_shape, blockwise_shape, reduced_shape = _get_quantization_shapes(
             tensor, block_size
         )
@@ -424,7 +475,7 @@ class _DefaultFakeQuantizeImpl(FakeQuantizeImplBase):
         output_dtype: torch.dtype,
     ) -> torch.Tensor:
         """Floating-point dequantization: input * scale"""
-        block_size = self.granularity.get_block_size(tensor.shape)
+        block_size = self.get_block_size(tensor.shape)
         original_shape, blockwise_shape, reduced_shape = _get_quantization_shapes(
             tensor, block_size
         )
@@ -446,7 +497,7 @@ class _DefaultFakeQuantizeImpl(FakeQuantizeImplBase):
 
         Dispatches to the int or float fused STE class based on self.dtype.
         """
-        block_size = self.granularity.get_block_size(tensor.shape)
+        block_size = self.get_block_size(tensor.shape)
         original_shape, blockwise_shape, reduced_shape = _get_quantization_shapes(
             tensor, block_size
         )
@@ -716,7 +767,7 @@ def _quantize_float(
     if _is_float8_dtype(dtype):
         return _fp8_forward(result, dtype), mask
     elif _is_float4_dtype(dtype):
-        return _fp4_forward(result), mask
+        return fp4_forward(result), mask
     else:
         raise ValueError(f"Expected float4/float8 dtype, got {dtype}")
 
@@ -727,15 +778,28 @@ def _fp8_forward(tensor: torch.Tensor, dtype: torch.dtype):
     return tensor.to(dtype).to(torch.float32)
 
 
-def _fp4_forward(tensor: torch.Tensor):
-    """Perform tensor quantization for fp4 dtype"""
+def fp4_forward(tensor: torch.Tensor) -> torch.Tensor:
+    """Round to the nearest FP4 E2M1 value, returned in fp32.
+
+    The E2M1 grid is not uniform -- ``0, 0.5, 1, 1.5, 2, 3, 4, 6`` -- so a cast cannot do
+    this. Ties go to the even encoding index, and a magnitude above the grid saturates to
+    ``6.0``. A NaN is passed through unchanged instead.
+
+    Args:
+        tensor (torch.Tensor): Values already divided by their scale, in fp32.
+
+    Returns:
+        torch.Tensor: The rounded values, in fp32, with any NaN preserved.
+
+    """
     from torchao.prototype.mx_formats.kernels import (  # noqa: PLC0415
         f4_unpacked_to_f32,
         f32_to_f4_unpacked,
     )
 
     fp4_bits = f32_to_f4_unpacked(tensor)
-    return f4_unpacked_to_f32(fp4_bits)
+    rounded = f4_unpacked_to_f32(fp4_bits)
+    return torch.where(torch.isnan(tensor), tensor, rounded)
 
 
 def _dequantize_float(

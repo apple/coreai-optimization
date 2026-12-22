@@ -19,7 +19,8 @@ from pydantic import (
 )
 
 from coreai_opt._utils.torch_utils import (
-    get_n_bits_from_dtype,
+    E8M0_TARGET_MAX_POW2 as _E8M0_TARGET_MAX_POW2,
+    get_n_bits_from_dtype as _get_n_bits_from_dtype,
     is_float4_dtype as _is_float4_dtype,
 )
 from coreai_opt.config.spec import CompressionSpec, CompressionType
@@ -31,7 +32,7 @@ from .granularity import (
     QuantizationGranularity,
 )
 from .qformulation import QuantizationFormulation
-from .qparams_calculator import QParamsCalculatorBase
+from .qparams_calculator import QParamsCalculatorBase, StatelessQParamsCalculatorBase
 from .qscheme import QuantizationScheme
 from .range_calculator import RangeCalculatorBase
 
@@ -49,6 +50,7 @@ class QuantizationSpec(CompressionSpec):
             Valid inputs:
 
             - Integer dtypes: torch.int8, torch.uint8, torch.int4, torch.uint4, etc.
+              torch.int6 and torch.uint6 are only supported for the Torch backend for now.
             - Floating-point dtypes: torch.float8_e4m3fn, torch.float8_e5m2,
               torch.float4_e2m1fn_x2.
               For FP8 dtypes, the notation specifies the format (e.g., in
@@ -65,7 +67,8 @@ class QuantizationSpec(CompressionSpec):
             Quantization scheme determining how values are mapped to the quantized
             range.
             Valid inputs:
-             - "symmetric" (default), "symmetric_with_clipping", "asymmetric"
+
+            - "symmetric" (default), "symmetric_with_clipping", "asymmetric"
 
             On how it affects the quantization and dequantization formulae,
             please refer to the `qformulation` description below.
@@ -83,9 +86,9 @@ class QuantizationSpec(CompressionSpec):
             - ``x``: unquantized data.
             - ``q``: quantized data (dtype as specified by ``QuantizationSpec.dtype``).
             - ``x'``: dequantized data (same dtype as ``x``).
-            - ``scale``: for INT quantization, defaults to the same dtype as
-              ``x``. For FP quantization, see the ``scale_dtype`` description
-              below.
+            - ``scale``: for INT quantization without an e8m0 ``scale_dtype``,
+              defaults to the same dtype as ``x``. Otherwise, see the
+              ``scale_dtype`` description below.
 
             Formulae:
 
@@ -143,16 +146,19 @@ class QuantizationSpec(CompressionSpec):
             |       |            |             |                 | min_val_neg/scale), 0, 255)    |
             +-------+------------+-------------+-----------------+--------------------------------+
 
-            And for FP4/FP8 dtypes, zero-point is always set to 0 (FP supports only the
-            symmetric qscheme). The scale formula depends on ``scale_dtype``:
+            And for FP4/FP8 dtypes, and INT8 with an e8m0 ``scale_dtype``, zero-point is
+            always set to 0 (both support only the symmetric qscheme). The scale formula
+            depends on ``scale_dtype``:
 
             - ``scale_dtype=None`` (FP8 only): ``scale = max_abs / fp_max``, where
               ``fp_max`` is the largest representable value for the target FP dtype
               (448.0 for FP8 E4M3, 57344.0 for FP8 E5M2).
-            - ``scale_dtype=torch.float8_e8m0fnu`` (FP4 and FP8):
+            - ``scale_dtype=torch.float8_e8m0fnu`` (FP4, FP8 and INT8):
               power-of-2 scale per OCP MX spec —
               ``scale = 2^(floor(log2(max_abs)) - target_max_pow2)``, with
-              ``target_max_pow2`` of 2 for FP4 E2M1, 8 for FP8 E4M3, 15 for FP8 E5M2.
+              ``target_max_pow2`` of 2 for FP4 E2M1, 8 for FP8 E4M3, 15 for FP8 E5M2,
+              and 6 for INT8. OCP MXINT8 keeps a ``2^-6`` factor in each element and a
+              shared scale 64x larger; here that factor is folded into ``scale``.
 
             **MINVAL formulation**, e.g. with 8 bit signed and unsigned fixed point types:
 
@@ -230,7 +236,8 @@ class QuantizationSpec(CompressionSpec):
             registered class in qparam_calculator_cls.
             If float_range is provided, the "default", "static", and
             "moving_average" qparam calculators will take it into account when
-            computing scale and zero point.
+            computing scale and zero point. The "mse" calculator requires the
+            default float_range.
             Valid inputs:
 
             - "default": Context-aware default:
@@ -242,9 +249,14 @@ class QuantizationSpec(CompressionSpec):
               most recent calibration sample only
             - "moving_average": Uses exponential moving average for stability
             - "global_minmax": Tracks running min/max across all calibration samples
+            - "mse": Fits the scale and offset of each block to minimize quantization
+              error instead of using the block's min/max. Weight quantization only, for
+              integer dtypes with scale_dtype=None. It does not always outperform "static",
+              so treat it as another option to try when tuning a config.
             - "dynamic": Computes scale/zero/minval point on each forward pass from the
               current tensor — no calibration. Only valid for activation quantization
-              (rejected by the factory for weights/LUT).
+              (rejected by the factory for weights/LUT). Not supported with
+              qscheme="symmetric_with_clipping"; use "symmetric" or "asymmetric".
             - Custom registered class string name
             - coreai_opt.quantization.qparams_calculator.QParamsCalculatorBase
               class type: StaticQParamsCalculator,
@@ -307,15 +319,16 @@ class QuantizationSpec(CompressionSpec):
               choose_qparams_affine_with_min_max (integer and FP8 dtypes).
               For FP4, None is resolved to torch.float8_e8m0fnu automatically.
             - torch.float8_e8m0fnu: Power-of-2 scales following OCP Microscaling (MX)
-              spec. Required for FP4 quantization, optional for FP8.
+              spec. Required for FP4 quantization, optional for FP8 and int8.
 
             Constraints:
 
             - FP4 (float4_e2m1fn_x2): scale_dtype must be torch.float8_e8m0fnu or None
               (defaults to e8m0)
-            - FP8 (float8_e4m3fn, float8_e5m2): scale_dtype must be
+            - FP8 (float8_e4m3fn, float8_e5m2) and int8: scale_dtype must be
               torch.float8_e8m0fnu or None (defaults to None)
-            - Integer dtypes: scale_dtype must be None (defaults to None)
+            - Other integer dtypes: scale_dtype must be None (defaults to None)
+            - torch.float8_e8m0fnu requires qscheme="symmetric" and qformulation="zp"
 
             Default: None
 
@@ -376,10 +389,12 @@ class QuantizationSpec(CompressionSpec):
     SUPPORTED_DTYPES: ClassVar[set[torch.dtype]] = {
         # Signed integer types
         torch.int8,
+        torch.int6,
         torch.int4,
         torch.int2,
         # Unsigned integer types
         torch.uint8,
+        torch.uint6,
         torch.uint4,
         torch.uint2,
         # FP8 types (standard formats)
@@ -499,15 +514,51 @@ class QuantizationSpec(CompressionSpec):
                 data["scale_dtype"] = torch.float8_e8m0fnu
         return data
 
+    # Defined before the qscheme and qformulation checks so it runs first: pydantic
+    # runs after-validators in definition order, and those checks would otherwise
+    # ask a user with an unsupported scale_dtype to fix a field that isn't the problem.
     @model_validator(mode="after")
-    def validate_qscheme_for_fp_quant(self) -> QuantizationSpec:
+    def validate_scale_dtype(self) -> QuantizationSpec:
+        """Validate scale_dtype based on element dtype.
+
+        Rules:
+            - Only None or torch.float8_e8m0fnu are supported.
+            - When scale_dtype is set, dtype must be a key of ``E8M0_TARGET_MAX_POW2``
+              (the dtypes with an e8m0 target exponent); for any other dtype,
+              scale_dtype must be None.
+            - FP4 dtypes: scale_dtype is resolved to torch.float8_e8m0fnu
+              by resolve_scale_dtype (before validator).
         """
-        Validate that FP quantization uses symmetric quantization scheme.
+        if self.scale_dtype is None:
+            return self
+
+        if self.scale_dtype != torch.float8_e8m0fnu:
+            msg = (
+                f"Unsupported scale_dtype: {self.scale_dtype}. "
+                f"Only None or torch.float8_e8m0fnu are supported."
+            )
+            raise ValueError(msg)
+
+        if self.dtype not in _E8M0_TARGET_MAX_POW2:
+            msg = (
+                f"scale_dtype must be None for dtype={self.dtype}, got "
+                f"scale_dtype={self.scale_dtype}. No e8m0 target exponent is defined "
+                f"for it; supported dtypes are {list(_E8M0_TARGET_MAX_POW2)}."
+            )
+            raise ValueError(msg)
+
+        return self
+
+    @model_validator(mode="after")
+    def validate_symmetric_qscheme(self) -> QuantizationSpec:
         """
-        if self.dtype.is_floating_point:
+        Validate that FP quantization and e8m0 scales use symmetric quantization scheme.
+        """
+        if self.dtype.is_floating_point or self.scale_dtype is not None:
             if self.qscheme != QuantizationScheme.SYMMETRIC:
                 error_msg = (
-                    f"FP quantization (dtype={self.dtype}) requires "
+                    f"FP quantization or an e8m0 scale (dtype={self.dtype}, "
+                    f"scale_dtype={self.scale_dtype}) requires "
                     f"symmetric quantization scheme, got "
                     f"qscheme={self.qscheme}. Valid option: 'symmetric'"
                 )
@@ -515,14 +566,15 @@ class QuantizationSpec(CompressionSpec):
         return self
 
     @model_validator(mode="after")
-    def validate_qformulation_for_fp_quant(self) -> QuantizationSpec:
+    def validate_zp_qformulation(self) -> QuantizationSpec:
         """
-        Validate that FP quantization uses zero-point quantization formulation.
+        Validate that FP quantization and e8m0 scales use zero-point quantization formulation.
         """
-        if self.dtype.is_floating_point:
+        if self.dtype.is_floating_point or self.scale_dtype is not None:
             if self.qformulation != QuantizationFormulation.ZP:
                 error_msg = (
-                    f"FP quantization (dtype={self.dtype}) requires "
+                    f"FP quantization or an e8m0 scale (dtype={self.dtype}, "
+                    f"scale_dtype={self.scale_dtype}) requires "
                     f"zero-point quantization formulation, got "
                     f"qformulation={self.qformulation}. Valid option: 'zp'"
                 )
@@ -530,29 +582,18 @@ class QuantizationSpec(CompressionSpec):
         return self
 
     @model_validator(mode="after")
-    def validate_scale_dtype(self) -> QuantizationSpec:
-        """
-        Validate scale_dtype based on element dtype.
-
-        Rules:
-            - Only None or torch.float8_e8m0fnu are supported.
-            - Integer dtypes: scale_dtype must be None.
-            - FP8 dtypes: scale_dtype may be None or torch.float8_e8m0fnu.
-            - FP4 dtypes: scale_dtype is resolved to torch.float8_e8m0fnu
-              by resolve_scale_dtype (before validator).
-        """
-        if self.scale_dtype is not None and self.scale_dtype != torch.float8_e8m0fnu:
-            raise ValueError(
-                f"Unsupported scale_dtype: {self.scale_dtype}. "
-                f"Only None or torch.float8_e8m0fnu are supported."
+    def validate_qscheme_for_dynamic_quant(self) -> QuantizationSpec:
+        """Reject ``SYMMETRIC_WITH_CLIPPING`` with a dynamic (stateless) calculator."""
+        if (
+            isinstance(self.qparam_calculator_cls, type)
+            and issubclass(self.qparam_calculator_cls, StatelessQParamsCalculatorBase)
+            and self.qscheme == QuantizationScheme.SYMMETRIC_WITH_CLIPPING
+        ):
+            error_msg = (
+                "SYMMETRIC_WITH_CLIPPING is not supported with a dynamic "
+                "qparam_calculator_cls. Use qscheme=SYMMETRIC or ASYMMETRIC."
             )
-
-        if not self.dtype.is_floating_point and self.scale_dtype is not None:
-            raise ValueError(
-                f"scale_dtype must be None for integer dtypes, "
-                f"got scale_dtype={self.scale_dtype} with dtype={self.dtype}."
-            )
-
+            raise ValueError(error_msg)
         return self
 
     def get_extra_args(self) -> dict[str, Any]:
@@ -601,7 +642,7 @@ class QuantizationSpec(CompressionSpec):
         Raises:
             RuntimeError: If unable to extract bits from the dtype
         """
-        return get_n_bits_from_dtype(dtype)
+        return _get_n_bits_from_dtype(dtype)
 
     @classmethod
     def get_target_dtype(cls, dtype: torch.dtype) -> torch.dtype:

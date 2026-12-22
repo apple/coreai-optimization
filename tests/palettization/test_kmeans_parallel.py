@@ -4,11 +4,13 @@
 # be found in the LICENSE file or at https://opensource.org/licenses/BSD-3-Clause
 
 import copy
+import sys
 
 import pytest
 import torch
 from torch.nn.utils.parametrize import is_parametrized
 
+from coreai_opt import ExportBackend
 from coreai_opt.palettization import (
     KMeansPalettizer,
     KMeansPalettizerConfig,
@@ -40,6 +42,13 @@ def _make_config(spec: PalettizationSpec) -> KMeansPalettizerConfig:
     return KMeansPalettizerConfig(
         global_config=ModuleKMeansPalettizerConfig(op_state_spec={"weight": spec})
     )
+
+
+# torch 2.14 segfaults unpickling pool results on macOS with Python 3.15; root cause unknown.
+_MACOS_PYTHON_3_15 = sys.platform == "darwin" and sys.version_info >= (3, 15)
+skip_if_pool_crashes = pytest.mark.skipif(
+    _MACOS_PYTHON_3_15, reason="multiprocessing.Pool segfaults on macOS with Python 3.15"
+)
 
 
 class TestCrossLayerParallel:
@@ -82,6 +91,7 @@ class TestCrossLayerParallel:
             "per_channel_scale",
         ],
     )
+    @skip_if_pool_crashes
     def test_parallel_matches_sequential(self, simple_conv_linear_model, simple_model_input, spec):
         """``num_workers > 1`` must produce identical per-module state to ``num_workers=1``."""
         config = _make_config(spec)
@@ -126,6 +136,7 @@ class TestCrossLayerParallel:
             par_out = par_model(simple_model_input)
         torch.testing.assert_close(seq_out, par_out)
 
+    @skip_if_pool_crashes
     def test_parallel_disabled_module(self, simple_conv_linear_model, simple_model_input):
         """A layer incompatible with the granularity must be not have FakePalettize.
 
@@ -149,26 +160,54 @@ class TestCrossLayerParallel:
         assert is_parametrized(prepared_model.conv)
         assert not is_parametrized(prepared_model.linear)
 
+    @pytest.mark.parametrize("num_workers", [1, pytest.param(2, marks=skip_if_pool_crashes)])
+    def test_buffers_and_finalized_model_stay_on_weight_device(
+        self, num_workers, accelerator_device
+    ):
+        """Centroids end up on the weight's device (workers cluster on CPU), and so does the
+        finalized model."""
+        device = accelerator_device
+        model = torch.nn.Sequential(torch.nn.Linear(64, 64), torch.nn.Linear(64, 64)).to(device)
+        spec = PalettizationSpec(
+            n_bits=4,
+            granularity=PerGroupedChannelGranularity(group_size=32, axis=0),
+            cluster_dim=1,
+        )
+        palettizer = KMeansPalettizer(model, _make_config(spec))
+        prepared = palettizer.prepare((torch.randn(1, 64, device=device),), num_workers=num_workers)
+
+        fps = _collect_fake_palettize_modules(prepared)
+        assert len(fps) == 2
+        for fp in fps:
+            assert fp.centroids.device.type == device
+            assert fp.indices.device.type == "cpu"
+
+        finalized = palettizer.finalize(prepared, backend=ExportBackend.Torch)
+
+        tensors = [*finalized.parameters(), *finalized.buffers()]
+        assert tensors
+        assert all(t.device.type == device for t in tensors)
+
     def test_parallel_with_no_palettize_modules_is_noop(
         self, simple_conv_linear_model, simple_model_input
     ):
-        """``_calculate_centroids_parallel`` returns cleanly when nothing to palettize."""
+        """``_calculate_centroids`` returns cleanly when nothing to palettize."""
         # global_config=None disables palettization for all modules.
         config = KMeansPalettizerConfig(global_config=None)
         palettizer = KMeansPalettizer(simple_conv_linear_model, config)
         # Should not raise; falls through with zero modules collected.
         palettizer.prepare((simple_model_input,), num_workers=2)
 
+    @skip_if_pool_crashes
     def test_parallel_vector_palettization_matches_sequential(self):
         """Vector palettization (``cluster_dim > 1``) matches sequential when clusters are obvious.
 
-        ``_cluster_weights_2d`` runs ``_EfficientKMeans._kmeans_pp``, which uses
-        unseeded ``torch.randint`` / ``np.random.choice`` — so spawned workers
-        and the main process see different RNG states. To make the comparison
-        deterministic anyway, the linear weight is hand-built so that, after
-        ``_vectorize`` (transpose + reshape into 2D pairs), the vectors form 4
-        well-separated clusters. K-means converges to those 4 centers from any
-        reasonable initialization, so both paths produce the same reconstructed
+        Vector k-means seeds each tensor from its own contents, so workers and the main
+        process cluster identically; the hand-built clusters additionally keep the
+        comparison independent of the backend the machine selects. The linear weight is
+        built so that, after ``_vectorize_block`` (transpose + reshape into 2D pairs), the
+        vectors form 4 well-separated clusters. K-means converges to those 4 centers from
+        any reasonable initialization, so both paths produce the same reconstructed
         weights (up to a cluster-ID permutation), and the model output matches.
         """
         # 4 well-separated centers in 2D, 4 vectors per center -> 16 (N, 2) vectors.
@@ -220,6 +259,7 @@ class TestCrossLayerParallel:
         with pytest.raises(ValueError, match="num_workers must be >= 1"):
             palettizer.prepare((simple_model_input,), num_workers=0)
 
+    @skip_if_pool_crashes
     def test_calibration_mode_respects_prepare_num_workers(
         self, simple_conv_linear_model, simple_model_input
     ):
@@ -227,7 +267,7 @@ class TestCrossLayerParallel:
 
         Runs calibration on two copies of the same model -- one prepared with
         ``num_workers=1``, the other with ``num_workers=2`` -- and asserts the
-        post-calibration LUTs, indices, observer/fake_palett state, and model
+        post-calibration LUTs, indices, fake_palett state, and model
         outputs match. Same calibration inputs are used for both so any
         divergence would point to the recompute path itself rather than RNG.
         """
@@ -258,13 +298,9 @@ class TestCrossLayerParallel:
             torch.testing.assert_close(seq_fp.indices, par_fp.indices)
 
             # After calibration_mode exits, both paths should have restored
-            # fake_palett=on / observer=off. The parallel path swaps fp_modules
-            # into parametrization slots, so the subsequent apply(_enable_fake_palett)
-            # and apply(_disable_observer) must reach the new modules.
+            # fake_palett=on.
             assert seq_fp.fake_palett_enabled.item() == 1
             assert par_fp.fake_palett_enabled.item() == 1
-            assert seq_fp.observer_enabled.item() == 0
-            assert par_fp.observer_enabled.item() == 0
 
         with torch.no_grad():
             torch.testing.assert_close(

@@ -9,6 +9,7 @@ import yaml
 from pydantic import ValidationError
 from torchao.quantization import MappingType as TorchAOMappingType
 
+from coreai_opt.config.spec import CompressionTargetTensor
 from coreai_opt.quantization import QuantizationSpec
 from coreai_opt.quantization.spec import (
     PerBlockGranularity,
@@ -38,8 +39,7 @@ def expanded_dtype_allowlist(monkeypatch):
     Temporarily expand the dtype allowlist to include additional int/uint types for
     testing. This is necessary because test dtypes and config combinations are tightly
     coupled, and some tests need to verify functionality with dtypes that aren't
-    officially supported for production use (e.g., int1, uint1, int3, int5, int6,
-    int7).
+    officially supported for production use (e.g., int1, uint1, int3, int5, int7).
     """
     # Start with production-supported dtypes and add test-only types
     original_dtypes = QuantizationSpec.SUPPORTED_DTYPES.copy()
@@ -47,20 +47,18 @@ def expanded_dtype_allowlist(monkeypatch):
     expanded_dtypes.update(
         {
             # Additional signed integer types for testing
-            # (int2, int4, int8 already included)
+            # (int2, int4, int6, int8 already included)
             torch.int1,
             torch.int3,
             torch.int5,
-            torch.int6,
             torch.int7,
             torch.int16,
             torch.int32,
             # Additional unsigned integer types for testing
-            # (uint2, uint4, uint8 already included)
+            # (uint2, uint4, uint6, uint8 already included)
             torch.uint1,
             torch.uint3,
             torch.uint5,
-            torch.uint6,
             torch.uint7,
         }
     )
@@ -253,8 +251,6 @@ def test_invalid_qformulation_string():
             },
         ),
         ("per_block", {"axis": 1, "block_size": 0}),
-        ("per_block", {"axis": 2, "block_size": 5}),
-        ("per_block", {"axis": 3, "block_size": 5}),
         (
             "per_block",
             {
@@ -302,6 +298,14 @@ def test_invalid_axis_block_size(granularity_type, granularity_params):
         ("per_block", {"axis": 1, "block_size": 3}, (7, 3), (1, 3)),
         ("per_block", {"axis": 0, "block_size": 4}, (8, 16, 3), (4, 1, 3)),
         ("per_block", {"axis": 1, "block_size": 8}, (7, 16, 3, 3), (1, 8, 3, 3)),
+        # Per block - block axis >= 2 and negative axes. Default target is WEIGHT,
+        # so only the two leading channel axes collapse to 1; trailing dims are
+        # left at full size. See test_get_block_size_per_block_target for how the
+        # ACTIVATION target differs.
+        ("per_block", {"axis": 2, "block_size": 16}, (1, 10, 32), (1, 1, 16)),
+        ("per_block", {"axis": -1, "block_size": 16}, (1, 10, 32), (1, 1, 16)),
+        ("per_block", {"axis": -1, "block_size": 4}, (10, 20), (1, 4)),
+        ("per_block", {"axis": -2, "block_size": 5}, (10, 20), (5, 1)),
         ("per_block", {"axis": None, "block_size": (2,)}, (10,), (2,)),
         (
             "per_block",
@@ -330,6 +334,37 @@ def test_get_block_size_valid_conditions(
 
 
 @pytest.mark.parametrize(
+    "axis,block_size,tensor_shape,weight_block_size,activation_block_size",
+    [
+        (1, 16, (1, 32, 10), (1, 16, 10), (1, 16, 1)),
+        (-1, 16, (1, 10, 32), (1, 1, 16), (1, 1, 16)),
+        (1, 16, (1, 32, 10, 64), (1, 16, 10, 64), (1, 16, 1, 1)),
+        (0, 16, (32, 64, 3, 3), (16, 1, 3, 3), (16, 1, 1, 1)),
+        (3, 16, (1, 32, 10, 64), (1, 1, 10, 16), (1, 1, 1, 16)),
+        (-1, 16, (1, 32, 10, 64), (1, 1, 10, 16), (1, 1, 1, 16)),
+    ],
+)
+def test_get_block_size_per_block_target(
+    axis, block_size, tensor_shape, weight_block_size, activation_block_size
+):
+    """Per-block single-axis blocking resolves differently per quantization target.
+
+    Weights block across the channel axes only; activations give every non-block
+    axis its own scale.
+    """
+    granularity = PerBlockGranularity(axis=axis, block_size=block_size)
+    shape = torch.Size(tensor_shape)
+
+    assert granularity.get_block_size(shape, CompressionTargetTensor.WEIGHT) == weight_block_size
+    assert (
+        granularity.get_block_size(shape, CompressionTargetTensor.ACTIVATION)
+        == activation_block_size
+    )
+    # Omitting the target keeps the default weight behavior.
+    assert granularity.get_block_size(shape) == weight_block_size
+
+
+@pytest.mark.parametrize(
     "granularity_type,granularity_params,tensor_shape",
     [
         # Per channel - axis out of bounds
@@ -338,6 +373,9 @@ def test_get_block_size_valid_conditions(
         ("per_channel", {"axis": -3}, (5, 10)),
         # Per block - axis out of bounds
         ("per_block", {"axis": 1, "block_size": 3}, (5,)),
+        ("per_block", {"axis": 2, "block_size": 5}, (10, 20)),
+        ("per_block", {"axis": 3, "block_size": 5}, (8, 16, 3)),
+        ("per_block", {"axis": -3, "block_size": 4}, (10, 20)),
         # Per block - None axis with integer block_size
         ("per_block", {"axis": None, "block_size": 5}, (10, 20)),
         # Per block - integer axis with list block_size
@@ -419,6 +457,9 @@ def test_get_block_size_divisibility_failure(
         (torch.uint2, 2),
         (torch.int4, 4),
         (torch.uint4, 4),
+        (torch.int6, 6),
+        (torch.uint6, 6),
+        ("uint6", 6),
         (torch.int8, 8),
         (torch.uint8, 8),
         (torch.float8_e4m3fn, 8),
@@ -523,6 +564,17 @@ def test_fp_quant_requires_zp_qformulation(dtype):
         )
 
 
+def test_dynamic_calculator_rejects_symmetric_with_clipping():
+    """A dynamic (stateless) calculator cannot use SYMMETRIC_WITH_CLIPPING."""
+    with pytest.raises(ValueError, match="SYMMETRIC_WITH_CLIPPING"):
+        QuantizationSpec(
+            dtype=torch.int8,
+            qscheme="symmetric_with_clipping",
+            qparam_calculator_cls="dynamic",
+            granularity=PerTensorGranularity(),
+        )
+
+
 @pytest.mark.parametrize(
     "dtype,target_dtype",
     [
@@ -530,6 +582,8 @@ def test_fp_quant_requires_zp_qformulation(dtype):
         (torch.uint1, torch.uint8),
         (torch.int2, torch.int8),
         (torch.uint2, torch.uint8),
+        (torch.int6, torch.int8),
+        (torch.uint6, torch.uint8),
         (torch.int8, torch.int8),
         (torch.uint8, torch.uint8),
         (torch.float8_e4m3fn, torch.float8_e4m3fn),
@@ -558,23 +612,29 @@ def test_target_dtype(dtype, target_dtype, expanded_dtype_allowlist):
     [
         # SYMMETRIC (full range)
         (torch.int8, QuantizationScheme.SYMMETRIC, (-128, 127)),
+        (torch.int6, QuantizationScheme.SYMMETRIC, (-32, 31)),
         (torch.int4, QuantizationScheme.SYMMETRIC, (-8, 7)),
         (torch.int2, QuantizationScheme.SYMMETRIC, (-2, 1)),
         (torch.uint8, QuantizationScheme.SYMMETRIC, (0, 255)),
+        (torch.uint6, QuantizationScheme.SYMMETRIC, (0, 63)),
         (torch.uint4, QuantizationScheme.SYMMETRIC, (0, 15)),
         (torch.uint2, QuantizationScheme.SYMMETRIC, (0, 3)),
         # SYMMETRIC_WITH_CLIPPING (clipped range for signed)
         (torch.int8, QuantizationScheme.SYMMETRIC_WITH_CLIPPING, (-127, 127)),
+        (torch.int6, QuantizationScheme.SYMMETRIC_WITH_CLIPPING, (-31, 31)),
         (torch.int4, QuantizationScheme.SYMMETRIC_WITH_CLIPPING, (-7, 7)),
         (torch.int2, QuantizationScheme.SYMMETRIC_WITH_CLIPPING, (-1, 1)),
         # Unsigned dtypes unchanged
         (torch.uint8, QuantizationScheme.SYMMETRIC_WITH_CLIPPING, (0, 255)),
+        (torch.uint6, QuantizationScheme.SYMMETRIC_WITH_CLIPPING, (0, 63)),
         (torch.uint4, QuantizationScheme.SYMMETRIC_WITH_CLIPPING, (0, 15)),
         (torch.uint2, QuantizationScheme.SYMMETRIC_WITH_CLIPPING, (0, 3)),
         # ASYMMETRIC (same as SYMMETRIC for range)
         (torch.int4, QuantizationScheme.ASYMMETRIC, (-8, 7)),
         (torch.int8, QuantizationScheme.ASYMMETRIC, (-128, 127)),
         (torch.int2, QuantizationScheme.ASYMMETRIC, (-2, 1)),
+        (torch.int6, QuantizationScheme.ASYMMETRIC, (-32, 31)),
+        (torch.uint6, QuantizationScheme.ASYMMETRIC, (0, 63)),
         # FP8 dtypes (scheme doesn't affect FP ranges)
         (torch.float8_e4m3fn, QuantizationScheme.SYMMETRIC, (-448.0, 448.0)),
         (torch.float8_e5m2, QuantizationScheme.SYMMETRIC, (-57344.0, 57344.0)),
@@ -824,6 +884,7 @@ def test_partial_defaults():
         ),
         (torch.float4_e2m1fn_x2, None, torch.float8_e8m0fnu),
         (torch.float4_e2m1fn_x2, torch.float8_e8m0fnu, torch.float8_e8m0fnu),
+        (torch.int8, torch.float8_e8m0fnu, torch.float8_e8m0fnu),
     ],
 )
 def test_valid_scale_dtype(dtype, scale_dtype, expected_scale_dtype):
@@ -847,6 +908,7 @@ def test_valid_scale_dtype(dtype, scale_dtype, expected_scale_dtype):
             torch.int4,
             torch.float8_e8m0fnu,
         ),
+        (torch.uint8, torch.float8_e8m0fnu),
     ],
 )
 def test_invalid_scale_dtype(dtype, scale_dtype):
@@ -855,6 +917,65 @@ def test_invalid_scale_dtype(dtype, scale_dtype):
             dtype=dtype,
             qscheme="symmetric",
             granularity=PerChannelGranularity(axis=0),
+            scale_dtype=scale_dtype,
+        )
+
+
+@pytest.mark.parametrize(
+    "qscheme,qformulation",
+    [
+        (QuantizationScheme.ASYMMETRIC, QuantizationFormulation.ZP),
+        (QuantizationScheme.SYMMETRIC_WITH_CLIPPING, QuantizationFormulation.ZP),
+        (QuantizationScheme.SYMMETRIC, QuantizationFormulation.MINVAL),
+    ],
+)
+def test_e8m0_scale_requires_symmetric_zp(qscheme, qformulation):
+    with pytest.raises(ValueError, match="FP quantization or an e8m0 scale"):
+        QuantizationSpec(
+            dtype=torch.int8,
+            qscheme=qscheme,
+            qformulation=qformulation,
+            granularity=PerBlockGranularity(axis=1, block_size=32),
+            scale_dtype=torch.float8_e8m0fnu,
+        )
+
+
+@pytest.mark.parametrize(
+    "dtype,scale_dtype,qscheme,qformulation,match",
+    [
+        (
+            torch.uint8,
+            torch.float8_e8m0fnu,
+            QuantizationScheme.ASYMMETRIC,
+            QuantizationFormulation.ZP,
+            "scale_dtype must be None for dtype=torch.uint8",
+        ),
+        (
+            torch.int4,
+            torch.float8_e8m0fnu,
+            QuantizationScheme.SYMMETRIC,
+            QuantizationFormulation.MINVAL,
+            "scale_dtype must be None for dtype=torch.int4",
+        ),
+        (
+            torch.int8,
+            torch.float16,
+            QuantizationScheme.ASYMMETRIC,
+            QuantizationFormulation.ZP,
+            "Unsupported scale_dtype",
+        ),
+    ],
+)
+def test_scale_dtype_error_is_reported_before_qscheme_and_qformulation(
+    dtype, scale_dtype, qscheme, qformulation, match
+):
+    """Fixing the qscheme or qformulation first would only lead to the scale_dtype error."""
+    with pytest.raises(ValueError, match=match):
+        QuantizationSpec(
+            dtype=dtype,
+            qscheme=qscheme,
+            qformulation=qformulation,
+            granularity=PerBlockGranularity(axis=1, block_size=32),
             scale_dtype=scale_dtype,
         )
 

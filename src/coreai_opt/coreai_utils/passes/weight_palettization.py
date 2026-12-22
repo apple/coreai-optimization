@@ -14,17 +14,21 @@ import ml_dtypes
 import numpy as np
 
 from coreai_opt.coreai_utils._coreai_imports import (
-    AIProgram,
-    DenseResourceElementsAttr,
-    F16Type,
-    F32Type,
-    InsertionPoint,
-    IntegerType,
-    RankedTensorType,
-    WalkResult,
+    AIProgram as _AIProgram,
+    InsertionPoint as _InsertionPoint,
+    IntegerType as _IntegerType,
+    TensorType as _TensorType,
+    WalkResult as _WalkResult,
     _get_constant_value_as_np_array,
-    compression_types,
-    coreai,
+    authoring_cast as _authoring_cast,
+    authoring_constant as _authoring_constant,
+    blockwise_shift_scale as _blockwise_shift_scale,
+    compression_types as _compression_types,
+    float8_e4m3fn as _float8_e4m3fn,
+    float8_e5m2 as _float8_e5m2,
+    float16 as _float16,
+    float32 as _float32,
+    lut_to_dense as _lut_to_dense,
 )
 from coreai_opt.coreai_utils._utils.graph_utils import (
     _apply_compression_transform,
@@ -37,10 +41,7 @@ from coreai_opt.coreai_utils._utils.palettize_utils import (
     _is_cluster_dim_valid,
 )
 from coreai_opt.coreai_utils._utils.quantize_utils import _compute_qparams_by_dtype
-from coreai_opt.coreai_utils._utils.type_utils import (
-    _get_fp_mlir_and_ml_dtype,
-    _get_string_to_mlir_type,
-)
+from coreai_opt.coreai_utils._utils.type_utils import _get_string_to_mlir_type
 from coreai_opt.coreai_utils.common import CompressionGranularity, DType, QScheme
 from coreai_opt.coreai_utils.passes import _OPS_WEIGHT_NEED_COMPRESSION
 
@@ -49,6 +50,11 @@ logger = logging.getLogger(__name__)
 _FP8_DTYPE_TO_ML = {
     DType.FP8_E4M3FN: ml_dtypes.float8_e4m3fn,
     DType.FP8_E5M2: ml_dtypes.float8_e5m2,
+}
+
+_FP8_DTYPE_TO_AUTHORING = {
+    DType.FP8_E4M3FN: _float8_e4m3fn,
+    DType.FP8_E5M2: _float8_e5m2,
 }
 
 _VALID_LUT_DTYPES = {DType.INT8, DType.UINT8, DType.FP8_E4M3FN, DType.FP8_E5M2}
@@ -61,7 +67,7 @@ _VALID_PALETTIZATION_GRANULARITIES = {
 
 
 def palettize_weights(
-    coreai_program: AIProgram,
+    coreai_program: _AIProgram,
     lut_dtype: DType | None,
     n_bits: int = 4,
     granularity: CompressionGranularity = CompressionGranularity.PER_TENSOR,
@@ -73,7 +79,7 @@ def palettize_weights(
     enable_fast_kmeans_mode: bool = True,
     rounding_precision: int = 4,
     in_place: bool = False,
-) -> AIProgram:
+) -> _AIProgram:
     """Palettize weights in a Core AI AIProgram (MLIR<CoreAI> IR) by using Core AI ops.
 
     Walks through the IR and palettizes each coreai.constant op that needs to be
@@ -178,7 +184,7 @@ def palettize_weights(
             fused zero_point = lut_zero_point * per_channel_scale.
         """
         if not _should_compress_op(op, weight_num_threshold, _OPS_WEIGHT_NEED_COMPRESSION):
-            return WalkResult.ADVANCE
+            return _WalkResult.ADVANCE
 
         const_weight: Any = op
         weight = _get_constant_value_as_np_array(const_weight)
@@ -194,7 +200,7 @@ def palettize_weights(
                 "The `cluster_dim` is invalid for %s. Skipped this op.",
                 const_weight.name,
             )
-            return WalkResult.ADVANCE
+            return _WalkResult.ADVANCE
 
         if enable_per_channel_scale:
             # Normalize by per channel scales before doing palettization.
@@ -222,7 +228,7 @@ def palettize_weights(
                     "Cannot perform palettization on %s. Skipped this op.",
                     const_weight.name,
                 )
-                return WalkResult.ADVANCE
+                return _WalkResult.ADVANCE
         except ImportError:
             raise
         except Exception as e:
@@ -232,12 +238,12 @@ def palettize_weights(
                 const_weight.name,
                 e,
             )
-            return WalkResult.ADVANCE
+            return _WalkResult.ADVANCE
 
-        with const_weight.context, const_weight.location, InsertionPoint(const_weight):
+        with const_weight.context, const_weight.location, _InsertionPoint(const_weight):
             indices = _create_constant_value_from_np_array(
                 lut_params.indices,  # same shape as weight tensor (for many cases)
-                IntegerType.get_unsigned(n_bits),
+                _IntegerType.get_unsigned(n_bits),
             )
 
             vector_axis = _create_constant_value_from_np_array(
@@ -246,12 +252,12 @@ def palettize_weights(
                     if lut_params.vector_axis is not None
                     else np.int16(0)
                 ),
-                IntegerType.get_signed(16),
+                _IntegerType.get_signed(16),
             )
 
             weight_float_mlir_type = (
-                F32Type.get() if original_weight_type == np.float32 else F16Type.get()
-            )
+                _float32 if original_weight_type == np.float32 else _float16
+            )._to_mlir()
 
             if lut_dtype is not None:
                 quant_block_sizes = [0] * len(lut_params.lut.shape)
@@ -259,12 +265,12 @@ def palettize_weights(
                 weight_element_type = cast("Any", const_weight.result.type).element_type
 
                 if lut_dtype.is_int():
-                    lut_dtype_builtin = compression_types.string_to_builtin(lut_dtype)
+                    lut_dtype_builtin = _compression_types.string_to_builtin(lut_dtype)
                     ref_mlir_type = _get_string_to_mlir_type()[lut_dtype]
                     quantized_mlir_type = (
-                        IntegerType.get_signed(ref_mlir_type.width)
+                        _IntegerType.get_signed(ref_mlir_type.width)
                         if ref_mlir_type.is_signed
-                        else IntegerType.get_unsigned(ref_mlir_type.width)
+                        else _IntegerType.get_unsigned(ref_mlir_type.width)
                     )
 
                     quant_params = _compute_qparams_by_dtype(
@@ -278,7 +284,7 @@ def palettize_weights(
                             "Failed to compute quantization parameters for %s. Skipped this op.",
                             const_weight.name,
                         )
-                        return WalkResult.ADVANCE
+                        return _WalkResult.ADVANCE
 
                     quantized_lut_data, lut_scale, lut_zero_point = quant_params
                     if lut_zero_point is None:
@@ -322,8 +328,6 @@ def palettize_weights(
                     )
 
                 else:
-                    fp8_mlir_type, _ = _get_fp_mlir_and_ml_dtype(lut_dtype)
-
                     quant_params = _compute_qparams_by_dtype(
                         lut_params.lut,
                         _FP8_DTYPE_TO_ML[lut_dtype],
@@ -335,7 +339,7 @@ def palettize_weights(
                             "Failed to compute quantization parameters for %s. Skipped this op.",
                             const_weight.name,
                         )
-                        return WalkResult.ADVANCE
+                        return _WalkResult.ADVANCE
 
                     quantized_lut_data, lut_scale, _ = quant_params
 
@@ -348,15 +352,9 @@ def palettize_weights(
                         dtype=lut_scale.dtype,
                     )
 
-                    tensor_type = RankedTensorType.get(
-                        list(quantized_lut_data.shape), fp8_mlir_type
-                    )
-                    lut_quantized_attr = DenseResourceElementsAttr.get_from_buffer(
-                        quantized_lut_data,
-                        "dense_resource",
-                        tensor_type,
-                    )
-                    lut_quantized = cast("Any", coreai.ConstantOp(value=lut_quantized_attr).result)
+                    lut_quantized = _authoring_constant(
+                        quantized_lut_data, dtype=_FP8_DTYPE_TO_AUTHORING[lut_dtype]
+                    )._to_mlir()
 
                     lut_scale_const = _create_constant_value_from_np_array(
                         lut_scale_reshaped,
@@ -368,23 +366,22 @@ def palettize_weights(
                         weight_element_type,
                     )
 
-                compressed_weight_quantized = coreai.lut_to_dense(
+                compressed_weight_quantized = _lut_to_dense(
                     indices=indices,
                     lut=lut_quantized,
                     axis=vector_axis,
-                )
+                )._to_mlir()
                 # Cast lut_to_dense output from quantized type to float so all
                 # blockwise_shift_scale operands share the same element type.
-                cast_type = RankedTensorType.get(
-                    cast("Any", compressed_weight_quantized.type).shape,
-                    weight_float_mlir_type,
-                )
-                compressed_weight_float = cast(
-                    "Any",
-                    coreai.CastOp(cast_type, compressed_weight_quantized).result,
-                )
+                cast_type = _TensorType(
+                    shape=cast("Any", compressed_weight_quantized.type).shape,
+                    dtype=weight_float_mlir_type,
+                )._to_mlir()
+                compressed_weight_float = _authoring_cast(
+                    compressed_weight_quantized, cast_type
+                )._to_mlir()
                 lut_t = cast("Any", lut_scale_const.type)
-                compressed_weight = coreai.blockwise_shift_scale(
+                compressed_weight = _blockwise_shift_scale(
                     data=compressed_weight_float,
                     scale=lut_scale_const,
                     offset1=lut_zero_point_const,
@@ -392,16 +389,12 @@ def palettize_weights(
                         np.zeros(lut_t.shape, dtype=np.float32),
                         lut_t.element_type,
                     ),
-                )
+                )._to_mlir()
                 # Cast back to the original weight IR type so downstream ops
                 # (e.g. coreai.transpose) see the same type contract.
-                compressed_weight = cast(
-                    "Any",
-                    coreai.CastOp(
-                        cast("Any", const_weight.result.type),
-                        compressed_weight,
-                    ).result,
-                )
+                compressed_weight = _authoring_cast(
+                    compressed_weight, cast("Any", const_weight.result.type)
+                )._to_mlir()
 
             else:
                 lut = _create_constant_value_from_np_array(
@@ -409,11 +402,11 @@ def palettize_weights(
                     cast("Any", const_weight.result.type).element_type,
                 )
 
-                compressed_weight = coreai.lut_to_dense(
+                compressed_weight = _lut_to_dense(
                     indices=indices,
                     lut=lut,
                     axis=vector_axis,
-                )
+                )._to_mlir()
 
                 if enable_per_channel_scale:
                     scale = _create_constant_value_from_np_array(
@@ -424,17 +417,14 @@ def palettize_weights(
                         np.zeros_like(per_channel_scale, dtype=original_weight_type),
                         weight_float_mlir_type,
                     )
-                    compressed_weight_float = cast(
-                        "Any",
-                        coreai.CastOp(
-                            RankedTensorType.get(
-                                cast("Any", compressed_weight.type).shape,
-                                weight_float_mlir_type,
-                            ),
-                            compressed_weight,
-                        ).result,
-                    )
-                    compressed_weight = coreai.blockwise_shift_scale(
+                    compressed_weight_float = _authoring_cast(
+                        compressed_weight,
+                        _TensorType(
+                            shape=cast("Any", compressed_weight.type).shape,
+                            dtype=weight_float_mlir_type,
+                        )._to_mlir(),
+                    )._to_mlir()
+                    compressed_weight = _blockwise_shift_scale(
                         data=compressed_weight_float,
                         scale=scale,
                         offset1=zero_point,
@@ -442,18 +432,14 @@ def palettize_weights(
                             np.zeros(per_channel_scale.shape, dtype=original_weight_type),
                             weight_float_mlir_type,
                         ),
-                    )
-                    compressed_weight = cast(
-                        "Any",
-                        coreai.CastOp(
-                            cast("Any", const_weight.result.type),
-                            compressed_weight,
-                        ).result,
-                    )
+                    )._to_mlir()
+                    compressed_weight = _authoring_cast(
+                        compressed_weight, cast("Any", const_weight.result.type)
+                    )._to_mlir()
 
         const_weight.result.replace_all_uses_with(compressed_weight)
 
-        return WalkResult.ADVANCE
+        return _WalkResult.ADVANCE
 
     return _apply_compression_transform(
         coreai_program,

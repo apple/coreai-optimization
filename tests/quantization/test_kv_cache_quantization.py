@@ -433,6 +433,7 @@ class TestKVCacheQuantization:
         ):
             self._prepare_model_with_kv_cache(config)
 
+    @pytest.mark.requires_coreai
     def test_kv_cache_lifecycle(self):
         """End-to-end prepare → calibrate → finalize with two cache ops, each
         configured with a different dtype (key=int8, value=uint8) to prove
@@ -593,3 +594,294 @@ class TestKVCacheQuantization:
                 f"{op_short_name}'s cache-state input should not be observed; "
                 f"got {cache_input.op}/{cache_input.target}"
             )
+
+
+class _OneOpKVCacheModel(_AttentionModel):
+    """``_AttentionModel`` with K and V both written by ``key_cache_update``."""
+
+    def __init__(self):
+        super().__init__()
+        self.attn = _OneOpKVCacheAttention()
+
+
+class _OneOpKVCacheAttention(nn.Module):
+    def forward(self, k_cache, v_cache, q, k_new, v_new):
+        begin = torch.zeros(5, dtype=torch.int32)
+        end = torch.zeros(5, dtype=torch.int32)
+        update = torch.ops.coreai_opt_test_kv_cache.key_cache_update
+        k = update(k_cache, k_new, begin, end, 0, 4)
+        v = update(v_cache, v_new, begin, end, 0, 4)
+        return torch.nn.functional.scaled_dot_product_attention(q, k, v)
+
+
+_PER_CACHE_SPECS = {
+    "k_cache": _make_act_spec(torch.int8),
+    "v_cache": _make_act_spec(torch.uint8, qscheme="asymmetric"),
+}
+
+
+def _per_cache_config(specs_by_name: dict[str, str]) -> QuantizerConfig:
+    """Maps each cache-name key to the config of ``_PER_CACHE_SPECS[cache]``."""
+    configs = {
+        name: _default_cache_config(_PER_CACHE_SPECS[cache])
+        for name, cache in specs_by_name.items()
+    }
+    return _build_quantizer_config(kv_cache_quant_configs={"key_cache_update": configs})
+
+
+def _cache_ops_by_cache(graph_module) -> dict[str, torch.fx.Node]:
+    return {
+        n.all_input_nodes[0].name: n
+        for n in graph_module.graph.nodes
+        if n.op == "call_function" and "key_cache_update" in str(n.target)
+    }
+
+
+def _prepare_one_op(config: QuantizerConfig) -> tuple[Quantizer, torch.fx.GraphModule]:
+    quantizer = Quantizer(_OneOpKVCacheModel().eval(), config)
+    return quantizer, quantizer.prepare(_kv_cache_attention_example_inputs())
+
+
+class TestPerCacheConfigs:
+    """One cache op mapped to a dict of cache-name keys, with ``"*"`` as the fallback."""
+
+    @pytest.mark.parametrize(
+        "specs_by_name",
+        [{"k_cache": "k_cache", "v_cache": "v_cache"}, {"k_cache": "k_cache", "*": "v_cache"}],
+        ids=["both_named", "fallback"],
+    )
+    def test_each_cache_gets_its_config(self, specs_by_name):
+        _, prepared = _prepare_one_op(_per_cache_config(specs_by_name))
+        for cache, op in _cache_ops_by_cache(prepared).items():
+            observer = prepared.get_submodule(str(op.all_input_nodes[1].target))
+            assert observer.dtype == _PER_CACHE_SPECS[cache].dtype
+
+    def test_lone_config_quantizes_every_cache(self):
+        spec = _PER_CACHE_SPECS["k_cache"]
+        config = _build_quantizer_config(
+            kv_cache_quant_configs={"key_cache_update": _default_cache_config(spec)}
+        )
+        assert config.kv_cache_quant_configs == {
+            "key_cache_update": {"*": _default_cache_config(spec)}
+        }
+        _, prepared = _prepare_one_op(config)
+        for op in _cache_ops_by_cache(prepared).values():
+            assert prepared.get_submodule(str(op.all_input_nodes[1].target)).dtype == spec.dtype
+
+    @pytest.mark.requires_coreai
+    def test_finalize_retypes_each_cache(self):
+        quantizer, _ = _prepare_one_op(_per_cache_config({"k_cache": "k_cache", "*": "v_cache"}))
+        finalized = quantizer.finalize(backend=ExportBackend.CoreAI)
+        for cache, op in _cache_ops_by_cache(finalized).items():
+            assert op.all_input_nodes[0].meta["val"].dtype == _PER_CACHE_SPECS[cache].dtype
+            assert [u.target for u in op.users] == [torch.ops.coreai.dequantize]
+
+    @pytest.mark.parametrize(
+        ("specs_by_name", "match"),
+        [
+            ({"k_cache": "k_cache", ".*_cache": "v_cache"}, "matches several"),
+            ({"k_cache": "k_cache", "w_cache": "v_cache"}, "matches no cache"),
+            ({"k_.*": "k_cache"}, "selects no config"),
+            # `zeros` names the begin index tensor, an input that is not a cache.
+            ({"k_cache": "k_cache", "zeros": "v_cache", "*": "v_cache"}, "matches no cache"),
+        ],
+        ids=["overlapping", "unmatched", "unselected", "non_cache_input"],
+    )
+    def test_prepare_rejects_bad_cache_names(self, specs_by_name, match):
+        with pytest.raises(ValueError, match=match):
+            _prepare_one_op(_per_cache_config(specs_by_name))
+
+    def test_empty_cache_name_map_is_rejected(self):
+        with pytest.raises(ValidationError, match="maps no caches"):
+            _build_quantizer_config(kv_cache_quant_configs={"key_cache_update": {}})
+
+    def test_configs_must_quantize_the_same_input(self):
+        other_input = KVCacheQuantConfig(
+            op_quantizer_config=OpQuantizerConfig(
+                op_input_spec={0: _PER_CACHE_SPECS["v_cache"]},
+                op_output_spec=None,
+                op_state_spec=None,
+            ),
+        )
+        configs = {"k_cache": _default_cache_config(_PER_CACHE_SPECS["k_cache"]), "*": other_input}
+        with pytest.raises(ValidationError, match="same input"):
+            _build_quantizer_config(kv_cache_quant_configs={"key_cache_update": configs})
+
+    def test_dict_round_trip(self):
+        config = _per_cache_config({"k_cache": "k_cache", "*": "v_cache"})
+        restored = QuantizerConfig.from_dict(config.to_dict())
+        assert restored == config
+        assert restored.kv_cache_quant_configs == config.kv_cache_quant_configs
+
+
+class _SharedKVCacheModel(nn.Module):
+    """A key-cache write of slot 0 plus a read-only fetch (empty update) of ``read_slot``.
+
+    The empty update is what a KV-shared layer passes: it reads another layer's slot
+    without writing one of its own. ``reader_first`` puts the fetch ahead of the write,
+    as when a model reads a prepopulated cache before updating it; ``second_writer``
+    adds another quantized write of slot 0.
+    """
+
+    def __init__(self, read_slot: int, reader_first: bool = False, second_writer: bool = False):
+        super().__init__()
+        self.read_slot = read_slot
+        self.reader_first = reader_first
+        self.second_writer = second_writer
+        self.k_proj = nn.Linear(8, 32)
+
+    def forward(self, k_cache, v_cache, q, k_new, v_new):
+        begin = torch.zeros(5, dtype=torch.int32)
+        end = torch.zeros(5, dtype=torch.int32)
+        ops = torch.ops.coreai_opt_test_kv_cache
+
+        def write():
+            return ops.key_cache_update(k_cache, self.k_proj(k_new).unsqueeze(0), begin, end, 0, 4)
+
+        def read():
+            empty = k_cache.new_empty((1, 1, 8, 0, 32))
+            return ops.key_cache_update(k_cache, empty, begin, end, self.read_slot, 4)
+
+        if self.reader_first:
+            k_shared, k = read(), write()
+        else:
+            k, k_shared = write(), read()
+        sdpa = torch.nn.functional.scaled_dot_product_attention
+        out = sdpa(q, k, k) + sdpa(q, k_shared, k_shared)
+        if self.second_writer:
+            out = out + sdpa(q, write(), write())
+        return out
+
+
+def _prepared_shared_cache_quantizer(read_slot: int, **model_kwargs: bool) -> Quantizer:
+    config = _build_quantizer_config(
+        kv_cache_quant_configs={
+            "key_cache_update": _default_cache_config(_make_act_spec(torch.int8))
+        },
+    )
+    quantizer = Quantizer(_SharedKVCacheModel(read_slot, **model_kwargs).eval(), config)
+    quantizer.prepare(_kv_cache_attention_example_inputs())
+    return quantizer
+
+
+@pytest.mark.requires_coreai
+class TestReadOnlyCacheFetch:
+    @pytest.mark.parametrize("reader_first", [False, True])
+    def test_read_only_fetch_reuses_writer_dequant(self, reader_first):
+        """The fetch's output is dequantized with the params of the op writing its slot,
+        whichever of the two comes first in the graph."""
+        finalized = _prepared_shared_cache_quantizer(
+            read_slot=0, reader_first=reader_first
+        ).finalize(backend=ExportBackend.CoreAI)
+        cache_ops = [
+            n
+            for n in finalized.graph.nodes
+            if n.op == "call_function" and "key_cache_update" in str(n.target)
+        ]
+        assert len(cache_ops) == 2, f"expected a writer and a reader; got {cache_ops}"
+        quantize = torch.ops.coreai.quantize
+        (writer,) = [n for n in cache_ops if n.all_input_nodes[1].target is quantize]
+        (reader,) = [n for n in cache_ops if n is not writer]
+        assert (cache_ops.index(reader) < cache_ops.index(writer)) == reader_first
+
+        writer_dq, reader_dq = list(writer.users), list(reader.users)
+        assert len(writer_dq) == 1 and len(reader_dq) == 1
+        assert reader_dq[0].target is torch.ops.coreai.dequantize, (
+            f"read-only fetch output should be dequantized; got {reader_dq[0].target}"
+        )
+
+        # The scale is positional; the zero point and dtypes are kwargs. A reader reads the
+        # writer's params through its own get_attr nodes, so compare what they read.
+        def params(dq):
+            def read(arg):
+                return arg.target if isinstance(arg, torch.fx.Node) else arg
+
+            return [read(a) for a in dq.args[1:]], {k: read(v) for k, v in dq.kwargs.items()}
+
+        assert params(reader_dq[0]) == params(writer_dq[0]), (
+            "read-only fetch should dequantize with its slot writer's scale / zero-point"
+        )
+        assert reader.meta["val"].dtype == torch.int8
+        reader_update = reader.all_input_nodes[1]
+        assert reader_update.meta["val"].dtype == torch.int8, (
+            "read-only fetch's empty update should match the quantized cache dtype"
+        )
+        # Built like the original empty update, so it keeps that update's shape and device.
+        # Contiguous: the default preserve_format decomposes to an op that does not lower.
+        assert reader_update.target is torch.ops.aten.empty_like.default
+        assert reader_update.kwargs["memory_format"] == torch.contiguous_format
+
+    def test_two_writers_of_a_read_slot_raise(self):
+        """With two quantized writers of a slot, a fetch of it has no single set of params."""
+        quantizer = _prepared_shared_cache_quantizer(read_slot=0, second_writer=True)
+        with pytest.raises(RuntimeError, match="Two quantized key_cache_update ops write slot"):
+            quantizer.finalize(backend=ExportBackend.CoreAI)
+
+    def test_read_only_fetch_does_not_warn_at_prepare(self, caplog):
+        """The empty update has nothing to quantize, and the spec on its index is needed by
+        the writers, so prepare does not warn that the spec targets a non-quantizable tensor."""
+        with caplog.at_level(logging.WARNING):
+            _prepared_shared_cache_quantizer(read_slot=0)
+        assert not [
+            r for r in caplog.records if "not a quantizable floating point tensor" in r.message
+        ]
+
+    def test_read_only_fetch_without_writer_raises(self):
+        """A fetch of a slot no quantized op writes cannot be dequantized."""
+        quantizer = _prepared_shared_cache_quantizer(read_slot=1)
+        with pytest.raises(RuntimeError, match="read-only fetch of slot"):
+            quantizer.finalize(backend=ExportBackend.CoreAI)
+
+    def test_read_only_fetch_with_symbolic_empty_update(self):
+        """An empty update with a dynamic dim is rebuilt in the quantized dtype with that dim."""
+
+        class _DynamicSharedKVCacheModel(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.k_proj = nn.Linear(8, 32)
+
+            def forward(self, k_cache, v_cache, q, k_new, v_new):
+                begin = torch.zeros(5, dtype=torch.int32)
+                end = torch.zeros(5, dtype=torch.int32)
+                ops = torch.ops.coreai_opt_test_kv_cache
+                k = ops.key_cache_update(k_cache, self.k_proj(k_new).unsqueeze(0), begin, end, 0, 4)
+                # The empty update's dim 1 follows q's dynamic batch.
+                empty = k_cache.new_empty((1, q.shape[0], 8, 0, 32))
+                k_shared = ops.key_cache_update(k_cache, empty, begin, end, 0, 4)
+                return k + k_shared + q.sum()
+
+        config = _build_quantizer_config(
+            kv_cache_quant_configs={
+                "key_cache_update": _default_cache_config(_make_act_spec(torch.int8))
+            },
+        )
+        k_cache, v_cache, q, k_new, v_new = _kv_cache_attention_example_inputs()
+        q = torch.randn(3, *q.shape[1:])
+        quantizer = Quantizer(_DynamicSharedKVCacheModel().eval(), config)
+        quantizer.prepare(
+            (k_cache, v_cache, q, k_new, v_new),
+            dynamic_shapes={
+                "k_cache": None,
+                "v_cache": None,
+                "q": {0: torch.export.Dim("batch", min=2, max=8)},
+                "k_new": None,
+                "v_new": None,
+            },
+        )
+        finalized = quantizer.finalize(backend=ExportBackend.CoreAI)
+
+        (reader,) = [
+            n
+            for n in finalized.graph.nodes
+            if n.op == "call_function"
+            and "key_cache_update" in str(n.target)
+            and n.all_input_nodes[1].target is torch.ops.aten.empty_like.default
+        ]
+        new_update = reader.all_input_nodes[1]
+        assert new_update.meta["val"].dtype == torch.int8
+        # The dynamic batch dim carries over from the original empty update.
+        assert not isinstance(new_update.meta["val"].shape[1], int), new_update.meta["val"].shape
+
+        k_cache_q, v_cache_q = k_cache.to(torch.int8), v_cache.to(torch.int8)
+        for batch in (3, 5):
+            finalized(k_cache_q, v_cache_q, torch.randn(batch, *q.shape[1:]), k_new, v_new)

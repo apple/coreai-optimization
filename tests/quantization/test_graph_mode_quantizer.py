@@ -14,13 +14,20 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 import torch.nn as nn
+from pydantic import ValidationError
 from torch.export.dynamic_shapes import Dim
 from torch.ops import coreai
+from torchao.quantization.pt2e.quantizer import (
+    QuantizationSpec as TorchAOQuantizationSpec,
+    SharedQuantizationSpec,
+)
+from torchao.quantization.pt2e.quantizer.quantizer import Q_ANNOTATION_KEY
 
 from coreai_opt import ExportBackend
 from coreai_opt._utils.metadata_utils import (
     STATE_DICT_METADATA_BUFFER_PREFIX as _COREML_BUFFER_PREFIX,
 )
+from coreai_opt.config.spec import CompressionTargetTensor
 from coreai_opt.quantization import (
     ModuleQuantizerConfig,
     QuantizationSpec,
@@ -38,6 +45,7 @@ from coreai_opt.quantization._graph._prepare_for_export import (
 from coreai_opt.quantization._graph.quantizer import _AnnotationHandler
 from coreai_opt.quantization.spec import (
     PerBlockGranularity,
+    PerChannelGranularity,
     PerTensorGranularity,
     QuantizationScheme,
     default_activation_quantization_spec,
@@ -48,7 +56,9 @@ from coreai_opt.quantization.spec.qparams_calculator import (
     MovingAverageQParamsCalculator,
     StaticQParamsCalculator,
 )
+from tests.fixtures.quantization import make_graph_mode_module_boundary_config, make_quant_config
 from tests.models.simple import SimpleModel
+from tests.test_utils.general import get_fake_quant_nodes
 
 
 @pytest.fixture
@@ -85,16 +95,6 @@ def weight_only_config():
             op_output_spec=None,
         )
     )
-
-
-def get_fake_quant_nodes(model: torch.fx.GraphModule) -> list[torch.fx.Node]:
-    """
-    Returns list of fake quant nodes present in the input model
-    """
-    fake_quant_nodes = [
-        node for node in model.graph.nodes if "activation_post_process" in node.name
-    ]
-    return fake_quant_nodes
 
 
 class TestGraphModeQuantizer:
@@ -147,6 +147,25 @@ class TestGraphModeQuantizer:
         output = prepared_model(simple_model_input)
         assert output.shape == (1, 10)
 
+    def test_prepare_failure_reaches_the_caller_unchanged(
+        self, simple_conv_linear_model, basic_config, simple_model_input, monkeypatch
+    ):
+        """An exception that takes more than a message to construct keeps its type."""
+
+        def _failing_prepare(*_args, **_kwargs):
+            QuantizationSpec(
+                dtype=torch.int8, qscheme="asymmetric", scale_dtype=torch.float8_e8m0fnu
+            )
+
+        monkeypatch.setattr(
+            "coreai_opt.quantization._graph.quantizer.prepare_qat_pt2e", _failing_prepare
+        )
+        quantizer = Quantizer(simple_conv_linear_model, basic_config)
+
+        with pytest.raises(ValidationError, match="requires symmetric") as exc_info:
+            quantizer.prepare((simple_model_input,))
+        assert exc_info.value.__notes__ == ["prepare_qat_pt2e call failed"]
+
     def test_prepare_with_dynamic_shapes(
         self, simple_conv_linear_model, basic_config, simple_model_input
     ):
@@ -183,6 +202,21 @@ class TestGraphModeQuantizer:
         output = prepared_model(simple_model_input)
         assert output.shape == (1, 10)
 
+    def test_export_error_message_contains_hints(self, basic_config):
+        """Test that export failure error messages contain debugging hints."""
+
+        class DataDependentModel(nn.Module):
+            def forward(self, x):
+                if x.sum() > 0:
+                    return x * 2
+                return x * 3
+
+        model = DataDependentModel()
+        quantizer = Quantizer(model, basic_config)
+        with pytest.raises(RuntimeError, match="Debugging hints"):
+            quantizer.prepare(example_inputs=(torch.randn(2, 2),))
+
+    @pytest.mark.requires_coreai
     def test_finalize_with_none_model_arg(
         self, simple_conv_linear_model, basic_config, simple_model_input
     ):
@@ -214,28 +248,48 @@ class TestGraphModeQuantizer:
     def test_finalize_torch_backend(
         self, simple_conv_linear_model, basic_config, simple_model_input
     ):
-        """Test finalize with _TORCH backend."""
+        """Torch finalize folds weight fake quantization and keeps activation fake quantization."""
         quantizer = Quantizer(simple_conv_linear_model, basic_config)
         prepared_model = quantizer.prepare((simple_model_input,))
+        expected_output = prepared_model(simple_model_input)
 
-        finalized_model = quantizer.finalize(prepared_model, ExportBackend._TORCH)
+        finalized_model = quantizer.finalize(prepared_model, ExportBackend.Torch)
 
         assert isinstance(finalized_model, torch.fx.GraphModule)
+        assert not quantizer._is_model_prepared(finalized_model)
+        fake_quant_mods = [
+            m for m in finalized_model.modules() if isinstance(m, FakeQuantizeImplBase)
+        ]
+        assert fake_quant_mods, "activation fake quantization must be kept"
+        assert all(m.quantization_target != CompressionTargetTensor.WEIGHT for m in fake_quant_mods)
+        torch.testing.assert_close(finalized_model(simple_model_input), expected_output)
 
-        # Fake quantize layers should remain the same post finalize
-        prepared_fake_quant_nodes = get_fake_quant_nodes(prepared_model)
-        finalized_fake_quant_nodes = get_fake_quant_nodes(finalized_model)
+    def test_finalize_torch_backend_keeps_weight_read_directly(self, basic_config, caplog):
+        """A weight the graph also reads directly keeps its fake quantization unfolded."""
 
-        for prepared_node in prepared_fake_quant_nodes:
-            finalized_node = [
-                n for n in finalized_fake_quant_nodes if prepared_node.target == n.target
-            ][0]
+        class LinearPlusWeightSum(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.linear = nn.Linear(8, 8)
 
-            assert prepared_node == finalized_node
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return self.linear(x) + self.linear.weight.sum()
 
-        # Test inference on finalized model
-        output = finalized_model(simple_model_input)
-        assert output.shape == (1, 10)
+        example_input = torch.randn(2, 8)
+        quantizer = Quantizer(LinearPlusWeightSum(), basic_config)
+        prepared_model = quantizer.prepare((example_input,))
+        expected_output = prepared_model(example_input)
+
+        with caplog.at_level(logging.WARNING):
+            finalized_model = quantizer.finalize(prepared_model, ExportBackend.Torch)
+
+        assert any(
+            isinstance(m, FakeQuantizeImplBase)
+            and m.quantization_target == CompressionTargetTensor.WEIGHT
+            for m in finalized_model.modules()
+        )
+        assert "keeping its fake quantization" in caplog.text
+        torch.testing.assert_close(finalized_model(example_input), expected_output)
 
     def test_finalize_after_deepcopy(
         self, simple_conv_linear_model, basic_config, simple_model_input
@@ -248,7 +302,7 @@ class TestGraphModeQuantizer:
 
         assert quantizer._is_model_prepared(copied_prepared_model)
 
-        finalized_model = quantizer.finalize(copied_prepared_model, ExportBackend._TORCH)
+        finalized_model = quantizer.finalize(copied_prepared_model, ExportBackend.Torch)
 
         assert isinstance(finalized_model, torch.fx.GraphModule)
         output = finalized_model(simple_model_input)
@@ -277,7 +331,7 @@ class TestGraphModeQuantizer:
         prepared_b = quantizer_b.prepare((simple_model_input,))
         prepared_b.load_state_dict(saved_state_dict)
 
-        finalized_b = quantizer_b.finalize(prepared_b, ExportBackend._TORCH)
+        finalized_b = quantizer_b.finalize(prepared_b, ExportBackend.Torch)
         actual_output = finalized_b(simple_model_input)
 
         assert torch.allclose(expected_output, actual_output)
@@ -295,6 +349,7 @@ class TestGraphModeQuantizer:
         fake_quant_nodes = get_fake_quant_nodes(prepared_model)
 
         finalized_model = quantizer.finalize(backend=ExportBackend.CoreML)
+        assert not quantizer._is_model_prepared(finalized_model)
 
         # Count activation quantization modules (Sequential containing
         # quantize + dequantize)
@@ -321,6 +376,7 @@ class TestGraphModeQuantizer:
             len(weight_metadata_buffers) // 4 + len(activation_quant_modules)
         )
 
+    @pytest.mark.requires_coreai
     def test_finalize_mlir_backend(
         self, simple_conv_linear_model, basic_config, simple_model_input
     ):
@@ -332,6 +388,7 @@ class TestGraphModeQuantizer:
         assert len(fake_quant_nodes) == 4
 
         finalized_model = quantizer.finalize(backend=ExportBackend.CoreAI)
+        assert not quantizer._is_model_prepared(finalized_model)
 
         blockwise_shift_scale_nodes = finalized_model.graph.find_nodes(
             op="call_function", target=coreai.constexpr_blockwise_shift_scale
@@ -345,16 +402,6 @@ class TestGraphModeQuantizer:
 
         assert len(fake_quant_nodes) == len(blockwise_shift_scale_nodes) + len(quantize_nodes)
         assert len(quantize_nodes) == len(dequantize_nodes)
-
-    def test_finalize_mmap_dir_raises_on_graph_mode(
-        self, simple_conv_linear_model, basic_config, simple_model_input, tmp_path
-    ):
-        """``mmap_dir`` is not supported in graph execution mode; finalize raises ``ValueError``."""
-        quantizer = Quantizer(simple_conv_linear_model, basic_config)
-        quantizer.prepare((simple_model_input,))
-
-        with pytest.raises(ValueError, match="mmap_dir is only supported in eager execution mode"):
-            quantizer.finalize(backend=ExportBackend.CoreAI, mmap_dir=str(tmp_path))
 
     def test_observer_fake_quant_status(
         self,
@@ -374,11 +421,16 @@ class TestGraphModeQuantizer:
 
         # Test entering calibration mode
         with quantizer.calibration_mode():
-            # Verify that observers are enabled and fake quant is disabled
+            # Verify that observers are enabled. Weight FQ stays on so
+            # activation observers see the effect of quantized weights;
+            # activation FQ is disabled so observers collect raw stats.
             for _name, module in prepared_model.named_modules():
                 if isinstance(module, FakeQuantizeImplBase):
                     assert module.observer_enabled.item() == 1
-                    assert module.fake_quant_enabled.item() == 0
+                    expected_fq = (
+                        1 if module.quantization_target == CompressionTargetTensor.WEIGHT else 0
+                    )
+                    assert module.fake_quant_enabled.item() == expected_fq
 
         # # Verify that observers are disabled and fake quant is enabled on exit
         for _name, module in prepared_model.named_modules():
@@ -424,12 +476,15 @@ class TestGraphModeQuantizer:
 
         # Test calibration_mode with external prepared model
         with quantizer.calibration_mode(other_prepared_model):
-            # Verify that observers are enabled and fake quant is disabled
-            # on the external model
+            # Verify that observers are enabled on the external model. Weight FQ
+            # stays on; activation FQ is off.
             for _name, module in other_prepared_model.named_modules():
                 if isinstance(module, FakeQuantizeImplBase):
                     assert module.observer_enabled.item() == 1
-                    assert module.fake_quant_enabled.item() == 0
+                    expected_fq = (
+                        1 if module.quantization_target == CompressionTargetTensor.WEIGHT else 0
+                    )
+                    assert module.fake_quant_enabled.item() == expected_fq
 
             # The quantizer's internal model should be updated to the provided model
             assert quantizer._model is other_prepared_model
@@ -460,8 +515,10 @@ class TestGraphModeQuantizer:
         with quantizer.calibration_mode():
             prepared_out = prepared_model(simple_model_input_2)
             original_out = simple_conv_linear_model(simple_model_input_2)
-            # prepare model output should match base model, since fake quant is disabled
-            assert torch.equal(prepared_out, original_out)
+            # prepared model output should NOT match base model: weight fake
+            # quant stays on during calibration so activation observers see the
+            # effect of quantized weights. Only activation FQ is disabled.
+            assert not torch.equal(prepared_out, original_out)
 
         pre_finalize_out = prepared_model(simple_model_input_3)
 
@@ -471,11 +528,11 @@ class TestGraphModeQuantizer:
             assert f"Deepcopy failed for prepared model with error: {e}"
 
         # Step 3: Finalize
-        finalized_model = quantizer.finalize(backend=ExportBackend._TORCH)
+        finalized_model = quantizer.finalize(backend=ExportBackend.Torch)
         assert isinstance(finalized_model, torch.fx.GraphModule)
         # prepare model output before finalize should match output after finalize
         final_output = finalized_model(simple_model_input_3)
-        assert torch.equal(pre_finalize_out, final_output)
+        torch.testing.assert_close(final_output, pre_finalize_out)
 
         # Test output shape
         assert final_output.shape == (1, 10)
@@ -520,9 +577,9 @@ class TestGraphModeQuantizer:
 
         torch.export's ``insert_deferred_runtime_asserts`` synthesizes one SymInt
         ``mul`` per shape-runtime assertion, all sharing one ``torch_fn`` tag, so
-        they collapse into a single ``SourcePartition``. The annotator picks the
-        first node and the downstream ``_is_fx_node_floating_point`` filter no-ops
-        on SymInt inputs.
+        they collapse into a single ``SourcePartition``. The annotator splits it
+        into one partition per node, and the downstream ``_is_fx_node_floating_point``
+        filter no-ops on the SymInt inputs.
         """
 
         H, W, B, embed_dim = 4, 4, 1, 8
@@ -655,6 +712,251 @@ class TestAnnotationHandler:
         )
 
 
+class TestInPlaceActivationPatternCoverage:
+    """An in-place activation must not fragment its conv-bn-relu pattern group.
+
+    ResNet50 is the motivating shape: ReLU is in-place throughout, and
+    ``prepare_qat_pt2e`` reparameterizes conv-bn rather than folding it, so a
+    fragmented group puts observers on ``conv2d -> div`` and ``batch_norm ->
+    relu_``. On a W8A8 benchmark that was 66 extra activation fake-quants, 0.22 pp
+    top-1 and ~13% eval time.
+    """
+
+    @staticmethod
+    def _w8a8_config() -> QuantizerConfig:
+        """Per-tensor int8 activations, per-channel int8 weights."""
+        act = QuantizationSpec(
+            dtype=torch.int8,
+            qscheme=QuantizationScheme.SYMMETRIC,
+            granularity=PerTensorGranularity(),
+        )
+        weight = QuantizationSpec(
+            dtype=torch.int8,
+            qscheme=QuantizationScheme.SYMMETRIC,
+            granularity=PerChannelGranularity(axis=0),
+        )
+        return QuantizerConfig(
+            global_config=ModuleQuantizerConfig(
+                op_input_spec={"*": act},
+                op_output_spec={"*": act},
+                op_state_spec={"weight": weight},
+            )
+        ).set_execution_mode("graph")
+
+    class _ConvBnRelu(nn.Module):
+        """The minimal unit: conv -> bn -> relu, in-place or not."""
+
+        def __init__(self, inplace: bool) -> None:
+            super().__init__()
+            self.conv = nn.Conv2d(4, 4, 1, bias=False)
+            self.bn = nn.BatchNorm2d(4)
+            self.relu = nn.ReLU(inplace=inplace)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.relu(self.bn(self.conv(x)))
+
+    class _Bottleneck(nn.Module):
+        """ResNet50 bottleneck: two conv-bn-relu_, then conv-bn, add, relu_."""
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.conv1 = nn.Conv2d(4, 4, 1, bias=False)
+            self.bn1 = nn.BatchNorm2d(4)
+            self.conv2 = nn.Conv2d(4, 4, 3, padding=1, bias=False)
+            self.bn2 = nn.BatchNorm2d(4)
+            self.conv3 = nn.Conv2d(4, 4, 1, bias=False)
+            self.bn3 = nn.BatchNorm2d(4)
+            self.relu = nn.ReLU(inplace=True)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            out = self.relu(self.bn1(self.conv1(x)))
+            out = self.relu(self.bn2(self.conv2(out)))
+            out = self.bn3(self.conv3(out))
+            return self.relu(out + x)
+
+    _INPUT = (torch.randn(2, 4, 8, 8),)
+
+    def _prepare(self, model: nn.Module):
+        return Quantizer(model.eval(), self._w8a8_config()).prepare(example_inputs=self._INPUT)
+
+    @staticmethod
+    def _fake_quant_consumers(prepared) -> dict[str, int]:
+        """Count fake-quant modules by the op that consumes each one."""
+        fq_targets = {
+            name
+            for name, module in prepared.named_modules()
+            if isinstance(module, FakeQuantizeImplBase)
+        }
+        counts: dict[str, int] = {}
+        for node in prepared.graph.nodes:
+            if node.op != "call_module" or node.target not in fq_targets:
+                continue
+            for user in node.users:
+                key = str(user.target) if user.op == "call_function" else user.op
+                counts[key] = counts.get(key, 0) + 1
+        return counts
+
+    def test_inplace_relu_quantizes_same_as_out_of_place(self) -> None:
+        """The two models are numerically identical, so they must quantize alike."""
+        inplace = self._fake_quant_consumers(self._prepare(self._ConvBnRelu(True)))
+        out_of_place = self._fake_quant_consumers(self._prepare(self._ConvBnRelu(False)))
+
+        # Keyed by consumer op, which differs only in the relu variant itself.
+        assert inplace.pop("aten.relu_.default", 0) == 0
+        assert out_of_place.pop("aten.relu.default", 0) == 0
+        assert inplace == out_of_place
+
+    @pytest.mark.parametrize("inplace", [True, False])
+    def test_no_observer_on_pattern_internal_edges(self, inplace: bool) -> None:
+        """``conv2d -> div`` and ``bn -> relu`` are internal to the pattern.
+
+        ``div`` is a reparameterization artifact, not a quantizable pattern, so an
+        observer feeding it means the group fragmented.
+        """
+        consumers = self._fake_quant_consumers(self._prepare(self._ConvBnRelu(inplace)))
+        assert "aten.div.Tensor" not in consumers
+        assert "aten.relu_.default" not in consumers
+        assert "aten.relu.default" not in consumers
+
+    def test_bottleneck_observers_only_at_block_boundaries(self) -> None:
+        """A bottleneck quantizes its conv weights and the residual add, nothing else."""
+        consumers = self._fake_quant_consumers(self._prepare(self._Bottleneck()))
+
+        assert consumers.get("aten.conv2d.default") == 6  # 3 activations + 3 weights
+        assert consumers.get("aten.add.Tensor") == 2  # both residual-add inputs
+        assert "aten.div.Tensor" not in consumers
+        assert "aten.relu_.default" not in consumers
+
+
+class TestCatOfSigmoidReconciliation:
+    """End-to-end reconciliation on a YOLOX-shape cat-of-sigmoid model.
+
+    Exercises the full annotation pipeline (pattern match → reconcile →
+    resolve) on the pattern that motivated the reconciler: a ``cat`` group
+    whose branches disagree on qscheme (one plain conv branch wants
+    symmetric; two sigmoid branches want affine via op-intrinsic override).
+    The reconciler must lattice-join to affine, pick a topo-first anchor,
+    and give every other slot a SharedQuantizationSpec pointing at it.
+    """
+
+    class _CatOfSigmoid(nn.Module):
+        """``cat([reg_conv(x), sigmoid(obj_conv(x)), sigmoid(cls_conv(x))])``."""
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.reg = nn.Conv2d(3, 4, kernel_size=1)
+            self.obj = nn.Conv2d(3, 1, kernel_size=1)
+            self.cls = nn.Conv2d(3, 8, kernel_size=1)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            r = self.reg(x)
+            o = torch.sigmoid(self.obj(x))
+            c = torch.sigmoid(self.cls(x))
+            return torch.cat([r, o, c], dim=1)
+
+    @staticmethod
+    def _by_target(model: torch.fx.GraphModule, needle: str) -> list[torch.fx.Node]:
+        return [n for n in model.graph.nodes if n.op == "call_function" and needle in str(n.target)]
+
+    @staticmethod
+    def _annotation(node: torch.fx.Node):
+        return node.meta.get(Q_ANNOTATION_KEY)
+
+    def test_cat_of_sigmoid_shared_observer_topology(self, weight_input_act_output_act_config):
+        """Every branch in the cat group should end up pointing at one anchor.
+
+        Load-bearing invariants:
+
+        - ``conv2d`` (the ``reg`` branch — topologically first covered node
+          in the cat group) carries the concrete ``QuantizationSpec``.
+        - Its qscheme is ``ASYMMETRIC``, not symmetric — the two sigmoid
+          branches propose asymmetric at ``OP_INTRINSIC_PRIORITY``, which
+          outranks the conv branch's user-config symmetric.
+
+          Asserted on the **qparams calculator**, not on
+          ``QuantizationSpec.qscheme``. ``_convert_to_pt2e_spec``
+          deliberately leaves the torchao-level ``qscheme`` unset, because
+          only the qscheme inside the observer's calculator is read
+          downstream. Checking the calculator is what proves the reconciled
+          value actually reaches runtime — the gap that motivated making the
+          reconciled fields, rather than a pre-built observer partial, the
+          source of truth.
+        - ``sigmoid``, ``sigmoid_1``, and ``cat`` all have
+          ``output_qspec = SharedQuantizationSpec(edge_or_node=conv2d)``.
+        - The cat's three input slots also share on ``conv2d``.
+        - ``conv2d_1`` / ``conv2d_2`` (the two convs feeding the sigmoids
+          inside the pattern group) have no ``output_qspec`` — the
+          internal-edge slot is intentionally left unannotated so torchao
+          doesn't insert a second observer between them and their sigmoid.
+        """
+        model = self._CatOfSigmoid().eval()
+        example_inputs = (torch.randn(1, 3, 8, 8),)
+
+        prepared = Quantizer(model, weight_input_act_output_act_config).prepare(example_inputs)
+
+        convs = self._by_target(prepared, "conv2d")
+        sigmoids = self._by_target(prepared, "sigmoid")
+        cats = self._by_target(prepared, "cat")
+
+        assert [n.name for n in convs] == ["conv2d", "conv2d_1", "conv2d_2"]
+        assert [n.name for n in sigmoids] == ["sigmoid", "sigmoid_1"]
+        assert [n.name for n in cats] == ["cat"]
+
+        anchor, internal_conv_1, internal_conv_2 = convs
+        sigmoid_a, sigmoid_b = sigmoids
+        (cat_node,) = cats
+
+        # Anchor carries a concrete spec, lattice-joined to affine.
+        anchor_ann = self._annotation(anchor)
+        assert anchor_ann is not None and anchor_ann._annotated
+        assert isinstance(anchor_ann.output_qspec, TorchAOQuantizationSpec)
+        assert anchor_ann.output_qspec.dtype == torch.int8
+        # The reconciled qscheme has to land where it is actually read: inside
+        # the observer's qparams calculator.
+        anchor_calculator = anchor_ann.output_qspec.observer_or_fake_quant_ctr.callable_args[
+            "qparams_calculator"
+        ]()
+        assert anchor_calculator.qscheme == QuantizationScheme.ASYMMETRIC, (
+            f"reconciled qscheme did not reach the calculator: got {anchor_calculator.qscheme}"
+        )
+
+        # The two convs feeding the sigmoid pattern get no output_qspec:
+        # the sigmoid is annotated on the shared side and the intermediate
+        # edge is pattern-internal.
+        for internal in (internal_conv_1, internal_conv_2):
+            internal_ann = self._annotation(internal)
+            assert internal_ann is not None
+            assert internal_ann.output_qspec is None, (
+                f"{internal.name} is a pattern-internal producer feeding "
+                f"sigmoid; its output slot must not be annotated."
+            )
+
+        # Every other slot in the group shares on the anchor.
+        for sharer in (sigmoid_a, sigmoid_b, cat_node):
+            sharer_ann = self._annotation(sharer)
+            assert sharer_ann is not None and sharer_ann._annotated
+            assert isinstance(sharer_ann.output_qspec, SharedQuantizationSpec)
+            assert sharer_ann.output_qspec.edge_or_node is anchor, (
+                f"{sharer.name}.output_qspec should share on {anchor.name}, "
+                f"got {sharer_ann.output_qspec.edge_or_node}"
+            )
+
+        # cat's three inputs share on the anchor too.
+        cat_ann = self._annotation(cat_node)
+        cat_input_producers = list(cat_ann.input_qspec_map.keys())
+        assert cat_input_producers == [anchor, sigmoid_a, sigmoid_b]
+        for producer, input_spec in cat_ann.input_qspec_map.items():
+            assert isinstance(input_spec, SharedQuantizationSpec), (
+                f"cat.input[{producer.name}] should be a SharedQuantizationSpec, "
+                f"got {type(input_spec).__name__}"
+            )
+            assert input_spec.edge_or_node is anchor
+
+        # Sanity: model still runs forward after annotation.
+        out = prepared(*example_inputs)
+        assert out.shape == (1, 4 + 1 + 8, 8, 8)
+
+
 class TestAPIOrdering:
     def test_multiple_prepare_calls(
         self, simple_conv_linear_model, basic_config, simple_model_input
@@ -680,7 +982,7 @@ class TestAPIOrdering:
 
         # Should raise RuntimeError when trying to finalize unprepared model
         with pytest.raises(RuntimeError, match="Model must be prepared before finalization"):
-            quantizer.finalize(None, ExportBackend._TORCH)
+            quantizer.finalize(None, ExportBackend.Torch)
 
     def test_calibration_mode_before_prepare(self, simple_conv_linear_model, basic_config):
         """Test calling calibration_mode before prepare should raise error."""
@@ -698,6 +1000,7 @@ class TestAPIOrdering:
             with quantizer.calibration_mode():
                 pass
 
+    @pytest.mark.requires_coreai
     def test_prepared_attribute_persistence(
         self, simple_conv_linear_model, basic_config, simple_model_input
     ):
@@ -951,6 +1254,246 @@ class TestIntegerActivations:
         _ = prepared_model(example_input_ids, 2)
 
 
+class TestSingleElementTensors:
+    """
+    Graph mode skips activations and states that are non-float or have at most one element
+    """
+
+    @staticmethod
+    def _assert_no_single_element_tensor_observed(prepared_model):
+        fq_nodes = get_fake_quant_nodes(prepared_model)
+        assert fq_nodes, "Expected the larger tensors to still be observed"
+        for fq_node in fq_nodes:
+            observed = fq_node.args[0]
+            assert observed.meta["val"].numel() > 1, (
+                f"{fq_node.name} observes {observed.name} with shape "
+                f"{tuple(observed.meta['val'].shape)}"
+            )
+
+    @pytest.mark.parametrize(
+        "reduce",
+        [
+            torch.sum,
+            torch.mean,  # shares its observer with its input
+            torch.amax,
+            torch.amin,
+            torch.max,
+            torch.min,
+            torch.prod,
+            torch.var,
+            torch.std,
+            torch.norm,
+            pytest.param(lambda y: torch.logsumexp(y, dim=(0, 1)), id="logsumexp"),
+            torch.linalg.vector_norm,
+            pytest.param(
+                lambda y: torch.sum(y, dim=(0, 1), keepdim=True), id="sum_keepdim"
+            ),  # shape (1, 1)
+        ],
+    )
+    def test_reduction_output_not_observed(self, reduce, weight_input_act_output_act_config):
+        class ReductionModel(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.linear = nn.Linear(8, 8)
+
+            def forward(self, x):
+                y = self.linear(x)
+                return y * reduce(y)
+
+        quantizer = Quantizer(ReductionModel(), weight_input_act_output_act_config)
+        prepared_model = quantizer.prepare((torch.randn(2, 8),))
+
+        self._assert_no_single_element_tensor_observed(prepared_model)
+
+    def test_single_element_model_input_not_observed(self, weight_input_act_output_act_config):
+        class ScaleModel(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.linear = nn.Linear(8, 8)
+
+            def forward(self, x, scale):
+                return self.linear(x) * scale
+
+        quantizer = Quantizer(ScaleModel(), weight_input_act_output_act_config)
+        prepared_model = quantizer.prepare((torch.randn(2, 8), torch.tensor(2.0)))
+
+        self._assert_no_single_element_tensor_observed(prepared_model)
+
+    @pytest.mark.parametrize(
+        "batch_dim", [Dim.AUTO, Dim("batch", min=1, max=64)], ids=["auto", "min_1"]
+    )
+    def test_dynamic_batch_activation_observed(self, batch_dim, weight_input_act_output_act_config):
+        """A (B, 1) activation is observed, since B is not provably at most one."""
+
+        class KeepdimModel(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.linear = nn.Linear(8, 8)
+
+            def forward(self, x):
+                y = self.linear(x)
+                return y * y.sum(dim=1, keepdim=True) + y * y.sum()
+
+        quantizer = Quantizer(KeepdimModel(), weight_input_act_output_act_config)
+        prepared_model = quantizer.prepare(
+            (torch.randn(4, 8),), dynamic_shapes={"x": (batch_dim, Dim.STATIC)}
+        )
+
+        observed_shapes = [
+            tuple(fq_node.args[0].meta["val"].shape)
+            for fq_node in get_fake_quant_nodes(prepared_model)
+        ]
+        dynamic_keepdim_shapes = [
+            shape
+            for shape in observed_shapes
+            if len(shape) == 2 and isinstance(shape[0], torch.SymInt) and shape[1] == 1
+        ]
+        assert dynamic_keepdim_shapes, f"Expected (B, 1) sum to be observed: {observed_shapes}"
+        assert () not in observed_shapes, f"Expected 0-d sum not to be observed: {observed_shapes}"
+        for batch_size in (1, 17):
+            prepared_model(torch.randn(batch_size, 8))
+
+    def test_single_element_module_boundary_not_observed(self):
+        class Block(nn.Module):
+            def forward(self, y, scale):
+                return y * scale, y.sum()
+
+        class BlockModel(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.linear = nn.Linear(8, 8)
+                self.block = Block()
+
+            def forward(self, x):
+                y = self.linear(x)
+                return self.block(y, y.mean())
+
+        config = make_graph_mode_module_boundary_config(
+            module_boundary_dtype=torch.int8, module_name="block"
+        )
+        quantizer = Quantizer(BlockModel(), config)
+        prepared_model = quantizer.prepare((torch.randn(2, 8),))
+
+        self._assert_no_single_element_tensor_observed(prepared_model)
+
+    @pytest.mark.parametrize(
+        "module_input_spec, expect_warning",
+        [
+            ({"*": default_activation_quantization_spec()}, False),
+            (
+                {
+                    0: default_activation_quantization_spec(),
+                    1: default_activation_quantization_spec(),
+                },
+                True,
+            ),
+        ],
+        ids=["wildcard", "indexed"],
+    )
+    def test_non_float_module_boundary_not_observed(
+        self, module_input_spec, expect_warning, caplog
+    ):
+        class Block(nn.Module):
+            def forward(self, n, y):
+                # The shape integer is consumed first, so it is boundary input 0.
+                return y * torch.arange(n, device=y.device)[None, :, None]
+
+        class BlockModel(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.linear = nn.Linear(8, 8)
+                self.block = Block()
+
+            def forward(self, x):
+                y = self.linear(x)
+                return self.block(y.shape[1], y)
+
+        # Only the block boundary is quantized, so the float boundary input y (the linear
+        # output) can only be observed through module_input_spec.
+        config = QuantizerConfig(
+            module_name_configs={
+                "block": ModuleQuantizerConfig(module_input_spec=module_input_spec)
+            }
+        )
+        quantizer = Quantizer(BlockModel(), config)
+        with caplog.at_level(logging.WARNING):
+            # Dim.AUTO on dim 1 makes y.shape[1] a SymInt node rather than a constant.
+            prepared_model = quantizer.prepare(
+                (torch.randn(2, 4, 8),), dynamic_shapes={"x": (Dim.STATIC, Dim.AUTO, Dim.STATIC)}
+            )
+
+        fq_nodes = get_fake_quant_nodes(prepared_model)
+        for fq_node in fq_nodes:
+            assert _is_fx_node_floating_point(fq_node.args[0]), (
+                f"{fq_node.name} observes non-float value {fq_node.args[0].name}"
+            )
+        self._assert_state_observed(prepared_model, "linear")
+        assert any("module_input_spec idx 0" in msg for msg in caplog.messages) is expect_warning
+
+    @staticmethod
+    def _assert_state_observed(prepared_model, state_name):
+        observed_names = {fq_node.args[0].name for fq_node in get_fake_quant_nodes(prepared_model)}
+        assert state_name in observed_names, f"Expected {state_name} to be observed"
+
+    @pytest.mark.parametrize(
+        "scale", [torch.tensor(2.0), torch.tensor([2.0])], ids=["0d", "shape_1"]
+    )
+    def test_single_element_state_not_observed(self, scale):
+        class ScaleModel(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.linear = nn.Linear(8, 1)  # bias has shape (1,)
+                self.scale = nn.Parameter(scale.clone())
+
+            def forward(self, x):
+                return self.linear(x) * self.scale
+
+        config = QuantizerConfig(
+            global_config=ModuleQuantizerConfig(
+                op_state_spec={"*": default_weight_quantization_spec()},
+            )
+        )
+        quantizer = Quantizer(ScaleModel(), config)
+        prepared_model = quantizer.prepare((torch.randn(2, 8),))
+
+        self._assert_no_single_element_tensor_observed(prepared_model)
+        self._assert_state_observed(prepared_model, "linear_weight")
+
+    @pytest.mark.parametrize(
+        "scale", [torch.tensor(2.0), torch.tensor([2.0])], ids=["0d", "shape_1"]
+    )
+    def test_single_element_module_state_spec_not_observed(self, scale):
+        class Scaler(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.scale = nn.Parameter(scale.clone())
+
+            def forward(self, y):
+                return y * self.scale
+
+        class ScalerModel(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.linear = nn.Linear(8, 8)
+                self.scaler = Scaler()
+
+            def forward(self, x):
+                return self.scaler(self.linear(x))
+
+        config = QuantizerConfig(
+            module_name_configs={
+                "scaler": ModuleQuantizerConfig(
+                    module_state_spec={"scale": default_weight_quantization_spec()},
+                )
+            }
+        )
+        quantizer = Quantizer(ScalerModel(), config)
+        prepared_model = quantizer.prepare((torch.randn(2, 8),))
+
+        self._assert_no_single_element_tensor_observed(prepared_model)
+        self._assert_state_observed(prepared_model, "linear_weight")
+
+
 @pytest.mark.parametrize("model_dtype", [torch.float32, torch.float16, torch.bfloat16])
 class TestGraphModeHalfPrecisionSupport:
     """Test graph-mode quantization workflow with half precision models"""
@@ -958,8 +1501,8 @@ class TestGraphModeHalfPrecisionSupport:
     @pytest.mark.parametrize(
         "backend",
         [
-            pytest.param(ExportBackend._TORCH, id="torch"),
-            pytest.param(ExportBackend.CoreAI, id="coreai"),
+            pytest.param(ExportBackend.Torch, id="torch"),
+            pytest.param(ExportBackend.CoreAI, id="coreai", marks=pytest.mark.requires_coreai),
             pytest.param(ExportBackend.CoreML, id="coreml"),
         ],
     )
@@ -985,7 +1528,7 @@ class TestGraphModeHalfPrecisionSupport:
 
         finalized_model = quantizer.finalize(backend=backend)
         if model_dtype == torch.float32 or backend in [
-            ExportBackend._TORCH,
+            ExportBackend.Torch,
             ExportBackend.CoreAI,
         ]:
             output = finalized_model(example_input)
@@ -1010,6 +1553,7 @@ class TestGraphModeHalfPrecisionSupport:
 class TestPreservedAttributes:
     """Test cases for preserved_attributes functionality in graph-mode quantization."""
 
+    @pytest.mark.requires_coreai
     def test_preserved_attributes_on_compressed_model(
         self, simple_conv_linear_model, basic_config, simple_model_input
     ):
@@ -1046,6 +1590,7 @@ class TestPreservedAttributes:
         assert hasattr(finalized_model, "custom_dict")
         assert finalized_model.custom_dict == {"key": "value", "num": 42}
 
+    @pytest.mark.requires_coreai
     def test_preserved_attributes_survive_deepcopy(
         self, simple_conv_linear_model, basic_config, simple_model_input
     ):
@@ -1098,8 +1643,8 @@ class TestPreservedAttributes:
     @pytest.mark.parametrize(
         "backend",
         [
-            pytest.param(ExportBackend._TORCH, id="torch"),
-            pytest.param(ExportBackend.CoreAI, id="coreai"),
+            pytest.param(ExportBackend.Torch, id="torch"),
+            pytest.param(ExportBackend.CoreAI, id="coreai", marks=pytest.mark.requires_coreai),
             pytest.param(ExportBackend.CoreML, id="coreml"),
         ],
     )
@@ -1157,6 +1702,7 @@ class TestGraphModeQuantizerTrainEval:
         prepared_model.eval()
         assert not self._is_training(prepared_model)
 
+    @pytest.mark.requires_coreai
     def test_finalized_model_train_eval(
         self, simple_conv_linear_model, simple_model_input, weight_only_config
     ):
@@ -1198,125 +1744,7 @@ class TestGraphModeQuantizerTrainEval:
         assert prepared_model.training
 
 
-class TestCompositeOpQuantization:
-    """
-    Tests that models with COREAI CompositeOps can be quantized
-    """
-
-    class SDPAModule(torch.nn.Module):
-        def forward(self, query, key, value):
-            from coreai_torch.composite_ops._sdpa import (  # noqa: PLC0415
-                scaled_dot_product_attention as _scaled_dot_product_attention,
-            )
-
-            return _scaled_dot_product_attention(query, key, value, is_causal=True)
-
-    class SimpleSDPAModel(torch.nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.proj = torch.nn.Linear(16, 48)
-            self.sdpa = TestCompositeOpQuantization.SDPAModule()
-
-        def forward(self, x):
-            qkv = self.proj(x)
-            q, k, v = qkv.chunk(3, dim=-1)
-            b, s, _ = q.shape
-            q = q.reshape(b, 1, s, 16)
-            k = k.reshape(b, 1, s, 16)
-            v = v.reshape(b, 1, s, 16)
-            return self.sdpa(q, k, v)
-
-    @pytest.fixture
-    def model(self):
-        return self.SimpleSDPAModel()
-
-    @pytest.fixture
-    def example_input(self):
-        return torch.randn(1, 4, 16)
-
-    @pytest.mark.xfail(reason="tracked by coreai-torch issue #309")
-    def test_composite_op_io_quantization(self, model, example_input):
-        """
-        Verify CompositeOps boundaries can be quantized
-        """
-        qspec_dict = {
-            "dtype": "int8",
-            "qscheme": "symmetric",
-            "granularity": {"type": "per_tensor"},
-        }
-        config = QuantizerConfig.from_dict(
-            {
-                "quantization_config": {
-                    "global_config": {"op_state_spec": {"weight": qspec_dict}},
-                    "module_name_configs": {
-                        "sdpa": {
-                            "op_input_spec": None,
-                            "op_output_spec": None,
-                            "op_state_spec": None,
-                            "module_input_spec": {
-                                0: qspec_dict,
-                                1: qspec_dict,
-                                2: qspec_dict,
-                            },
-                            "module_output_spec": {
-                                "*": qspec_dict,
-                            },
-                        }
-                    },
-                }
-            }
-        )
-
-        quantizer = Quantizer(model, config)
-        prepared_model = quantizer.prepare((example_input,))
-        assert isinstance(prepared_model, torch.fx.GraphModule)
-
-        def _is_composite_op(node):
-            return (
-                node.op == "call_function"
-                and isinstance(node.target, torch._ops.OpOverload)
-                and node.target.namespace == "CompositeOps"
-            )
-
-        # Find the SDPA node
-        sdpa_nodes = [
-            n
-            for n in prepared_model.graph.nodes
-            if n.op == "call_function"
-            and isinstance(n.target, torch._ops.OpOverload)
-            and n.target._opname == "scaled_dot_product_attention"
-        ]
-        assert len(sdpa_nodes) == 1, f"Expected 1 SDPA node, got {len(sdpa_nodes)}"
-        sdpa_node = sdpa_nodes[0]
-
-        composite_op_input_nodes = [arg for arg in sdpa_node.args if _is_composite_op(arg)]
-        composite_op_output_nodes = [user for user in sdpa_node.users if _is_composite_op(user)]
-
-        assert len(composite_op_input_nodes) == 3, (
-            f"Expected 3 custom input nodes (q/k/v), got {len(composite_op_input_nodes)}"
-        )
-        assert len(composite_op_output_nodes) == 1, "Expected 1 composite op output node"
-
-        for node in composite_op_input_nodes + composite_op_output_nodes:
-            assert "name" in node.kwargs, f"kwargs not restored for {node.name}"
-            assert "op_name" in node.kwargs, f"kwargs not restored for {node.name}"
-            assert node.kwargs["op_name"] == "scaled_dot_product_attention"
-
-        for node in composite_op_input_nodes:
-            input_node = node.args[0]
-            assert "activation_post_process" in input_node.name, (
-                f"Expected fake quant before {node.name} "
-                f"(input={node.kwargs['name']}), "
-                f"got {input_node.name} instead"
-            )
-
-        for node in composite_op_output_nodes:
-            users = list(node.users.keys())
-            assert any("activation_post_process" in u.name for u in users), (
-                f"Expected fake quant after {node.name}, got users: {[u.name for u in users]}"
-            )
-
-
+@pytest.mark.requires_coreai
 class TestFP4MLIRExportValidation:
     """Test that FP4 export validation rejects unsupported configurations."""
 
@@ -1328,7 +1756,7 @@ class TestFP4MLIRExportValidation:
                 torch.randn(1, 32),
                 PerTensorGranularity(),
                 False,
-                "FP4 quantization requires PerBlockGranularity with block_size=32",
+                "FP4 quantization requires PerBlockGranularity",
                 id="per_tensor_granularity_rejected",
             ),
             pytest.param(
@@ -1336,7 +1764,7 @@ class TestFP4MLIRExportValidation:
                 torch.randn(1, 32),
                 PerBlockGranularity(axis=1, block_size=16),
                 False,
-                "FP4 quantization requires PerBlockGranularity with block_size=32",
+                r"FP4 export requires per-axis block sizes \(1, 32\) for a 2D weight",
                 id="wrong_block_size_rejected",
             ),
             pytest.param(
@@ -1344,7 +1772,7 @@ class TestFP4MLIRExportValidation:
                 torch.randn(1, 32),
                 PerBlockGranularity(axis=1, block_size=32),
                 True,
-                "FP4 activation quantization is not supported for MLIR export",
+                "Core AI export does not support FP4 activation quantization",
                 id="fp4_activation_rejected",
             ),
             pytest.param(
@@ -1352,8 +1780,9 @@ class TestFP4MLIRExportValidation:
                 torch.randn(1, 32, 5, 5),
                 PerBlockGranularity(axis=1, block_size=32),
                 False,
-                "FP4 weight quantization export is only supported for 2D weight tensors",
-                id="conv_layer_rejected",
+                r"FP4 export requires per-axis block sizes \(1, 1, 1, 32\) or \(1, 32, 1, 1\)"
+                r" for a 4D weight",
+                id="conv_layer_kernel_spanning_blocks_rejected",
             ),
         ],
     )
@@ -1395,32 +1824,129 @@ class TestFP4MLIRExportValidation:
             quantizer.finalize(backend=ExportBackend.CoreAI)
 
 
+@pytest.mark.requires_coreai
+class TestFP4ConvMLIRExport:
+    """FP4 weights on Conv2d layers: blocks of 32 along input channels."""
+
+    @staticmethod
+    def _fp4_config(block_size):
+        return QuantizerConfig(
+            global_config=ModuleQuantizerConfig(
+                op_state_spec={
+                    "weight": QuantizationSpec(
+                        dtype="float4_e2m1fn",
+                        qscheme=QuantizationScheme.SYMMETRIC,
+                        granularity=PerBlockGranularity(axis=None, block_size=block_size),
+                        scale_dtype="float8_e8m0fnu",
+                    ),
+                },
+                op_input_spec=None,
+                op_output_spec=None,
+            ),
+            execution_mode="graph",
+        )
+
+    @pytest.mark.parametrize(
+        "model, input_shape",
+        [
+            pytest.param(nn.Conv2d(64, 32, 3, padding=1), (1, 64, 8, 8), id="conv2d_3x3"),
+            pytest.param(nn.Conv2d(32, 16, 1), (1, 32, 8, 8), id="conv2d_1x1"),
+        ],
+    )
+    def test_conv_fp4_export_matches_fake_quant(self, model, input_shape):
+        x = torch.randn(*input_shape)
+        quantizer = Quantizer(model.eval(), self._fp4_config((1, 32, 1, 1)))
+        prepared = quantizer.prepare((x,))
+        with torch.no_grad(), quantizer.calibration_mode():
+            expected = prepared(x)
+        finalized = quantizer.finalize(backend=ExportBackend.CoreAI)
+        with torch.no_grad():
+            actual = finalized(x)
+        torch.testing.assert_close(actual, expected)
+
+    @pytest.mark.parametrize(
+        "model, input_shape, block_size, expect_permute",
+        [
+            pytest.param(nn.Linear(64, 32), (1, 64), (1, 32), False, id="linear_no_permute"),
+            pytest.param(
+                nn.Conv2d(64, 32, 3, padding=1), (1, 64, 8, 8), (1, 32, 1, 1), True, id="conv2d"
+            ),
+        ],
+    )
+    def test_fp4_relayout_permutes_in_finalized_graph(
+        self, model, input_shape, block_size, expect_permute
+    ):
+        """Only Conv2d needs a permute restoring [O, I, kH, kW] after dequantization."""
+        x = torch.randn(*input_shape)
+        quantizer = Quantizer(model.eval(), self._fp4_config(block_size))
+        quantizer.prepare((x,))
+        finalized = quantizer.finalize(backend=ExportBackend.CoreAI)
+
+        permutes = [
+            n
+            for n in finalized.graph.nodes
+            if n.op == "call_function" and n.target == torch.ops.aten.permute.default
+        ]
+        if not expect_permute:
+            assert permutes == []
+            return
+
+        assert len(permutes) == 1
+        (permute,) = permutes
+        assert list(permute.args[1]) == [0, 3, 1, 2]
+        assert permute.args[0].target == coreai.constexpr_blockwise_shift_scale
+        assert all("conv" in str(user.target) for user in permute.users)
+
+
 class TestBlockSizeMismatchSkipGraphMode:
     """Test that non-divisible block sizes produce a warning and skip quantization in graph mode."""
 
-    def test_non_divisible_block_size_warns_and_skips(self, caplog):
-        """Graph mode: non-divisible layer gets FQ disabled and removed, divisible stays."""
-        # out_features=1000: 1000 % 32 != 0 → FQ disabled and removed
-        # out_features=1024: 1024 % 32 == 0 → FQ stays enabled
+    @pytest.mark.parametrize(
+        ("target", "expected_fq_count"),
+        [
+            # Weights: only Linear(1000, 1024)'s weight is divisible on axis 0.
+            ("weight", 1),
+            # Activations: the 768-wide input and 1024-wide output survive; the
+            # 1000-wide tensor between the two linears does not.
+            ("activation", 2),
+        ],
+    )
+    def test_non_divisible_block_size_warns_and_skips(self, caplog, target, expected_fq_count):
+        """Graph mode: non-divisible tensors get their FQ disabled and removed,
+        divisible ones stay. Applies to weights and activations alike."""
+        # 768 % 32 == 0 and 1024 % 32 == 0, but 1000 % 32 != 0
         model = torch.nn.Sequential(
             torch.nn.Linear(768, 1000),
             torch.nn.Linear(1000, 1024),
         )
         example_inputs = (torch.randn(1, 768),)
 
-        weight_spec = QuantizationSpec(
-            dtype="int8",
-            qscheme="symmetric",
-            granularity=PerBlockGranularity(axis=0, block_size=32),
-        )
-        config = QuantizerConfig(
-            global_config=ModuleQuantizerConfig(
-                op_state_spec={"weight": weight_spec},
+        if target == "weight":
+            # axis 0 is out_features: 1000 is not divisible, 1024 is.
+            spec = QuantizationSpec(
+                dtype="int8",
+                qscheme="symmetric",
+                granularity=PerBlockGranularity(axis=0, block_size=32),
+            )
+            module_config = ModuleQuantizerConfig(
+                op_state_spec={"weight": spec},
                 op_input_spec=None,
                 op_output_spec=None,
-            ),
-            execution_mode="graph",
-        )
+            )
+        else:
+            # The last axis carries the feature dim for every activation here.
+            spec = QuantizationSpec(
+                dtype="int8",
+                qscheme="symmetric",
+                granularity=PerBlockGranularity(axis=-1, block_size=32),
+            )
+            module_config = ModuleQuantizerConfig(
+                op_state_spec=None,
+                op_input_spec={"*": spec},
+                op_output_spec={"*": spec},
+            )
+
+        config = QuantizerConfig(global_config=module_config, execution_mode="graph")
 
         quantizer = Quantizer(model, config)
 
@@ -1430,20 +1956,45 @@ class TestBlockSizeMismatchSkipGraphMode:
         assert prepared_model is not None
         assert any("Skipping quantization" in msg for msg in caplog.messages)
 
-        # Only the second Linear (out_features=1024) is compatible with block_size=32
         fq_modules = [m for m in prepared_model.modules() if isinstance(m, FakeQuantizeImplBase)]
         assert all(not m.is_disabled() for m in fq_modules), (
             "Disabled FQ modules should be removed during prepare()"
         )
-        assert len(fq_modules) == 1, (
-            f"Expected 1 enabled FQ module (for divisible layer), got {len(fq_modules)}"
+        assert len(fq_modules) == expected_fq_count, (
+            f"Expected {expected_fq_count} enabled FQ module(s) for the divisible "
+            f"tensors, got {len(fq_modules)}"
+        )
+
+        # The graph must still be runnable after the disabled nodes were removed.
+        assert prepared_model(*example_inputs).shape == (1, 1024)
+
+    def test_skip_warning_names_the_offending_weight(self, caplog):
+        """The skip warning identifies the weight by FQN and shape."""
+        # axis 0 is out_features: 12 % 8 != 0.
+        model = torch.nn.Sequential(torch.nn.Linear(8, 12))
+        config = make_quant_config(
+            weight_dtype="int8",
+            act_dtype=None,
+            execution_mode="graph",
+            granularity=PerBlockGranularity(axis=0, block_size=8),
+        )
+
+        with caplog.at_level(logging.WARNING):
+            Quantizer(model, config).prepare((torch.randn(1, 8),))
+
+        skip_messages = [msg for msg in caplog.messages if "Skipping quantization" in msg]
+        assert len(skip_messages) == 1, f"Expected one skip warning, got {skip_messages}"
+        assert skip_messages[0] == (
+            "Tensor '0.weight' (target: CompressionTargetTensor.WEIGHT, shape: (12, 8)) "
+            "incompatible with block size configuration: Tensor size 12 along axis 0 is not "
+            "divisible by block size 8. Skipping quantization."
         )
 
     @pytest.mark.parametrize(
         "backend",
         [
             pytest.param(ExportBackend.CoreML, id="coreml"),
-            pytest.param(ExportBackend.CoreAI, id="coreai"),
+            pytest.param(ExportBackend.CoreAI, id="coreai", marks=pytest.mark.requires_coreai),
         ],
     )
     def test_all_nodes_disabled_finalize_raises_for_no_fq_nodes(self, caplog, backend):
@@ -1484,3 +2035,331 @@ class TestBlockSizeMismatchSkipGraphMode:
         # Finalize should raise since there are no FQ nodes to export
         with pytest.raises(ValueError, match="no fake quantization nodes"):
             quantizer.finalize(backend=backend)
+
+
+class TestFixedQParamsActivations:
+    """
+    Tests that activations with analytically known output ranges receive correct fixed qparams.
+    """
+
+    @staticmethod
+    def _assert_fq_properties(
+        fq: FakeQuantizeImplBase,
+        expected_qscheme: QuantizationScheme,
+        expected_float_range: tuple,
+        expected_scale: float,
+    ) -> None:
+        assert fq.qscheme == expected_qscheme
+        assert fq.qparams_calculator.qscheme == expected_qscheme
+        assert fq.qscheme == fq.qparams_calculator.qscheme
+        # float_range is a list once it round-trips through QuantizationSpec;
+        # compare values, not container type.
+        assert tuple(fq.qparams_calculator.float_range) == tuple(expected_float_range)
+        scale, _, _ = fq.calculate_qparams()
+        torch.testing.assert_close(scale, torch.full_like(scale, expected_scale))
+
+    @pytest.mark.parametrize(
+        "activation_fn, expected_qscheme, expected_float_range, expected_scale",
+        [
+            pytest.param(
+                torch.sigmoid,
+                QuantizationScheme.ASYMMETRIC,
+                (0.0, 1.0),
+                # Asymmetric [0, 1] over 255 int8 steps: scale = 1/255.
+                1.0 / 255.0,
+                id="sigmoid",
+            ),
+            pytest.param(
+                torch.tanh,
+                QuantizationScheme.SYMMETRIC,
+                (-1.0, 1.0),
+                # Symmetric [-1, 1] over 255 int8 steps: scale = 2/255.
+                2.0 / 255.0,
+                id="tanh",
+            ),
+            pytest.param(
+                nn.Hardtanh(-3.0, 3.0),
+                QuantizationScheme.SYMMETRIC,
+                (-3.0, 3.0),
+                # Symmetric [-3, 3] over 255 int8 steps: scale = 6/255.
+                6.0 / 255.0,
+                id="hardtanh_symmetric",
+            ),
+            pytest.param(
+                nn.Hardtanh(0.0, 6.0),
+                QuantizationScheme.ASYMMETRIC,
+                (0.0, 6.0),
+                # Asymmetric [0, 6] over 255 int8 steps: scale = 6/255.
+                6.0 / 255.0,
+                id="hardtanh_asymmetric",
+            ),
+        ],
+    )
+    def test_fixed_activation_qparams_stable_through_prepare_calibration_and_qat(
+        self,
+        activation_fn,
+        expected_qscheme,
+        expected_float_range,
+        expected_scale,
+    ):
+        """Fixed-range activation ops should get the correct qscheme and float_range,
+        with a scale that remains unchanged through calibration and QAT."""
+
+        class ActivationLinearActivation(nn.Module):
+            def __init__(self, fn):
+                super().__init__()
+                self.linear = nn.Linear(2, 2, bias=False)
+                self._fn = fn
+
+            def forward(self, x):
+                x = self.linear(x)
+                x = self._fn(x)
+                return x
+
+        torch.manual_seed(42)
+        model = ActivationLinearActivation(activation_fn).eval()
+        example_input = torch.randn(1, 2)
+
+        quantizer = Quantizer(model, QuantizerConfig())
+        prepared_model = quantizer.prepare((example_input,))
+
+        # Run one forward to initialize the qparams calculators.
+        prepared_model(example_input)
+
+        fq = prepared_model.activation_post_process_2
+
+        # After preparation.
+        self._assert_fq_properties(fq, expected_qscheme, expected_float_range, expected_scale)
+
+        # After calibration — qparams should be unchanged.
+        with quantizer.calibration_mode():
+            for _ in range(5):
+                prepared_model(torch.randn(1, 2))
+
+        self._assert_fq_properties(fq, expected_qscheme, expected_float_range, expected_scale)
+
+        # After QAT — qparams should still be unchanged.
+        optimizer = torch.optim.SGD(prepared_model.parameters(), lr=1e-3)
+        criterion = nn.MSELoss()
+        with quantizer.training_mode():
+            for _ in range(5):
+                x = torch.randn(1, 2)
+                optimizer.zero_grad()
+                loss = criterion(prepared_model(x), torch.zeros(1, 2))
+                loss.backward()
+                optimizer.step()
+
+        self._assert_fq_properties(fq, expected_qscheme, expected_float_range, expected_scale)
+
+    @pytest.mark.parametrize(
+        "softmax_fn",
+        [
+            pytest.param(lambda x, dim: torch.softmax(x, dim=dim), id="torch.softmax"),
+            pytest.param(lambda x, dim: torch.nn.functional.softmax(x, dim=dim), id="F.softmax"),
+            pytest.param(lambda x, dim: nn.Softmax(dim=dim)(x), id="nn.Softmax"),
+            pytest.param(lambda x, dim: x.softmax(dim=dim), id="Tensor.softmax"),
+        ],
+    )
+    @pytest.mark.parametrize("dim", [1, -1])
+    @pytest.mark.parametrize("producer", ["linear", "matmul"])
+    def test_softmax_fixed_qparams_and_fusion(self, producer, dim, softmax_fn):
+        """Softmax after ``linear``/``matmul`` is fused and its output gets fixed [0, 1] qparams.
+
+        The producer's output is not quantized, only the softmax output is, for any ``dim``
+        and any way of spelling softmax.
+        """
+
+        class SoftmaxModel(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.linear = nn.Linear(4, 4, bias=False)
+
+            def forward(self, x, y):
+                x = self.linear(x) if producer == "linear" else x @ y
+                return softmax_fn(x, dim)
+
+        torch.manual_seed(42)
+        model = SoftmaxModel().eval()
+        example_inputs = (torch.randn(2, 3, 4), torch.randn(2, 4, 4))
+
+        quantizer = Quantizer(model, QuantizerConfig())
+        prepared_model = quantizer.prepare(example_inputs)
+        prepared_model(*example_inputs)
+
+        nodes = list(prepared_model.graph.nodes)
+        softmax_node = next(n for n in nodes if n.target == torch.ops.aten.softmax.int)
+        (output_fq_node,) = softmax_node.users
+        fq = getattr(prepared_model, output_fq_node.target)
+
+        # Asymmetric [0, 1] over 255 int8 steps: scale = 1/255.
+        self._assert_fq_properties(fq, QuantizationScheme.ASYMMETRIC, (0.0, 1.0), 1.0 / 255.0)
+
+        assert "activation_post_process" not in str(softmax_node.args[0].target)
+
+        with quantizer.calibration_mode():
+            for _ in range(5):
+                prepared_model(torch.randn(2, 3, 4), torch.randn(2, 4, 4))
+
+        self._assert_fq_properties(fq, QuantizationScheme.ASYMMETRIC, (0.0, 1.0), 1.0 / 255.0)
+
+    def test_relu_output_qparams(self):
+        """ReLU output fake quant should have ASYMMETRIC qscheme with float_range=(0, None).
+
+        The min is analytically pinned at 0 (zero_point stays at -128 across all phases),
+        while the max remains data-driven (float_range[1] is None).
+        """
+
+        class LinearRelu(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.linear = nn.Linear(2, 2, bias=False)
+
+            def forward(self, x):
+                return torch.relu(self.linear(x))
+
+        torch.manual_seed(42)
+        model = LinearRelu().eval()
+        example_input = torch.randn(1, 2)
+
+        quantizer = Quantizer(model, QuantizerConfig())
+        prepared_model = quantizer.prepare((example_input,))
+        prepared_model(example_input)
+
+        fq = prepared_model.activation_post_process_2
+
+        assert fq.qscheme == QuantizationScheme.ASYMMETRIC
+        assert fq.qparams_calculator.qscheme == QuantizationScheme.ASYMMETRIC
+        assert fq.qscheme == fq.qparams_calculator.qscheme
+        assert tuple(fq.qparams_calculator.float_range) == (0.0, None)
+
+        # Min is pinned to 0 — zero_point should stay at -128 across all phases.
+        _, zp, _ = fq.calculate_qparams()
+        assert torch.all(zp == -128)
+
+        with quantizer.calibration_mode():
+            for _ in range(5):
+                prepared_model(torch.randn(1, 2))
+
+        _, zp, _ = fq.calculate_qparams()
+        assert torch.all(zp == -128)
+
+        optimizer = torch.optim.SGD(prepared_model.parameters(), lr=1e-3)
+        criterion = nn.MSELoss()
+        with quantizer.training_mode():
+            for _ in range(5):
+                x = torch.randn(1, 2)
+                optimizer.zero_grad()
+                loss = criterion(prepared_model(x), torch.zeros(1, 2))
+                loss.backward()
+                optimizer.step()
+
+        _, zp, _ = fq.calculate_qparams()
+        assert torch.all(zp == -128)
+
+    def test_relu_qparams_propagated_through_passthrough_ops(self):
+        """Relu's ASYMMETRIC qscheme and pinned-min float_range reach the
+        following quantizable op's input FQ, across ``view``, ``squeeze`` and
+        ``unsqueeze``.
+
+        Two FQ modules carry the relu-derived qparams — relu's own output and
+        ``linear2``'s input — not one. That is deliberate, not a missed
+        deduplication: these ops change tensor rank, and a single
+        ``QParamsCalculator`` cannot span a rank change (it caches
+        ``_resolved_axis`` on first use and sizes its running buffers to the
+        first tensor it sees; ``QParamsCalculatorBase._resolve_axis`` states the
+        invariant directly). So the two ends keep separate, correctly-shaped
+        observers and the reconciler copies the *facts* between them via
+        ``InheritFields``.
+
+        Those facts are safe to copy precisely because a passthrough changes no
+        values: the tensor at ``linear2``'s input is the same tensor relu
+        produced, so relu's proven range still holds. Contrast
+        ``cat([relu(a), b])``, where one observer covers two *different*
+        tensors and relu's pin is correctly relaxed to cover ``b``.
+        """
+
+        class LinearReluPassthroughLinear(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.linear1 = nn.Linear(2, 2, bias=False)
+                self.linear2 = nn.Linear(2, 2, bias=False)
+
+            def forward(self, x):
+                x = torch.relu(self.linear1(x))
+                x = x.view(1, 2)
+                x = x.squeeze(0)
+                x = x.unsqueeze(0)
+                return self.linear2(x)
+
+        torch.manual_seed(42)
+        model = LinearReluPassthroughLinear().eval()
+        example_input = torch.randn(1, 2)
+
+        quantizer = Quantizer(model, QuantizerConfig())
+        prepared_model = quantizer.prepare((example_input,))
+        prepared_model(example_input)
+
+        fqs_with_relu_range = [
+            (name, m)
+            for name, m in prepared_model.named_modules()
+            if isinstance(m, FakeQuantizeImplBase)
+            and tuple(getattr(m.qparams_calculator, "float_range", ()) or ()) == (0.0, None)
+        ]
+        assert len(fqs_with_relu_range) == 2, (
+            f"Expected 2 FQ modules with float_range=(0.0, None) — relu's own "
+            f"output plus linear2's input, reached through the "
+            f"view/squeeze/unsqueeze chain. Got {len(fqs_with_relu_range)}: "
+            f"{[n for n, _ in fqs_with_relu_range]}"
+        )
+        for name, fq in fqs_with_relu_range:
+            assert fq.qscheme == QuantizationScheme.ASYMMETRIC, (
+                f"{name}: expected ASYMMETRIC qscheme"
+            )
+            assert fq.qparams_calculator.qscheme == QuantizationScheme.ASYMMETRIC, (
+                f"{name}: qparams_calculator qscheme mismatch"
+            )
+            _, zp, _ = fq.calculate_qparams()
+            assert torch.all(zp == -128), f"{name}: expected zero_point=-128"
+
+
+class TestPassthroughChainReconciliation:
+    """End-to-end reconciliation on a ``linear -> reshape -> permute`` chain."""
+
+    class _LinearWithReshapeAndPermute(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.qkv = nn.Linear(8, 3 * 8, bias=False)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            y = self.qkv(x)
+            y = y.reshape(1, -1, 3, 8)  # rank-changing: emits InheritFields
+            return y.permute(0, 2, 1, 3)  # rank-preserving: emits ShareObserverInstance
+
+    def test_shape_ops_carry_no_annotation(self, weight_input_act_output_act_config):
+        """An annotation on ``reshape`` or ``permute`` could only come from a
+        constraint filling a spec no config spoke for."""
+        model = self._LinearWithReshapeAndPermute().eval()
+        quantizer = Quantizer(model, weight_input_act_output_act_config)
+        prepared_model = quantizer.prepare(example_inputs=(torch.randn(1, 4, 8),))
+
+        by_name = {node.name: node for node in prepared_model.graph.nodes}
+        # Both survive export, so the assertion below cannot pass vacuously.
+        assert {"linear", "reshape", "permute"} <= by_name.keys()
+
+        annotated = {
+            name for name, node in by_name.items() if node.meta.get(Q_ANNOTATION_KEY) is not None
+        }
+        assert annotated == {"linear"}
+
+    def test_linear_observes_its_activations_and_weight(self, weight_input_act_output_act_config):
+        """Three observers: the input activation, the weight, and the output
+        activation. The shape ops downstream add none."""
+        model = self._LinearWithReshapeAndPermute().eval()
+        quantizer = Quantizer(model, weight_input_act_output_act_config)
+        prepared_model = quantizer.prepare(example_inputs=(torch.randn(1, 4, 8),))
+
+        linear = next(node for node in prepared_model.graph.nodes if node.name == "linear")
+        annotation = linear.meta[Q_ANNOTATION_KEY]
+        assert annotation.output_qspec is not None
+        assert {node.name for node in annotation.input_qspec_map} == {"x", "qkv_weight"}
+        assert len(get_fake_quant_nodes(prepared_model)) == 3

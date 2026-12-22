@@ -9,21 +9,23 @@ from __future__ import annotations
 
 import logging
 import re
-from collections.abc import Generator
+from collections.abc import Callable, Generator, Iterable, Mapping
 from contextlib import contextmanager, nullcontext
 from os import PathLike
 from typing import Any, Final, NamedTuple
 
 import torch
+import torch.nn.functional as F
 import torch.nn.utils.parametrize as P
 
-from coreai_opt._utils.version_utils import version_ge as _version_ge
+from coreai_opt._utils.version_utils import version_ge
 
 logger = logging.getLogger(__name__)
 
 # Mapping from dtype to the largest power-of-2 component of its max value.
 # Used by e8m0 scale computation (OCP Microscaling spec, FLOOR mode).
-FP_DTYPE_TO_MAX_POW2: dict[torch.dtype, int] = {
+E8M0_TARGET_MAX_POW2: dict[torch.dtype, int] = {
+    torch.int8: 6,  # max = 127 = 1.98 * 2^6
     torch.float4_e2m1fn_x2: 2,
     torch.float8_e4m3fn: 8,  # max = 448.0 = 1.75 * 2^8
     torch.float8_e5m2: 15,  # max = 57344.0 = 1.75 * 2^15
@@ -32,6 +34,35 @@ FP_DTYPE_TO_MAX_POW2: dict[torch.dtype, int] = {
 # Constants for e8m0 scale computation.
 E8M0_EXPONENT_BIAS: Final[int] = 127
 F32_MIN_NORMAL: Final[float] = 2**-126  # ~1.175e-38
+
+# Maps a graph-mode aten ``OpOverload`` to the ``nn.Module`` type it corresponds
+# to.
+ATEN_OP_TO_MODULE_TYPE: dict[torch._ops.OpOverload, type[torch.nn.Module]] = {
+    torch.ops.aten.conv1d.default: torch.nn.Conv1d,
+    torch.ops.aten.conv2d.default: torch.nn.Conv2d,
+    torch.ops.aten.conv3d.default: torch.nn.Conv3d,
+    torch.ops.aten.conv1d.padding: torch.nn.Conv1d,
+    torch.ops.aten.conv2d.padding: torch.nn.Conv2d,
+    torch.ops.aten.conv3d.padding: torch.nn.Conv3d,
+    torch.ops.aten.conv_transpose1d.default: torch.nn.ConvTranspose1d,
+    torch.ops.aten.conv_transpose2d.input: torch.nn.ConvTranspose2d,
+    torch.ops.aten.conv_transpose3d.input: torch.nn.ConvTranspose3d,
+    torch.ops.aten.linear.default: torch.nn.Linear,
+    torch.ops.aten.embedding.default: torch.nn.Embedding,
+}
+
+# Eager-mode counterpart of ``ATEN_OP_TO_MODULE_TYPE``, keyed by the functions
+# ``__torch_function__`` intercepts.
+F_FUNC_TO_MODULE_TYPE: dict[Callable, type[torch.nn.Module]] = {
+    F.conv1d: torch.nn.Conv1d,
+    F.conv2d: torch.nn.Conv2d,
+    F.conv3d: torch.nn.Conv3d,
+    F.conv_transpose1d: torch.nn.ConvTranspose1d,
+    F.conv_transpose2d: torch.nn.ConvTranspose2d,
+    F.conv_transpose3d: torch.nn.ConvTranspose3d,
+    F.linear: torch.nn.Linear,
+    F.embedding: torch.nn.Embedding,
+}
 
 
 class NamedModule(NamedTuple):
@@ -56,6 +87,23 @@ def flatten_tensors_to_list(obj: Any) -> list[torch.Tensor]:
             result.extend(flatten_tensors_to_list(value))
         return result
     return []
+
+
+def normalize_axis(axis: int, ndim: int) -> int:
+    """Resolve a negative axis against a tensor rank.
+
+    A non-negative axis is returned unchanged. The caller must validate the range,
+    since an axis below ``-ndim`` stays negative here.
+
+    Args:
+        axis (int): Axis in standard Python style indexing.
+        ndim (int): Rank of the tensor the axis refers to.
+
+    Returns:
+        int: ``axis + ndim`` when axis is negative, otherwise axis unchanged.
+
+    """
+    return axis + ndim if axis < 0 else axis
 
 
 def get_module_name(model: torch.nn.Module, module: torch.nn.Module) -> str | None:
@@ -264,6 +312,14 @@ def is_float4_dtype(dtype: torch.dtype) -> bool:
     return dtype == torch.float4_e2m1fn_x2
 
 
+def is_tensor_positive(tensor: torch.Tensor) -> bool:
+    """Check if every value in a tensor is greater than zero.
+
+    An empty tensor returns True
+    """
+    return bool(tensor.gt(0).all())
+
+
 def is_float_quant_dtype(dtype: torch.dtype) -> bool:
     """Check if dtype is a floating-point (FP4/FP8) quantization dtype.
 
@@ -319,6 +375,54 @@ def remove_compression_parametrizations(
             num_removed += num_removing
 
     return num_removed
+
+
+def fold_compression_parametrizations(
+    model: torch.nn.Module,
+    parametrization_types: type[torch.nn.Module] | tuple[type[torch.nn.Module], ...],
+) -> int:
+    """Fold parametrized tensors carrying a compression parametrization into plain tensors.
+
+    Every tensor whose parametrization list contains an instance of
+    ``parametrization_types`` is unparametrized, keeping its current
+    parametrized value, computed in eval mode. The whole parametrization list on
+    that tensor is folded, since composed parametrizations cannot be folded
+    individually.
+
+    The value is written into the ``original`` tensor in place (see
+    ``torch.nn.utils.parametrize.remove_parametrizations``), so tensor identity
+    is preserved and tied tensors stay tied.
+
+    Args:
+        model (torch.nn.Module): The model to modify in place.
+        parametrization_types (type[torch.nn.Module] | tuple[type[torch.nn.Module], ...]):
+            Parametrization types that mark a tensor for folding.
+
+    Returns:
+        int: Number of tensors folded.
+    """
+    to_fold = [
+        (module, tensor_name)
+        for module in model.modules()
+        if P.is_parametrized(module)
+        for tensor_name, parametrizations in module.parametrizations.items()
+        if any(isinstance(p, parametrization_types) for p in parametrizations)
+    ]
+
+    folded_originals: set[int] = set()
+    for module, tensor_name in to_fold:
+        parametrizations = module.parametrizations[tensor_name]
+        # Only the parametrizations are moved to eval: they are discarded by the fold, so
+        # their mode needs no restoring and the rest of the model is left untouched.
+        parametrizations.eval()
+        original = parametrizations.original
+        # A tensor tied to one folded earlier shares its ``original``, which already
+        # holds the folded value; re-applying the parametrizations would compress it twice.
+        leave_parametrized = id(original) not in folded_originals
+        folded_originals.add(id(original))
+        P.remove_parametrizations(module, tensor_name, leave_parametrized=leave_parametrized)
+
+    return len(to_fold)
 
 
 def find_parametrization_matching_cls(
@@ -390,12 +494,13 @@ def export_model(
     Args:
         model (torch.nn.Module): The model to export.
         example_inputs (tuple[Any, ...]): Example inputs for tracing.
-        dynamic_shapes: Dynamic shapes specification for torch.export.
+        dynamic_shapes (dict[str, Any] | tuple[Any] | list[Any] | None):
+                        Dynamic shapes specification for torch.export.
                         Can be a dict mapping input names to dynamic dimensions,
                         a tuple/list of dynamic shapes per input, or None for
                         static shapes. Used to specify which dimensions can vary
                         at runtime during model export.
-        export_with_no_grad: Whether to call torch.export.export within a
+        export_with_no_grad (bool): Whether to call torch.export.export within a
                              torch.no_grad() context.
 
     Returns:
@@ -412,7 +517,7 @@ def export_model(
             exported_program = torch.export.export(
                 model, example_inputs, dynamic_shapes=dynamic_shapes
             )
-            if _version_ge(torch, "2.9"):
+            if version_ge(torch, "2.9"):
                 exported_model = exported_program.module(check_guards=False)
             else:
                 exported_model = exported_program.module()
@@ -423,8 +528,27 @@ def export_model(
         for registry, keys in zip(hook_registries, hooks_before, strict=True):
             for key in set(registry) - keys:
                 del registry[key]
+        no_grad_hint = (
+            "  - Try export_with_no_grad=False — the torch.no_grad() context can "
+            "modify tracing behavior for some models.\n"
+            if export_with_no_grad
+            else "  - Try export_with_no_grad=True — exporting with torch.no_grad() "
+            "simplifies the traced graph.\n"
+        )
+        _dynamic_shapes_url = (
+            "https://docs.pytorch.org"
+            "/tutorials/intermediate/torch_export_tutorial.html"
+            "#constraints-dynamic-shapes"
+        )
         raise RuntimeError(
-            f"Failed to trace the model with torch.export.export(), received error: {e}"
+            f"Failed to trace the model with torch.export.export(), received error: "
+            f"{e}\n\n"
+            f"Debugging hints:\n"
+            f"{no_grad_hint}"
+            f"  - If the error mentions shape constraints, try specifying "
+            f"dynamic_shapes. See: {_dynamic_shapes_url}\n"
+            f"  - As a last resort, consider using EAGER execution mode: "
+            f"config.execution_mode = ExecutionMode.EAGER"
         ) from e
 
 
@@ -442,28 +566,123 @@ def _global_module_registration_hooks() -> list[dict]:
     ]
 
 
+def _unwrap_tensors_for_safetensors(
+    named_values: Mapping[str, object],
+) -> tuple[dict[str, torch.Tensor], dict[str, type]]:
+    """Retrieve only the tensors from ``named_values``
+    that can then be serialized by ``safetensors.torch.save_file``.
+
+    Values that are not tensors are dropped since named_values may be a ``state_dict``,
+    which can carry non-tensor extra state. ``SubbyteTensor`` subclasses (e.g.
+    ``Float4Tensor``) are unwrapped to their plain uint8 ``elem`` for storage, and
+    their class is reported back so the reloaded tensor can be re-wrapped.
+    All tensors must be on CPU.
+
+    Args:
+        named_values (Mapping[str, object]): Name to value mapping to serialize.
+            Non-tensor values are ignored.
+
+    Returns:
+        tuple[dict[str, torch.Tensor], dict[str, type]]: The tensors to save, and
+        the ``SubbyteTensor`` subclass for each name that was unwrapped.
+    """
+    from coreai_torch._compression._floatx import SubbyteTensor as _SubbyteTensor  # noqa: PLC0415
+
+    tensors_to_save: dict[str, torch.Tensor] = {}
+    subbyte_classes: dict[str, type] = {}
+
+    for name, value in named_values.items():
+        if not isinstance(value, torch.Tensor):
+            continue
+        if not is_tensor_on_cpu(value):
+            raise ValueError(
+                f"mmap-backed serialization requires CPU tensors but '{name}' is on {value.device}."
+            )
+        if isinstance(value, _SubbyteTensor):
+            subbyte_classes[name] = type(value)
+            tensors_to_save[name] = value.elem.contiguous()
+        else:
+            tensors_to_save[name] = value.contiguous()
+
+    return tensors_to_save, subbyte_classes
+
+
+def _save_and_reload_mmap(
+    named_values: Mapping[str, object],
+    path: str | PathLike[str],
+) -> dict[str, torch.Tensor]:
+    """Write ``named_values`` to a safetensors file at ``path`` and read it back
+    mmap-backed.
+
+    Args:
+        named_values (Mapping[str, object]): Name to value mapping to serialize.
+            Non-tensor values are ignored.
+        path (str | PathLike): Safetensors file to write.
+
+    Returns:
+        dict[str, torch.Tensor]: The reloaded, mmap-backed tensors, with any
+        ``SubbyteTensor`` subclass re-wrapped around its reloaded ``elem``.
+    """
+    from safetensors.torch import load_file, save_file  # noqa: PLC0415
+
+    tensors_to_save, subbyte_classes = _unwrap_tensors_for_safetensors(named_values)
+
+    save_file(tensors_to_save, path)
+    mmap_tensors = load_file(path, device="cpu")
+
+    for name, tensor_cls in subbyte_classes.items():
+        mmap_tensors[name] = tensor_cls(mmap_tensors[name])
+
+    return mmap_tensors
+
+
 def mmap_module_state_dict(module: torch.nn.Module, path: str | PathLike[str]) -> None:
     """Serialize ``module.state_dict()`` to a safetensors file at ``path`` and
     reload it via mmap, replacing the module's parameters/buffers with mmap
     views so the in-RAM tensors can be released.
 
+    Handles ``SubbyteTensor`` subclasses (e.g. ``Float4Tensor``) that safetensors
+    cannot serialize directly by unwrapping to plain uint8 for storage and
+    re-wrapping after reload.
+
     Requires all tensors in ``module.state_dict()`` to be on CPU. Raises
-    ``ValueError`` otherwise — mmap is a CPU-only mechanism
+    ``ValueError`` otherwise.
     """
-    from safetensors.torch import load_file, save_file  # noqa: PLC0415
+    module.load_state_dict(_save_and_reload_mmap(module.state_dict(), path), assign=True)
 
-    state_dict = module.state_dict()
-    for name, tensor in state_dict.items():
+
+def mmap_named_tensors(
+    module: torch.nn.Module,
+    path: str | PathLike[str],
+    names: Iterable[str],
+) -> None:
+    """Serialize the named parameters/buffers of ``module`` to a safetensors file at
+    ``path`` and assign the mmap views back in their place.
+
+    Unlike :func:`mmap_module_state_dict`, this remaps only ``names`` and assigns
+    each tensor back with ``setattr`` rather than through ``load_state_dict``.
+
+    Args:
+        module (nn.Module): Module owning the tensors.
+        path (str | PathLike): Safetensors file to write.
+        names (Iterable[str]): Parameter or buffer names to serialize and remap.
+    """
+    owners: dict[str, tuple[torch.nn.Module, str]] = {}
+    selected: dict[str, torch.Tensor] = {}
+
+    for name in names:
+        parent_module, attr_name = get_parent_module_and_attr_name(module, name)
+        tensor = getattr(parent_module, attr_name)
         if not isinstance(tensor, torch.Tensor):
-            continue
-        if not is_tensor_on_cpu(tensor):
-            raise ValueError(
-                f"mmap_module_state_dict requires CPU tensors; '{name}' is on {tensor.device}."
+            raise TypeError(
+                f"Cannot mmap {name!r}: expected a tensor, got {type(tensor).__name__}."
             )
+        owners[name] = (parent_module, attr_name)
+        selected[name] = tensor
 
-    save_file(
-        {k: v.contiguous() for k, v in state_dict.items() if isinstance(v, torch.Tensor)},
-        path,
-    )
-    mmap_sd = load_file(path, device="cpu")
-    module.load_state_dict(mmap_sd, assign=True)
+    for name, mmap_tensor in _save_and_reload_mmap(selected, path).items():
+        parent_module, attr_name = owners[name]
+        if isinstance(selected[name], torch.nn.Parameter):
+            # Keep the slot a parameter: assigning a plain tensor over one raises.
+            mmap_tensor = torch.nn.Parameter(mmap_tensor, requires_grad=False)
+        setattr(parent_module, attr_name, mmap_tensor)

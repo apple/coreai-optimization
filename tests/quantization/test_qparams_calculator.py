@@ -122,6 +122,42 @@ def test_export_mode():
         ),
         pytest.param(
             QuantizationScheme.SYMMETRIC,
+            torch.int6,
+            [-1.0, 0, 3.0],
+            torch.tensor(6.0 / 63),
+            0,
+            -3.0,
+            id="symmetric_int6",
+        ),
+        pytest.param(
+            QuantizationScheme.ASYMMETRIC,
+            torch.int6,
+            [-1.0, 0, 8.0],
+            torch.tensor(9.0 / 63),
+            -25,
+            -1.0,
+            id="affine_int6",
+        ),
+        pytest.param(
+            QuantizationScheme.SYMMETRIC,
+            torch.uint6,
+            [-3.0, 0, 1.0],
+            torch.tensor(6.0 / 63),
+            32,
+            -3.0,
+            id="symmetric_uint6",
+        ),
+        pytest.param(
+            QuantizationScheme.ASYMMETRIC,
+            torch.uint6,
+            [-1.0, 0, 8.0],
+            torch.tensor(9.0 / 63),
+            7,
+            -1.0,
+            id="affine_uint6",
+        ),
+        pytest.param(
+            QuantizationScheme.SYMMETRIC,
             torch.float8_e4m3fn,
             [-3.0, 0, 3.0],
             torch.tensor(3.0 / 448.0),
@@ -346,6 +382,61 @@ class TestStaticQParamsCalculator:
             expected_minval,
             expected_scale_zp_minval_shape,
         )
+
+
+@pytest.mark.parametrize("qparam_calculator_cls", ["default", "dynamic"])
+def test_int8_e8m0_scale_zero_point_minval(qparam_calculator_cls):
+    """int8 with an e8m0 scale gets a power-of-2 scale and zero offsets for integer fake-quant."""
+    x = torch.tensor([[-3.0, 0.01, 1.01, 3.0]])
+    spec = QuantizationSpec(
+        dtype=torch.int8,
+        qscheme=QuantizationScheme.SYMMETRIC,
+        granularity=PerTensorGranularity(),
+        qparam_calculator_cls=qparam_calculator_cls,
+        scale_dtype=torch.float8_e8m0fnu,
+    )
+    fake_quant = QuantizationComponentFactory.create_fake_quantizer(
+        spec, CompressionTargetTensor.ACTIVATION
+    )
+
+    scale, zero_point, minval = fake_quant.qparams_calculator(x)
+
+    # 2^(floor(log2(3.0)) - E8M0_TARGET_MAX_POW2[int8]) = 2^(1 - 6)
+    torch.testing.assert_close(scale, torch.full((1, 1), 2.0**-5))
+    assert torch.equal(zero_point, torch.zeros((1, 1), dtype=torch.int32))
+    torch.testing.assert_close(minval, torch.full((1, 1), -3.0))
+
+    # 0.01 and 1.01 are not multiples of the scale, so they round to codes 0 and 32.
+    # disable_observer() switches the stateful calculator to its cached qparams.
+    expected = torch.tensor([[-3.0, 0.0, 1.0, 3.0]])
+    torch.testing.assert_close(fake_quant(x), expected)
+    fake_quant.disable_observer()
+    torch.testing.assert_close(fake_quant(x), expected)
+
+
+@pytest.mark.parametrize("qparam_calculator_cls", ["default", "dynamic"])
+def test_int8_e8m0_codes_clamp_to_the_int8_range(qparam_calculator_cls):
+    """A power-of-2 scale can map the block max past 127, so it clamps; -128 is representable."""
+    x = torch.tensor([[-3.99, 3.99]])
+    spec = QuantizationSpec(
+        dtype=torch.int8,
+        qscheme=QuantizationScheme.SYMMETRIC,
+        granularity=PerTensorGranularity(),
+        qparam_calculator_cls=qparam_calculator_cls,
+        scale_dtype=torch.float8_e8m0fnu,
+    )
+    fake_quant = QuantizationComponentFactory.create_fake_quantizer(
+        spec, CompressionTargetTensor.ACTIVATION
+    )
+
+    scale, zero_point, minval = fake_quant.qparams_calculator(x)
+
+    # scale = 2^(floor(log2(3.99)) - 6) = 2^-5; 3.99 / 2^-5 = 127.68
+    torch.testing.assert_close(scale, torch.full((1, 1), 2.0**-5))
+    # +127.68 rounds to 128 and clamps to 127; -127.68 rounds to -128, which int8 holds.
+    codes = fake_quant.quantize(x, scale, zero_point, minval)
+    assert torch.equal(codes, torch.tensor([[-128, 127]], dtype=torch.int8))
+    torch.testing.assert_close(fake_quant(x), torch.tensor([[-128, 127]]) * 2.0**-5)
 
 
 def test_extra_repr():

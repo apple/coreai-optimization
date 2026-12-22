@@ -204,7 +204,7 @@ _LABEL_KWARGS = {"name": "query", "index": 0, "scale": 0.5, "flag": True, "tag":
             {
                 "conv.conv2d_quantize_input",
                 "relu_quantize_output_0",
-                "conv2.conv2d_quantize_input",
+                "clone_quantize_output_0",
                 "conv2.conv2d_quantize_output_0",
             },
             id="aten_op_kwargs",
@@ -233,8 +233,8 @@ def test_op_kwargs_survive_prepare_in_both_modes(
 ):
     stripped = []
     if legacy_torchao:
-        version_ge = graph_quantizer_module._version_ge
-        strip = graph_quantizer_module._strip_non_aten_metadata_kwargs
+        version_ge = graph_quantizer_module.version_ge
+        strip = graph_quantizer_module.strip_non_aten_metadata_kwargs
 
         def record_strip(graph):
             saved = strip(graph)
@@ -243,10 +243,10 @@ def test_op_kwargs_survive_prepare_in_both_modes(
 
         monkeypatch.setattr(
             graph_quantizer_module,
-            "_version_ge",
+            "version_ge",
             lambda module, version: module is not torchao and version_ge(module, version),
         )
-        monkeypatch.setattr(graph_quantizer_module, "_strip_non_aten_metadata_kwargs", record_strip)
+        monkeypatch.setattr(graph_quantizer_module, "strip_non_aten_metadata_kwargs", record_strip)
 
     torch.manual_seed(0)
     batches = [random_inputs(shape) for _ in range(4)]

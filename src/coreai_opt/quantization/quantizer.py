@@ -6,10 +6,12 @@
 from __future__ import annotations
 
 import warnings
+from collections.abc import Callable, Mapping
 from contextlib import contextmanager
 from os import PathLike
 from typing import Any
 
+import torch
 import torch.nn as nn
 from torch import fx
 from torchao.quantization.pt2e import (
@@ -23,18 +25,26 @@ from coreai_opt._utils.config_utils import ConfigLevel as _ConfigLevel
 from coreai_opt._utils.export_utils import (
     validate_mmap_backend_and_device as _validate_mmap_backend_and_device,
 )
-from coreai_opt._utils.torch_utils import get_module_name
+from coreai_opt._utils.torch_utils import get_module_name as _get_module_name
 from coreai_opt.common import ExportBackend
 from coreai_opt.quantization._eager import EagerQuantizer as _EagerQuantizer
+from coreai_opt.quantization._export_utils import (
+    has_activation_export_handler as _has_activation_export_handler,
+)
 from coreai_opt.quantization._graph import GraphQuantizer as _GraphQuantizer
+from coreai_opt.quantization._prepare_checks import run_prepare_checks as _run_prepare_checks
 from coreai_opt.quantization.base_quantizer import _BaseQuantizer
 from coreai_opt.quantization.config.quantization_config import (
     ExecutionMode,
+    InvalidExecutionModeError,
     QATSchedule,
     QuantizerConfig,
 )
 from coreai_opt.quantization.spec.fake_quantize import FakeQuantizeImplBase
-from coreai_opt.quantization.spec.qparams_calculator import StatelessQParamsCalculatorBase
+
+# Quantization dtypes that only the Torch backend supports for now. This is a deny-list: a new dtype
+# that CoreAI/CoreML cannot store must be added here, or replace it with an allow-list.
+_TORCH_ONLY_DTYPES = frozenset({torch.int6, torch.uint6})
 
 
 class Quantizer(_BaseQuantizer):
@@ -137,6 +147,8 @@ class Quantizer(_BaseQuantizer):
         >>> quantized_model = quantizer.finalize()
     """
 
+    _config: QuantizerConfig  # __init__ replaces None with QuantizerConfig()
+
     def __init__(
         self,
         model: nn.Module,
@@ -154,7 +166,7 @@ class Quantizer(_BaseQuantizer):
         elif execution_mode == ExecutionMode.EAGER:
             self._quantizer = _EagerQuantizer(model, config)
         else:
-            raise ValueError(f"Unsupported execution mode: {execution_mode}")
+            raise InvalidExecutionModeError(execution_mode)
 
         super().__init__(model, config)
 
@@ -286,7 +298,7 @@ class Quantizer(_BaseQuantizer):
             self._quantizer._model.apply(fn)
             return
 
-        prefix = get_module_name(self._quantizer._model, module)
+        prefix = _get_module_name(self._quantizer._model, module)
         if prefix is None:
             raise ValueError(f"Module {module} is not a submodule of the prepared model.")
 
@@ -316,6 +328,8 @@ class Quantizer(_BaseQuantizer):
         example_inputs: tuple[Any, ...],
         dynamic_shapes: dict[str, Any] | tuple[Any] | list[Any] | None = None,
         export_with_no_grad: bool = True,
+        *,
+        state_dict: Mapping[str, torch.Tensor] | None = None,
         _pattern_aware: bool = False,
     ) -> nn.Module | fx.GraphModule:
         """
@@ -338,17 +352,30 @@ class Quantizer(_BaseQuantizer):
           good accuracy.
 
         Args:
-            example_inputs: Tuple of example inputs for model tracing. When
-                activation quantization is in use, these should be
-                representative of the data the model would typically see.
+            example_inputs: Tuple of example inputs for model tracing. With
+                activation quantization, they also initialize the activation
+                ranges. The first batch observed after ``prepare()`` (e.g. in
+                ``calibration_mode()`` or ``training_mode()``) replaces them,
+                unless ``state_dict`` restores observed ranges.
             dynamic_shapes: Dynamic shapes specification (graph mode only).
                 Ignored in EAGER mode.
             export_with_no_grad: Whether to export with no_grad (graph mode
                 only). Ignored in EAGER mode.
+            state_dict: Optional state dict of a model previously prepared with the
+                same config (and, in graph mode, the same example inputs, dynamic
+                shapes and torch version), e.g. after calibration or QAT. When
+                provided, its quantization state is loaded after preparing, and fake
+                quantization and observers are left as a regular ``prepare`` leaves them.
 
         Returns:
             The prepared model with fake quantization modules inserted, ready for
             calibration or training. This is a data-free PTQ compressed model.
+
+        Raises:
+            RuntimeError: If the model has already been prepared.
+            RuntimeError: If ``state_dict`` does not match the prepared model.
+            Exception: Whatever a registered post-prepare check raises to reject the prepared
+                model. In eager mode the model has then already been modified in place.
 
         Note:
             In graph mode, the returned ``fx.GraphModule`` supports calling
@@ -375,13 +402,19 @@ class Quantizer(_BaseQuantizer):
                     UserWarning,
                     stacklevel=2,
                 )
-            prepared_model = self._quantizer.prepare(example_inputs, _pattern_aware=_pattern_aware)
+            prepared_model = self._quantizer.prepare(
+                example_inputs, state_dict=state_dict, _pattern_aware=_pattern_aware
+            )
         else:
             prepared_model = self._quantizer.prepare(
                 example_inputs,
                 dynamic_shapes=dynamic_shapes,
                 export_with_no_grad=export_with_no_grad,
+                state_dict=state_dict,
             )
+
+        # Reject a prepared model that breaks a requirement no single fake-quant can check.
+        _run_prepare_checks(prepared_model, self._config)
 
         self._module_to_fqs = self._get_fake_quantize_modules()
         self._build_fq_to_schedule()
@@ -394,16 +427,11 @@ class Quantizer(_BaseQuantizer):
         backend: ExportBackend,
         mmap_dir: str | PathLike[str] | None,
     ) -> None:
-        """Validate that ``mmap_dir`` is compatible with the current execution mode,
-        target backend, and model device. No-op when ``mmap_dir is None``.
+        """Validate that ``mmap_dir`` is compatible with the target backend and model
+        device. No-op when ``mmap_dir is None``.
         """
         if mmap_dir is None:
             return
-        if self._execution_mode != ExecutionMode.EAGER:
-            raise ValueError(
-                "mmap_dir is only supported in eager execution mode, "
-                f"got execution_mode={self._execution_mode}."
-            )
         model_to_check = model if model is not None else self._model
         _validate_mmap_backend_and_device(model_to_check, backend, mmap_dir)
 
@@ -414,23 +442,92 @@ class Quantizer(_BaseQuantizer):
     ) -> None:
         """Reject CoreAI/CoreML export when any qparams calculator is a
         ``StatelessQParamsCalculatorBase`` (e.g. dynamic quantization).
+
+        An activation export handler registered for the module's granularity lifts
+        the restriction: a ``GraphActivationExportHandler`` in graph mode, an
+        ``EagerActivationExportHandler`` in eager mode.
+
         """
-        if backend == ExportBackend._TORCH:
-            return
-        model_to_check = model if model is not None else self._model
-        stateless_fq_names = [
-            name
-            for name, mod in model_to_check.named_modules()
-            if isinstance(mod, FakeQuantizeImplBase)
-            and isinstance(mod.qparams_calculator, StatelessQParamsCalculatorBase)
-        ]
+        stateless_fq_names = self._fake_quant_names_without_export_handler(
+            model, backend, lambda mod: mod.is_stateless
+        )
         if stateless_fq_names:
             raise NotImplementedError(
                 f"backend={backend} does not yet support qparams calculators that "
                 f"recompute every forward (e.g. dynamic quantization). "
                 f"Affected FakeQuantize modules: {stateless_fq_names}. Use "
-                f"backend=ExportBackend._TORCH for torch-only inference."
+                f"backend=ExportBackend.Torch for torch-only inference."
             )
+
+    def _validate_export_supported_dtypes(
+        self,
+        model: nn.Module | fx.GraphModule | None,
+        backend: ExportBackend,
+    ) -> None:
+        """Reject CoreAI/CoreML export of dtypes that only the Torch backend supports."""
+        if backend == ExportBackend.Torch:
+            return
+        model_to_check = model if model is not None else self._model
+        torch_only_fq_dtypes = {
+            name: mod.dtype
+            for name, mod in model_to_check.named_modules()
+            if isinstance(mod, FakeQuantizeImplBase) and mod.dtype in _TORCH_ONLY_DTYPES
+        }
+        if torch_only_fq_dtypes:
+            msg = (
+                f"backend={backend} does not yet support the dtypes of these FakeQuantize "
+                f"modules: {torch_only_fq_dtypes}. Use backend=ExportBackend.Torch for "
+                f"torch-only inference."
+            )
+            raise NotImplementedError(msg)
+
+    def _validate_no_integer_e8m0_scales(
+        self,
+        model: nn.Module | fx.GraphModule | None,
+        backend: ExportBackend,
+    ) -> None:
+        """Reject CoreAI/CoreML export of integer quantization with e8m0 scales.
+
+        The built-in integer export ops cannot take an e8m0 scale; a registered
+        activation export handler lifts the restriction.
+        """
+        e8m0_int_fq_names = self._fake_quant_names_without_export_handler(
+            model,
+            backend,
+            lambda mod: (
+                not mod.dtype.is_floating_point
+                and mod.qparams_calculator.scale_dtype == torch.float8_e8m0fnu
+            ),
+        )
+        if e8m0_int_fq_names:
+            msg = (
+                f"backend={backend} does not support integer quantization with "
+                f"scale_dtype={torch.float8_e8m0fnu}. Affected FakeQuantize modules: "
+                f"{e8m0_int_fq_names}. Use backend=ExportBackend.Torch for torch-only "
+                f"inference."
+            )
+            raise NotImplementedError(msg)
+
+    def _fake_quant_names_without_export_handler(
+        self,
+        model: nn.Module | fx.GraphModule | None,
+        backend: ExportBackend,
+        predicate: Callable[[FakeQuantizeImplBase], bool],
+    ) -> list[str]:
+        """Return FakeQuantize modules matching ``predicate`` with no activation export handler.
+
+        Always empty for ``ExportBackend.Torch``.
+        """
+        if backend == ExportBackend.Torch:
+            return []
+        model_to_check = model if model is not None else self._model
+        return [
+            name
+            for name, mod in model_to_check.named_modules()
+            if isinstance(mod, FakeQuantizeImplBase)
+            and predicate(mod)
+            and not _has_activation_export_handler(mod, backend, self._execution_mode)
+        ]
 
     def finalize(
         self,
@@ -442,8 +539,6 @@ class Quantizer(_BaseQuantizer):
         """Convert quantized model to backend-specific representations.
 
         Converts fake quantization modules into backend-specific quantization ops.
-        Only call ``finalize`` when exporting to a target backend. For torch-based evaluation, use
-        the model returned by ``prepare()`` directly rather than calling ``finalize``.
 
         Backend-specific processing:
 
@@ -451,22 +546,30 @@ class Quantizer(_BaseQuantizer):
           with Core AI specific PyTorch custom ops.
         - CoreML: Prepares for CoreML export by registering compression metadata
           as buffers and removes fake quantization modules.
+        - Torch: Prepares for fast torch inference (e.g. running evals) by folding
+          weight fake quantization into dense weights. Activation fake quantization
+          is kept.
 
         Args:
             model: Optional model to finalize. If None, uses the internal
                 prepared model.
             backend: Target export backend for the quantized model. Supports
-                CoreAI (default), CoreML, and _TORCH backends.
+                CoreAI (default), CoreML, and Torch backends.
             mmap_dir (str | None): If provided, serialize finalized quantized
                 weights to safetensors files under this directory and re-load
-                them via mmap. Only supported in eager execution mode with the
-                CoreAI backend; raises ``ValueError`` otherwise. The files in
-                ``mmap_dir`` must remain in place for the lifetime of the
-                returned model; removing them invalidates the mmap-backed
-                weights.
+                them via mmap, one file per weight. Supported in both execution
+                modes, with the CoreAI backend only and raises ``ValueError``
+                for other backends. The files must remain in place for
+                the lifetime of the returned model; removing them invalidates
+                the mmap-backed weights.
 
         Returns:
             The finalized quantized model ready for deployment on the target backend.
+
+        Raises:
+            NotImplementedError: If ``backend`` is CoreAI or CoreML and a quantization
+                spec uses ``torch.int6`` or ``torch.uint6``, which are only supported for
+                ``ExportBackend.Torch``.
 
         Note:
             In graph mode, the returned ``fx.GraphModule`` supports calling
@@ -481,6 +584,8 @@ class Quantizer(_BaseQuantizer):
         """
         self._validate_mmap_dir_constraints(model, backend, mmap_dir)
         self._validate_no_persistent_observer_calculators(model, backend)
+        self._validate_export_supported_dtypes(model, backend)
+        self._validate_no_integer_e8m0_scales(model, backend)
         return self._quantizer.finalize(model, backend, mmap_dir=mmap_dir)
 
     @contextmanager
@@ -489,9 +594,11 @@ class Quantizer(_BaseQuantizer):
         Context manager for calibration-based post-training quantization.
 
         When entering this context, observers are enabled to collect statistics
-        from calibration data, and fake quantization is disabled to get accurate
-        statistics. When exiting, observers are disabled and fake quantization
-        is re-enabled for evaluation.
+        from calibration data. Weight fake quantization stays enabled, while
+        activation fake quantization is disabled so that activation observers
+        see the effect of quantized weights when computing activation ranges.
+        When exiting, observers are disabled and fake quantization is
+        re-enabled on both weights and activations for evaluation.
 
         **When to use:**
 

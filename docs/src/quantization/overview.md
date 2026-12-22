@@ -23,7 +23,7 @@ prepared_model = quantizer.prepare(example_inputs)
 val_metric = validate(prepared_model, val_dataset)
 ```
 
-When the accuracy is acceptable, call `finalize()` for the target backend, then convert.
+When the accuracy is acceptable, call `finalize()` for the target backend, then convert. To evaluate the compressed model in PyTorch, finalize a checkpointed copy for `ExportBackend.Torch`; see [Running PyTorch evaluations with compressed models](../introduction/torch_backend.md) and [Checkpoints and workflows](../introduction/checkpoints.md).
 
 Core AI (`.aimodel`):
 
@@ -71,7 +71,7 @@ mlmodel.save("model.mlpackage")
 The workflow has three stages:
 
 - **Configure.** `QuantizerConfig` specifies the quantization scheme; the `presets` namespace provides ready-made recipes (e.g. `presets.w8()` for INT8 symmetric per-channel weights). See [Quantization Config](config.md) to customize the spec or apply different settings to different layers.
-- **Prepare.** `prepare()` compresses the weights according to the config and inserts fake-quantize ops. The prepared model runs like the final compressed model — its forward pass reflects the compression — so you can evaluate accuracy on it, and iterate by changing the config. For weight-only quantization this is the only step needed before export, unless you want to push accuracy further with training (see the [QAT section](#weight-and-or-activation-quantization-qat-quantization-aware-training) below).
+- **Prepare.** `prepare()` compresses the weights according to the config and inserts fake-quantize ops. The prepared model runs like the final compressed model — its forward pass reflects the compression — so you can evaluate accuracy on it, and iterate by changing the config. For weight-only quantization this is the only step needed before export, unless you want to push accuracy further with training (see the [QAT section](#weight-andor-activation-quantization-qat-quantization-aware-training) below).
 - **Finalize and export.** `finalize(backend=...)` freezes the quantization parameters and replaces the fake-quantize ops with the chosen backend's compression ops or metadata. The finalized model is meant primarily for export and stays numerically close to the model just before `finalize()`. Export to Core AI with [`coreai-torch`](../introduction/integration_coreai.md) (the [`cast_to_16_bit_precision`](../utils/casting.md) step is recommended), or to Core ML with `coremltools`.
 
 ## Weight + Activation Quantization (Calibration-Based PTQ)
@@ -80,16 +80,11 @@ When quantizing both weights and activations, the quantizer needs to observe act
 ranges on representative data so that it can compute quantization parameters (scale, etc.) accurately.
 This is done via `calibration_mode()`.
 
-**Note**: Unlike weight-only quantization, the `example_inputs` used to prepare the quantized model with activation quantization enabled should be representative of the data the model would typically see. This is because `example_inputs` provides a starting point for the activation quantization parameters.
-
-Further calibration is still required; however, using even a single representative data sample as the example input can reduce the number of calibration samples needed later.
-
 ```python
 from coreai_opt.quantization import Quantizer, QuantizerConfig
 import torch
 
 model = MyModel().eval()
-# Use a representative data sample when activation quantization is enabled.
 example_inputs = (...,)
 
 # Default config: symmetric INT8 weights (per-channel)
@@ -107,13 +102,14 @@ with quantizer.calibration_mode():
 val_metric = validate(prepared_model, val_dataset)
 ```
 
-Right after `prepare()`, the activation scales come only from `example_inputs`, so accuracy is usually poor at this point. `calibration_mode()` addresses this.
+Right after `prepare()`, the activation scales come only from `example_inputs`, so accuracy is usually poor at this point. `calibration_mode()` addresses this: for each activation quantizer, the first calibration batch that reaches it replaces the scale derived from `example_inputs`.
 This is what the context manager handles:
 
 - Inside the context:
-  - fake-quantization is turned **off**: forward pass gives the same output as the unquantized model. Hence without distorting the outputs, the quantization params can be computed.
-  - range observers are turned **on**: this means that each forward pass updates the observed activation ranges, and hence the activation quantization scales.
-- After exiting the context manager, observers are turned back off and fake-quantization back on, leaving the model ready for evaluation.
+  - activation fake-quantization is turned **off**: activation observers see undistorted activation values, so the observed ranges (and resulting scales) reflect the true distribution rather than already-quantized values.
+  - weight fake-quantization stays **on**: activations flowing into each observer are produced with quantized weights upstream, matching what the deployed model will actually see.
+  - range observers are turned **on**: each forward pass updates the observed activation ranges, and hence the activation quantization scales.
+- After exiting the context manager, observers are turned back off and activation fake-quantization back on, leaving the model ready for evaluation.
 
 A small amount of representative data is typically enough.
 
@@ -132,7 +128,7 @@ from coreai_opt.quantization import Quantizer, QuantizerConfig
 import torch
 
 model = MyModel().eval()
-example_inputs = (...,)  # representative data sample
+example_inputs = (...,)
 
 config = QuantizerConfig()
 quantizer = Quantizer(model, config)
@@ -162,6 +158,8 @@ Broadly speaking, the following dtypes can be used for quantization:
 - For activations: INT8/UINT8, FP8_E4M3
 
 A few other dtypes (e.g. FP8_E5M2) may also be available to experiment with; however, they may have limited support on the Core AI runtime.
+
+INT6 and UINT6 are only supported for the Torch backend for now, for both weights and activations: the model runs as a torch model after `finalize(backend=ExportBackend.Torch)`, and `finalize` raises `NotImplementedError` for Core AI and Core ML.
 
 ## Two Execution Modes: graph and eager
 
@@ -202,8 +200,8 @@ The two modes are expected to produce very similar models for weight-only quanti
 
 A few scenarios where `eager` mode may need to be used instead of `graph`:
 
-- If you run into any errors during the `prepare` call which, under the hood, invokes the `torch.export.export` and `torchao`'s `prepare_qat_pt2e`/`convert_pt2e` APIs.
-- When `torch.nn.Module` needs to be provided as an input, instead of `ExportedProgram` to the conversion API of [coreai-torch](https://github.com/apple/coreai-torch). This happens when the `coreai-torch` conversion needs to "externalize" certain sub-modules to map them to _composite ops_ for better runtime performance.
+- If you run into any errors during the `prepare` call which, under the hood, invokes the `torch.export.export` and `torchao`'s `prepare_qat_pt2e`/`convert_pt2e` APIs. See [Graph Mode Troubleshooting](../debugging/graph_mode_troubleshooting.md) for common export errors and workarounds before falling back to eager mode.
+- When `torch.nn.Module` needs to be provided as an input, instead of `ExportedProgram` to the conversion API of [coreai-torch](https://github.com/apple/coreai-torch). Note that models whose submodules must be "externalized" to map them to _composite ops_ for better runtime performance can still be quantized in graph mode. See [Quantization with Composite Ops](composite_op_quantization.md).
 
 #### Weights and activations quantization
 

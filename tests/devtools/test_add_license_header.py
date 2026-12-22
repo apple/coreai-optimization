@@ -13,7 +13,9 @@ from pathlib import Path
 import pytest
 from _test_helpers import load_script
 
-_EXTERNAL_ROOT = Path(__file__).resolve().parents[2]
+from scripts._utils import find_repo_root
+
+_EXTERNAL_ROOT = find_repo_root(Path(__file__))
 _SCRIPT = _EXTERNAL_ROOT / "scripts" / "pre_commit" / "add_license_header.py"
 _TEMPLATE = _EXTERNAL_ROOT / "configs" / "BSD-3-LICENSE-HEADER-TEMPLATE"
 
@@ -72,7 +74,13 @@ def _git(repo: Path, *args: str, year: int | None = None) -> None:
         stamp = f"{year}-06-15T12:00:00"
         env["GIT_AUTHOR_DATE"] = stamp
         env["GIT_COMMITTER_DATE"] = stamp
-    subprocess.run(["git", *args], cwd=repo, env=env, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-c", "commit.gpgsign=false", *args],
+        cwd=repo,
+        env=env,
+        check=True,
+        capture_output=True,
+    )
 
 
 # --- normalize -------------------------------------------------------------

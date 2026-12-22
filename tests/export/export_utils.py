@@ -5,6 +5,9 @@
 
 """Utilities for converting and verifying PyTorch models for export testing."""
 
+# Defers evaluating the `ct.*` annotations, since `ct` is None when coremltools is missing.
+from __future__ import annotations
+
 import asyncio
 import platform
 import sys
@@ -16,43 +19,38 @@ from pathlib import Path
 from typing import Any
 
 import coreai_torch
-import coremltools as ct
 import pytest
 import torch
 from coreai.authoring import AIProgram
 from coreai.runtime import NDArray
-from coremltools import ComputeUnit
 
 from coreai_opt import CoreMLExportError, ExportBackend
+from coreai_opt.quantization import Quantizer, QuantizerConfig
+from tests.config.env import get_compute_unit_kind
 from tests.test_utils.general import verify_snr_psnr as _verify_snr_psnr
+from tests.test_utils.markers import COREMLTOOLS_AVAILABLE, COREMLTOOLS_SKIP_REASON
+
+try:
+    import coremltools as ct
+except ImportError:  # coremltools is optional (the `coreml` extra).
+    ct = None
 
 if platform.system() == "Darwin":
     from coreai.runtime import ComputeUnitKind, SpecializationOptions
 
-# Substring of the dtype guard message raised by the CoreML export validation. Shared so
-# test files asserting the rejection don't drift from one another.
-COREML_DTYPE_REJECTION_MATCH = "CoreML export does not support"
-
-# Compute unit selection driven by the --compute-unit-kind pytest option (see
-# tests/conftest.py). Default is "interpreter" so a plain `pytest` run uses the
-# bundled runtime.
-_COMPUTE_UNIT_KIND: str = "interpreter"
+# Substring of the guard message raised by CoreML export validation (dtype or
+# granularity/config rejection). Shared so test files asserting the rejection
+# don't drift from one another.
+COREML_REJECTION_MATCH = "CoreML export does not support"
 
 
-def set_test_compute_unit_kind(name: str) -> None:
-    """Set the compute unit used by ``MLIRConverter`` inference.
-
-    Called from tests/conftest.py::pytest_configure based on --compute-unit-kind.
-
-    Args:
-        name (str): One of "interpreter", "cpu", "gpu", or "neural_engine".
-    """
-    global _COMPUTE_UNIT_KIND
-    _COMPUTE_UNIT_KIND = name
-
-
-def _get_test_specialization_options() -> "SpecializationOptions | None":
+def _get_test_specialization_options() -> SpecializationOptions | None:
     """Translate the configured compute unit into ``SpecializationOptions`` (or None).
+
+    The compute unit comes from the ``--compute-unit-kind`` pytest option (see
+    ``tests/config/plugin.py``) and defaults to ``interpreter``, so a plain
+    ``pytest`` run uses the bundled runtime. Reading it here at call time, rather
+    than capturing it at import time, keeps this module off the startup path.
 
     On non-macOS platforms only ``interpreter`` is supported — the runtime does
     not expose ``SpecializationOptions`` outside Darwin.
@@ -63,41 +61,54 @@ def _get_test_specialization_options() -> "SpecializationOptions | None":
 
     Raises:
         RuntimeError: If a real compute unit is requested off macOS.
-        ValueError: If the configured compute unit kind is unknown.
+        ValueError: If a declared compute unit kind has no mapping here.
     """
-    if _COMPUTE_UNIT_KIND == "interpreter":
+    compute_unit_kind = get_compute_unit_kind()
+    if compute_unit_kind == "interpreter":
         return None
     if platform.system() != "Darwin":
         msg = (
-            f"--compute-unit-kind={_COMPUTE_UNIT_KIND} is only supported on macOS; "
+            f"--compute-unit-kind={compute_unit_kind} is only supported on macOS; "
             "use --compute-unit-kind=interpreter on this platform."
         )
         raise RuntimeError(msg)
-    if _COMPUTE_UNIT_KIND == "cpu":
+    if compute_unit_kind == "cpu":
         return SpecializationOptions.cpu_only()
-    if _COMPUTE_UNIT_KIND == "gpu":
+    if compute_unit_kind == "gpu":
         return SpecializationOptions.from_preferred_compute_unit_kind(
             compute_unit_kind=ComputeUnitKind.gpu(),
         )
-    if _COMPUTE_UNIT_KIND == "neural_engine":
+    if compute_unit_kind == "neural_engine":
         return SpecializationOptions.from_preferred_compute_unit_kind(
             compute_unit_kind=ComputeUnitKind.neural_engine(),
         )
-    msg = f"Unknown compute unit kind: {_COMPUTE_UNIT_KIND!r}"
+    # get_compute_unit_kind() already rejects anything outside COMPUTE_UNIT_KINDS,
+    # so this only fires when a kind is added there without a mapping above.
+    msg = f"Compute unit kind {compute_unit_kind!r} has no SpecializationOptions mapping"
     raise ValueError(msg)
 
 
-def assert_coreml_finalize_rejects_unsupported_dtype(finalizer: Any) -> None:
-    """Assert ``finalizer.finalize(backend=CoreML)`` rejects an unsupported dtype.
+def _ndarray_to_torch(array: NDArray) -> torch.Tensor:
+    """Convert a coreai NDArray to a torch tensor via its public numpy() view."""
+    np_array = array.numpy()
+    if np_array.dtype.name == "bfloat16":
+        # torch.from_numpy rejects ml_dtypes.bfloat16; reinterpret the raw bits.
+        return torch.from_numpy(np_array.view("uint16")).view(torch.bfloat16)
+    return torch.from_numpy(np_array)
+
+
+def assert_coreml_finalize_rejects(finalizer: Any) -> None:
+    """Assert ``finalizer.finalize(backend=CoreML)`` rejects an unsupported config.
 
     CoreML does not support FP4, FP8, INT2, or UINT2 quantization or
-    palettization dtypes, so finalize must raise a ``CoreMLExportError`` rather
-    than emit an invalid model.
+    palettization dtypes, nor per-channel/per-block activation quantization
+    granularity, so finalize must raise a ``CoreMLExportError`` rather than
+    emit an invalid model.
 
     Args:
         finalizer (Any): A prepared ``Quantizer`` or ``KMeansPalettizer``.
     """
-    with pytest.raises(CoreMLExportError, match=COREML_DTYPE_REJECTION_MATCH):
+    with pytest.raises(CoreMLExportError, match=COREML_REJECTION_MATCH):
         finalizer.finalize(backend=ExportBackend.CoreML)
 
 
@@ -339,12 +350,14 @@ class MILConverter(ModelConverter):
         self,
         traced_model: torch.jit.ScriptModule,
         input_data: torch.Tensor,
-        compute_unit: ComputeUnit = ComputeUnit.CPU_ONLY,
+        compute_unit: ct.ComputeUnit | None = None,
         pass_pipeline: ct.PassPipeline | None = None,
-        minimum_deployment_target: ct.target = ct.target.iOS18,
+        minimum_deployment_target: ct.target | None = None,
         **kwargs: Any,
     ) -> ct.models.MLModel:
         _ = kwargs
+        compute_unit = compute_unit or ct.ComputeUnit.CPU_ONLY
+        minimum_deployment_target = minimum_deployment_target or ct.target.iOS18
         try:
             coreml_model = ct.convert(
                 traced_model,
@@ -434,10 +447,14 @@ class MLIRConverter(ModelConverter):
         self,
         traced_model: torch.export.ExportedProgram,
         input_data: torch.Tensor,
+        externalized_model: torch.nn.Module | None = None,
         **kwargs: Any,
     ) -> AIProgram:
         _, _ = input_data, kwargs
-        coreai_program = self._lower_to_coreai(traced_model)
+        coreai_program = self._lower_to_coreai(
+            traced_model,
+            externalized_model=externalized_model,
+        )
         assert type(coreai_program) is AIProgram
 
         return coreai_program
@@ -457,9 +474,9 @@ class MLIRConverter(ModelConverter):
         """Async implementation of MLIR inference."""
         with tempfile.TemporaryDirectory(
             prefix="mlir_converter_inference",
-            suffix=".aimodel",
         ) as tmpdir:
-            asset = converted_model.save_asset(Path(tmpdir))
+            asset_path = Path(tmpdir) / "asset.aimodel"
+            asset = converted_model.save_asset(asset_path)
             async with asset.executable(
                 specialization_options=_get_test_specialization_options(),
             ) as ai_model:
@@ -475,12 +492,7 @@ class MLIRConverter(ModelConverter):
                     inputs={input_name: NDArray(input_data.cpu())},
                 )
 
-                # TODO: replace with coreai's public NDArray torch() conversion
-                # once that API is available.
-                return tuple(
-                    torch.from_dlpack(v._tensor.to_dlpack())  # noqa: SLF001
-                    for v in coreai_outputs.values()
-                )
+                return tuple(_ndarray_to_torch(v) for v in coreai_outputs.values())
 
     def _get_op_counts(
         self,
@@ -524,15 +536,32 @@ class MLIRConverter(ModelConverter):
     @staticmethod
     def _lower_to_coreai(
         exported_program: torch.export.ExportedProgram,
+        externalized_model: torch.nn.Module | None = None,
     ) -> AIProgram:
-        """Lower exported program to Core AI."""
+        """Lower exported program to Core AI.
+
+        Args:
+            exported_program: The exported program to lower.
+            externalized_model: Optional ``torch.nn.Module`` that was marked in
+                place by ``coreai_torch._patch_model_for_externalization``.
+        """
         converter = coreai_torch.TorchConverter()
-        converter.add_exported_program(exported_program)
+        externalized_exported_programs = (
+            coreai_torch._subexport_and_restore(externalized_model, exported_program)
+            if externalized_model is not None
+            else None
+        )
+        converter.add_exported_program(
+            exported_program,
+            _externalized_exported_programs=externalized_exported_programs,
+        )
         return converter.to_coreai()
 
 
 def create_converter(backend: ExportBackend) -> ModelConverter:
     """Create the appropriate converter for the backend."""
+    if backend is ExportBackend.CoreML and not COREMLTOOLS_AVAILABLE:
+        pytest.skip(COREMLTOOLS_SKIP_REASON)
     converter_map: dict[ExportBackend, type[ModelConverter]] = {
         ExportBackend.CoreML: MILConverter,
         ExportBackend.CoreAI: MLIRConverter,
@@ -552,6 +581,7 @@ def convert_and_verify(
     expected_ops: Mapping[str, int],
     export_backend: ExportBackend,
     prepared_model_output: torch.Tensor | tuple[torch.Tensor, ...],
+    externalized_model: torch.nn.Module | None = None,
     snr_thresh: float = 20.0,
     psnr_thresh: float = 22.0,
     skip_finalized_model_verify: bool = False,
@@ -566,6 +596,9 @@ def convert_and_verify(
         export_backend: Target inference stack (CoreML or CoreAI)
         prepared_model_output: Pre-computed reference output from the prepared
             PyTorch model (single tensor or tuple).
+        externalized_model: Optional ``torch.nn.Module`` that was patched in place by
+            ``coreai_torch._patch_model_for_externalization``. Only supported by the
+            CoreAI backend.
         snr_thresh: Minimum acceptable SNR value
         psnr_thresh: Minimum acceptable PSNR value
         skip_finalized_model_verify: If True, skip forward pass verification on
@@ -576,8 +609,19 @@ def convert_and_verify(
     Returns:
         The converted model in the specified format
 
+    Raises:
+        ValueError: If externalized_model is given for a non-CoreAI backend.
+
     """
     converter = create_converter(export_backend)
+
+    if externalized_model is not None:
+        if export_backend is not ExportBackend.CoreAI:
+            msg = (
+                f"externalized_model is only supported by the CoreAI backend, got {export_backend}"
+            )
+            raise ValueError(msg)
+        converter_kwargs["externalized_model"] = externalized_model
 
     # Run finalized model forward pass BEFORE tracing. torch.export.export()
     # (called in trace) may mutate the model (e.g., strip parametrizations on
@@ -605,3 +649,95 @@ def convert_and_verify(
     )
 
     return converted_model
+
+
+def coreai_export_size_bytes(
+    finalized_model: torch.nn.Module,
+    input_data: torch.Tensor,
+) -> int:
+    """Export a finalized model to a Core AI asset and return its weight payload size.
+
+    Args:
+        finalized_model: A model finalized to the Core AI backend.
+        input_data: Example input used to trace the model.
+
+    Returns:
+        int: Size in bytes of the serialized program.
+    """
+    converter = create_converter(ExportBackend.CoreAI)
+    traced_model = converter.trace(finalized_model, input_data, expected_ops={})
+    program = converter.convert(traced_model, input_data)
+    with tempfile.TemporaryDirectory(suffix=".aimodel") as tmpdir:
+        program.save_asset(Path(tmpdir))
+        payload_files = list(Path(tmpdir).rglob("*.mlirb"))
+        assert len(payload_files) == 1, (
+            f"Expected exactly one serialized program in the exported bundle, found {payload_files}"
+        )
+        return payload_files[0].stat().st_size
+
+
+def run_quantization_export_test(
+    model: torch.nn.Module,
+    input_data: torch.Tensor,
+    config: QuantizerConfig,
+    expected_ops: Mapping[str, int],
+    export_backend: ExportBackend,
+    model_dtype: torch.dtype | None = None,
+    calibrate: bool = False,
+    externalized_model: torch.nn.Module | None = None,
+    snr_thresh: float = 20.0,
+    psnr_thresh: float = 22.0,
+    mmap_dir: str | None = None,
+) -> None:
+    """Quantize, finalize, export and verify a model against its prepared forward.
+
+    The whole export test workflow, in the order it has to run: the prepared
+    forward happens before finalize, because finalize is what replaces the
+    fake-quantize modules with the export ops. The execution mode comes from
+    ``config``, so one function serves eager and graph mode.
+
+    Args:
+        model: PyTorch model to quantize and export
+        input_data: Input tensor for model
+        config: Quantization configuration, carrying the execution mode
+        expected_ops: Expected operation counts in converted model
+        export_backend: Target inference stack (CoreML or CoreAI)
+        model_dtype: Model dtype (float16, float32, bfloat16, or None for no conversion)
+        calibrate: If True, run one calibration pass under
+            ``quantizer.calibration_mode()`` before the reference forward.
+        externalized_model: The model patched in place by
+            ``coreai_torch._patch_model_for_externalization``. Only supported by the
+            CoreAI backend.
+        snr_thresh: Minimum acceptable SNR value
+        psnr_thresh: Minimum acceptable PSNR value
+        mmap_dir: If provided, finalize uses the memory efficient mmap for the quantized
+        weights.
+
+    """
+    if model_dtype is not None:
+        model = model.to(dtype=model_dtype)
+        input_data = input_data.to(dtype=model_dtype)
+
+    model.eval()
+    quantizer = Quantizer(model, config)
+    prepared_model = quantizer.prepare((input_data,))
+
+    if calibrate:
+        with quantizer.calibration_mode(), torch.no_grad():
+            prepared_model(input_data)
+
+    with torch.no_grad():
+        prepared_model_output = prepared_model(input_data)
+
+    finalized_model = quantizer.finalize(backend=export_backend, mmap_dir=mmap_dir)
+
+    convert_and_verify(
+        finalized_model=finalized_model,
+        input_data=input_data,
+        expected_ops=expected_ops,
+        export_backend=export_backend,
+        prepared_model_output=prepared_model_output,
+        externalized_model=externalized_model,
+        snr_thresh=snr_thresh,
+        psnr_thresh=psnr_thresh,
+    )

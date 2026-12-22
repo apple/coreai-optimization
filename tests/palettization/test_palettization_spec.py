@@ -145,6 +145,13 @@ def test_palettization_spec_invalid_values(invalid_field, invalid_value):
         PalettizationSpec(**spec_dict)
 
 
+@pytest.mark.parametrize("group_size", [-1, 0])
+def test_per_grouped_channel_rejects_non_positive_group_size(group_size):
+    """Test that a non-positive group_size raises at construction."""
+    with pytest.raises(ValidationError):
+        PerGroupedChannelGranularity(axis=0, group_size=group_size)
+
+
 def test_model_dump():
     """Test model serialization."""
     lut_qspec = QuantizationSpec(dtype=torch.uint8, qscheme=QuantizationScheme.ASYMMETRIC)
@@ -257,6 +264,16 @@ def test_lut_qspec_validation():
                 dtype=torch.int8,
                 qscheme=QuantizationScheme.ASYMMETRIC,
                 qformulation=QuantizationFormulation.MINVAL,
+            )
+        )
+
+    # Invalid: e8m0 scale on an integer LUT
+    with pytest.raises(ValidationError, match="lut_qspec.scale_dtype must be None"):
+        PalettizationSpec(
+            lut_qspec=QuantizationSpec(
+                dtype=torch.int8,
+                qscheme=QuantizationScheme.SYMMETRIC,
+                scale_dtype=torch.float8_e8m0fnu,
             )
         )
 

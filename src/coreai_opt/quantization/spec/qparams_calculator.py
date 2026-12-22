@@ -5,12 +5,14 @@
 
 from __future__ import annotations
 
+import math
 import warnings
 from abc import abstractmethod
 
 import torch
 import torch.nn as nn
 from torchao.quantization.quant_primitives import (
+    _get_reduction_params,
     choose_qparams_affine_with_min_max,
 )
 
@@ -19,11 +21,14 @@ from coreai_opt._utils.registry_utils import (
 )
 from coreai_opt._utils.torch_utils import (
     E8M0_EXPONENT_BIAS as _E8M0_EXPONENT_BIAS,
+    E8M0_TARGET_MAX_POW2 as _E8M0_TARGET_MAX_POW2,
     F32_MIN_NORMAL as _F32_MIN_NORMAL,
-    FP_DTYPE_TO_MAX_POW2 as _FP_DTYPE_TO_MAX_POW2,
 )
+from coreai_opt.config.spec import CompressionTargetTensor as _CompressionTargetTensor
 
+from ._mse_fit import OffsetMode as _OffsetMode, fit_mse_grid as _fit_mse_grid
 from .granularity import QuantizationGranularity
+from .qformulation import QuantizationFormulation
 from .qscheme import QuantizationScheme
 from .range_calculator import RangeCalculatorBase
 
@@ -82,6 +87,11 @@ class QParamsCalculatorBase(_ClassRegistryMixin, nn.Module):
         """Getter for granularity."""
         return self._granularity
 
+    @property
+    def quantization_target(self):
+        """Whether the quantized tensor is a weight or an activation."""
+        return self.range_calculator.quantization_target
+
     @granularity.setter
     def granularity(self, granularity: QuantizationGranularity) -> None:
         """Update granularity for this calculator and its range calculator.
@@ -117,7 +127,9 @@ class QParamsCalculatorBase(_ClassRegistryMixin, nn.Module):
         Return a tensor with dimensions equal to num blocks in each dimension, comprised
         of values equal to scalar.
         """
-        block_size_list = self.granularity.get_block_size(input_tensor.shape)
+        block_size_list = self.granularity.get_block_size(
+            input_tensor.shape, self.quantization_target
+        )
         num_blocks_list = [
             inp_size // block_size
             for inp_size, block_size in zip(input_tensor.shape, block_size_list, strict=True)
@@ -130,13 +142,17 @@ class QParamsCalculatorBase(_ClassRegistryMixin, nn.Module):
         taken from float_range setting.
         """
         min_val = (
-            self._get_tensor_with_granularity_from_scalar(self.float_range[0], tensor)
+            torch.clamp(
+                self._get_tensor_with_granularity_from_scalar(self.float_range[0], tensor), max=0
+            )
             if self.float_range[0] is not None
             else None
         )
 
         max_val = (
-            self._get_tensor_with_granularity_from_scalar(self.float_range[1], tensor)
+            torch.clamp(
+                self._get_tensor_with_granularity_from_scalar(self.float_range[1], tensor), min=0
+            )
             if self.float_range[1] is not None
             else None
         )
@@ -163,11 +179,11 @@ class QParamsCalculatorBase(_ClassRegistryMixin, nn.Module):
             - torchao implementation:
               https://github.com/pytorch/ao/blob/main/torchao/prototype/mx_formats/mx_tensor.py
         """
-        target_max_pow2 = _FP_DTYPE_TO_MAX_POW2.get(self.dtype)
+        target_max_pow2 = _E8M0_TARGET_MAX_POW2.get(self.dtype)
         if target_max_pow2 is None:
             raise ValueError(
                 f"Unsupported dtype for e8m0 scale computation: {self.dtype}. "
-                f"Supported: {list(_FP_DTYPE_TO_MAX_POW2.keys())}"
+                f"Supported: {list(_E8M0_TARGET_MAX_POW2.keys())}"
             )
 
         max_abs_fp32 = max_abs.to(torch.float32)
@@ -208,24 +224,27 @@ class QParamsCalculatorBase(_ClassRegistryMixin, nn.Module):
         constrained to powers of 2 following the OCP Microscaling (MX)
         specification (FLOOR mode):
             scale = 2^(floor(log2(max_abs)) - target_max_pow2)
-            where ``target_max_pow2`` is the largest power-of-2 component of the
-            target dtype's maximum representable value:
-                - FP4 E2M1:  max = 6.0     = 1.5  * 2^2,  target_max_pow2 = 2
-                - FP8 E4M3:  max = 448.0   = 1.75 * 2^8,  target_max_pow2 = 8
-                - FP8 E5M2:  max = 57344.0 = 1.75 * 2^15, target_max_pow2 = 15
+            where ``target_max_pow2`` comes from ``E8M0_TARGET_MAX_POW2``, which
+            is the single source of truth for which dtypes support an e8m0 scale.
+            The spec pins this mode to symmetric ZP, so the zero point is zero.
         """
 
         # e8m0 path: power-of-2 scales
         if self.scale_dtype == torch.float8_e8m0fnu:
             max_abs = torch.maximum(torch.abs(min_val), torch.abs(max_val))
-            return self._compute_e8m0_scale(max_abs), None, None
+            scale = self._compute_e8m0_scale(max_abs)
+            if self.dtype.is_floating_point:
+                return scale, None, None
+            # Integer dtypes need both a zero point and a minval. e8m0 allows only symmetric ZP,
+            # so the zero point is 0; minval is unused under ZP, -max_abs matches the default path.
+            return scale, torch.zeros_like(scale, dtype=torch.int32), -max_abs
 
         # Default path: torchao handles integer and FP8 dtypes
         scale, zero_point = choose_qparams_affine_with_min_max(
             min_val=min_val,
             max_val=max_val,
             mapping_type=QuantizationScheme._to_mapping_type(self.qscheme),
-            block_size=self.granularity.get_block_size(tensor.shape),
+            block_size=self.granularity.get_block_size(tensor.shape, self.quantization_target),
             target_dtype=self.target_dtype,
             quant_min=self.quant_min,
             quant_max=self.quant_max,
@@ -551,6 +570,21 @@ class RunningRangeMixin:
         self.register_buffer("running_min", torch.empty(0))  # type: ignore[attr-defined]
         self.register_buffer("running_max", torch.empty(0))  # type: ignore[attr-defined]
 
+    def reset_running_range(self) -> None:
+        """Mark the running range as unset so the next observed range starts it afresh.
+
+        Sets ``running_min`` to ``+inf`` and ``running_max`` to ``-inf``: an empty range that
+        observed data can't produce, since observed minimums are clamped to ``<= 0`` and
+        maximums to ``>= 0``.
+
+        The buffers keep their shape, so this stays ``torch.compile``
+        friendly and survives ``state_dict`` round trips. The current qparams (scale, zero
+        point) stay usable. Subclasses that keep extra running statistics should override this
+        (calling ``super()``) to clear them too.
+        """
+        self.running_min.fill_(float("inf"))
+        self.running_max.fill_(float("-inf"))
+
     def _initialize_state(
         self,
         tensor: torch.Tensor,
@@ -573,8 +607,17 @@ class RunningRangeMixin:
     ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
         """Update running range, persist to buffers, then compute qparams."""
         if self._initialized:  # type: ignore[attr-defined]
-            running_min, running_max = self.update_running_range(min_val, max_val)
+            # running_min = +inf / running_max = -inf (set by reset_running_range after prepare())
+            # mark the start of a fresh calibration, so use this batch's min_val / max_val there.
+            # torch.where picks per element without an `if` on tensor values (torch.compile).
+            # The masks are read first, in case a subclass updates the range in place.
+            unset_min = torch.isposinf(self.running_min)
+            unset_max = torch.isneginf(self.running_max)
+            updated_min, updated_max = self.update_running_range(min_val, max_val)
+            running_min = torch.where(unset_min, min_val, updated_min)
+            running_max = torch.where(unset_max, max_val, updated_max)
         else:
+            # First observed forward: the buffers were just sized and hold no history.
             running_min, running_max = min_val, max_val
 
         self.running_min.data.copy_(running_min)
@@ -585,7 +628,12 @@ class RunningRangeMixin:
     def update_running_range(
         self, min_val: torch.Tensor, max_val: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Return ``(updated_min, updated_max)`` using subclass-specific rule."""
+        """Return ``(updated_min, updated_max)`` using subclass-specific rule.
+
+        ``self.running_min`` / ``self.running_max`` may be ``+inf`` / ``-inf`` where the running
+        range is unset (see ``reset_running_range``). Implementations must not raise on these
+        values; ``compute_qparams`` discards those entries in favor of ``min_val`` / ``max_val``.
+        """
 
     def extra_repr(self) -> str:
         return super().extra_repr() + (  # type: ignore[misc, no-any-return]
@@ -664,3 +712,160 @@ class GlobalMinMaxQParamsCalculator(RunningRangeMixin, StatefulQParamsCalculator
         running_min = torch.minimum(self.running_min.detach(), min_val)
         running_max = torch.maximum(self.running_max.detach(), max_val)
         return running_min, running_max
+
+
+@QParamsCalculatorBase.register("mse")
+class MSEQParamsCalculator(StatefulQParamsCalculatorBase):
+    """
+    Computes the scale and offset minimizing the squared quantization error of each
+    quantization block, instead of deriving them from the block's min and max.
+
+    The grid fitted is the one the spec's ``qscheme`` and ``qformulation`` produce at
+    quantization time (see ``QuantizationSpec.qformulation``):
+
+    - asymmetric + MINVAL: free ``scale`` and ``minval``.
+    - asymmetric + ZP: free ``scale``, integer ``zero_point``.
+    - symmetric: ``scale`` only; the offset follows from the formulation.
+
+    Like ``StaticQParamsCalculator``, qparams come from the current tensor only, so this
+    is intended for weights. Requires an integer dtype, ``scale_dtype=None`` and
+    ``float_range=[None, None]``.
+
+    Per block, the min/max grid is refined by 20 rounds of alternating least
+    squares (assign each weight to its nearest level, refit the grid in closed form).
+
+    The fit is skipped and the previous qparams are returned when the tensor's fingerprint
+    matches that of the last fit.
+
+    This does not always outperform ``StaticQParamsCalculator``; treat it as another option
+    to try when tuning a config.
+
+    Args:
+        qformulation: Formulation of the spec this calculator serves (selects the fitted grid).
+    """
+
+    def __init__(self, qformulation: QuantizationFormulation, **kwargs):
+        super().__init__(**kwargs)
+        # TODO: qformulation is also held by the fake quantizer; derive it from one shared object.
+        self.qformulation = qformulation
+        if self.dtype.is_floating_point:
+            raise ValueError(
+                f"MSEQParamsCalculator supports integer dtypes only; got {self.dtype}."
+            )
+        if self.scale_dtype is not None:
+            raise ValueError("MSEQParamsCalculator does not support scale_dtype.")
+        if self.float_range[0] is not None or self.float_range[1] is not None:
+            raise ValueError(
+                f"MSEQParamsCalculator requires float_range=[None, None]; got {self.float_range}."
+            )
+        if self.quantization_target != _CompressionTargetTensor.WEIGHT:
+            raise ValueError("MSEQParamsCalculator supports weight quantization only.")
+        self.register_buffer(
+            "_weight_fingerprint", torch.full((6,), float("nan")), persistent=False
+        )
+
+    @staticmethod
+    def _fingerprint(view: torch.Tensor, reduction_dims: list[int]) -> torch.Tensor:
+        """Return [sum, norm, block-position-weighted sum, weighted norm, max, min]."""
+        if reduction_dims:
+            block_sum = view.sum(dim=reduction_dims, dtype=torch.float32).flatten()
+            block_norm = torch.linalg.vector_norm(
+                view, 2, dim=reduction_dims, dtype=torch.float32
+            ).flatten()
+        else:
+            block_sum = view.flatten().float()
+            block_norm = block_sum.abs()
+        weights = torch.sin(
+            torch.arange(1, block_sum.numel() + 1, device=view.device, dtype=torch.float32)
+        )
+        return torch.stack(
+            [
+                block_sum.sum(),
+                torch.linalg.vector_norm(block_norm, 2),
+                (block_sum * weights).sum(),
+                (block_norm * weights).sum(),
+                view.amax().float(),
+                view.amin().float(),
+            ]
+        )
+
+    def _get_min_and_max_val(self, tensor: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Skip range calculation: ``compute_qparams`` ignores ``min_val``/``max_val``."""
+        empty = torch.empty(0, dtype=tensor.dtype, device=tensor.device)
+        return empty, empty
+
+    def compute_qparams(
+        self,
+        tensor: torch.Tensor,
+        min_val: torch.Tensor,
+        max_val: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+        """Fit the grid to ``tensor`` block by block; ``min_val``/``max_val`` are unused."""
+        block_size = self.granularity.get_block_size(tensor.shape, self.quantization_target)
+        shape_for_reduction, reduction_dims = _get_reduction_params(block_size, tensor.size())
+        # Split each blocked dim into (num_blocks, block_size).
+        view = tensor.detach().reshape(shape_for_reduction)
+
+        compiling = torch.compiler.is_compiling()
+        if compiling:
+            # Skip fingerprint cache under torch.compile to avoid graph breaks.
+            self._weight_fingerprint.fill_(float("nan"))
+        else:
+            fingerprint = self._fingerprint(view, reduction_dims)
+            if torch.equal(fingerprint, self._weight_fingerprint.to(fingerprint.device)):
+                return (
+                    self.scale.to(tensor.dtype, copy=True),
+                    self.zero_point.clone(),
+                    self.minval.to(tensor.dtype, copy=True),
+                )
+
+        # Permute dims indexing blocks first, then dims within a block.
+        block_index_dims = [d for d in range(view.ndim) if d not in reduction_dims]
+        permuted = view.permute(block_index_dims + reduction_dims)
+        # One row per block: [num_blocks_total, values_per_block].
+        values_per_block = math.prod([view.shape[d] for d in reduction_dims])
+        rows = permuted.reshape(-1, values_per_block)
+        num_levels = self.quant_max - self.quant_min + 1
+
+        symmetric = self.qscheme != QuantizationScheme.ASYMMETRIC
+        zp_formulation = self.qformulation == QuantizationFormulation.ZP
+        half_range = (self.quant_max - self.quant_min) / 2
+        sym_zero_point = int((self.quant_max + self.quant_min + 1) / 2)
+        if symmetric:
+            mode = _OffsetMode.FIXED
+            # ZP: grid = scale * (q - zero_point); MINVAL: grid = -max_abs + j * scale.
+            fixed_offset_in_steps = (
+                float(self.quant_min - sym_zero_point) if zp_formulation else -half_range
+            )
+            init_half_range = half_range
+        else:
+            mode = _OffsetMode.INTEGER if zp_formulation else _OffsetMode.FREE
+            fixed_offset_in_steps = init_half_range = None
+        step, offset = _fit_mse_grid(
+            rows,
+            num_levels,
+            mode,
+            fixed_offset_in_steps=fixed_offset_in_steps,
+            init_half_range=init_half_range,
+        )
+
+        num_blocks = [tensor.shape[i] // block_size[i] for i in range(tensor.ndim)]
+        step = step.clamp(min=torch.finfo(torch.float32).eps)
+        scale = step.to(tensor.dtype).reshape(num_blocks)
+
+        if symmetric:
+            zero_point = torch.full_like(scale, sym_zero_point, dtype=torch.int32)
+            minval = -half_range * scale
+        else:
+            zero_point = (
+                (self.quant_min - torch.round(offset / step))
+                .clamp(self.quant_min, self.quant_max)
+                .to(torch.int32)
+                .reshape(num_blocks)
+            )
+            minval = offset.to(tensor.dtype).reshape(num_blocks)
+        if not compiling:
+            if self._weight_fingerprint.device != fingerprint.device:
+                self._weight_fingerprint = self._weight_fingerprint.to(fingerprint.device)
+            self._weight_fingerprint.copy_(fingerprint)
+        return scale, zero_point, minval

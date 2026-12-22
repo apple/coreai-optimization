@@ -11,6 +11,8 @@
 introduction/installation
 introduction/how_to_use_coreaiopt
 introduction/integration_coreai
+introduction/torch_backend
+introduction/checkpoints
 ```
 
 ```{toctree}
@@ -29,6 +31,7 @@ examples/model_examples
 
 quantization/index
 palettization/index
+pruning/index
 ```
 
 ```{toctree}
@@ -38,10 +41,19 @@ palettization/index
 
 utils/joint_compression
 utils/mixed_precision
-utils/model_inspection
 utils/activation_comparison
 utils/casting
 utils/coreai_compression
+```
+
+```{toctree}
+:maxdepth: 1
+:caption: Debugging
+:hidden:
+
+debugging/model_inspection
+debugging/graph_mode_troubleshooting
+debugging/palettization_troubleshooting
 ```
 
 ```{toctree}

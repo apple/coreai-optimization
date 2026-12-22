@@ -9,11 +9,14 @@ from __future__ import annotations
 
 import logging
 from enum import auto
-from typing import TYPE_CHECKING, ClassVar, NamedTuple, Self, TypeAlias, final
+from typing import TYPE_CHECKING, Annotated, Any, ClassVar, NamedTuple, Self, TypeAlias, final
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, model_validator
 
-from coreai_opt._utils.config_utils import ALL_TENSORS as _ALL_TENSORS
+from coreai_opt._utils.config_utils import (
+    ALL_TENSORS as _ALL_TENSORS,
+    spec_dict_is_active as _spec_dict_is_active,
+)
 from coreai_opt.common import (
     _DeprecatedMemberEnumMeta,
     _StrEnum,
@@ -158,8 +161,15 @@ class ExecutionMode(_StrEnum, metaclass=_DeprecatedMemberEnumMeta):
         """Deprecated. Use ``ExecutionMode.GRAPH`` instead."""
 
 
+class InvalidExecutionModeError(ValueError):
+    """Raised when an execution mode is not a recognized ExecutionMode value."""
+
+    def __init__(self, execution_mode: object) -> None:
+        super().__init__(f"Unknown execution_mode {execution_mode}. Expected 'graph' or 'eager'.")
+
+
 class OpQuantizerConfig(OpCompressionConfig[QuantizationSpec]):
-    """
+    r"""
     Configuration class for quantization at the operation level.
 
     This class specifies quantization settings for inputs, outputs, and state
@@ -261,7 +271,7 @@ class OpQuantizerConfig(OpCompressionConfig[QuantizationSpec]):
 
 @final
 class ModuleQuantizerConfig(ModuleCompressionConfig[OpQuantizerConfig, QuantizationSpec]):
-    """
+    r"""
     Configuration class for quantization at the module level.
 
     This class manages quantization settings for an entire module, including:
@@ -527,7 +537,7 @@ class KVCacheQuantConfig(BaseModel):
         # op_output_spec must be empty/None: the finalize pass synthesizes the
         # output dequantize itself; a user-supplied output spec would either
         # double-quantize or conflict with the relocated dq.
-        if oqc.op_output_spec:
+        if _spec_dict_is_active(oqc.op_output_spec):
             raise ValueError(
                 "KVCacheQuantConfig.op_quantizer_config.op_output_spec must be "
                 "empty or None; the finalize pass inserts the output dequantize."
@@ -535,7 +545,7 @@ class KVCacheQuantConfig(BaseModel):
 
         # op_state_spec must be empty/None: cache-update ops have no learnable
         # state (the cache buffer is an input, not a parameter).
-        if oqc.op_state_spec:
+        if _spec_dict_is_active(oqc.op_state_spec):
             raise ValueError(
                 "KVCacheQuantConfig.op_quantizer_config.op_state_spec must be "
                 "empty or None; cache-update ops have no learnable state."
@@ -550,6 +560,19 @@ class KVCacheQuantConfig(BaseModel):
         inputs) — see ``op_quantizer_config`` for details.
         """
         return next(iter(self.op_quantizer_config.op_input_spec))
+
+
+def _wrap_lone_kv_cache_configs(v: Any) -> Any:
+    """Map every cache op to ``{cache name: config}``: a lone config becomes ``{"*": config}``."""
+    if not isinstance(v, dict):
+        return v
+
+    def is_lone(kc: Any) -> bool:
+        return isinstance(kc, KVCacheQuantConfig) or (
+            isinstance(kc, dict) and "op_quantizer_config" in kc
+        )
+
+    return {op: {"*": kc} if is_lone(kc) else kc for op, kc in v.items()}
 
 
 @final
@@ -611,9 +634,13 @@ class QuantizerConfig(CompressionConfig[ModuleQuantizerConfig]):
 
             Default: ExecutionMode.GRAPH
 
-        kv_cache_quant_configs (dict[str, KVCacheQuantConfig] | None): Optional
-            mapping from short op-type name (as returned by ``get_node_type``,
-            to the cache-update op's ``KVCacheQuantConfig``. Each entry enables
+        kv_cache_quant_configs (dict[str, KVCacheQuantConfig | dict[str, KVCacheQuantConfig]]
+            | None):
+            Optional mapping from short op-type name (as returned by ``get_node_type``,
+            to the cache-update op's ``KVCacheQuantConfig``, or to a dict mapping cache
+            names to configs: each key is a regex fullmatched against the names of the
+            op's inputs, and ``"*"`` covers the caches no key matches. A lone config is
+            stored as ``{"*": config}``. Each entry enables
             storing the corresponding KV-cache buffer in a quantized dtype: it
             carries the op's ``OpQuantizerConfig`` inline and triggers a finalize-side
             rewrite that relocates the dequantize from the op's input to its
@@ -686,7 +713,10 @@ class QuantizerConfig(CompressionConfig[ModuleQuantizerConfig]):
 
     preserved_attributes: list[str] | None = None
     execution_mode: ExecutionMode = ExecutionMode.GRAPH
-    kv_cache_quant_configs: dict[str, KVCacheQuantConfig] | None = None
+    kv_cache_quant_configs: Annotated[
+        dict[str, dict[str, KVCacheQuantConfig]] | None,
+        BeforeValidator(_wrap_lone_kv_cache_configs),
+    ] = None
 
     @model_validator(mode="after")
     def _validate_kv_cache_quant_configs(self) -> Self:
@@ -708,7 +738,13 @@ class QuantizerConfig(CompressionConfig[ModuleQuantizerConfig]):
                 f"ExecutionMode.GRAPH (got {self.execution_mode!r})."
             )
 
-        for op in self.kv_cache_quant_configs:
+        for op, configs in self.kv_cache_quant_configs.items():
+            if not configs:
+                raise ValueError(f"kv_cache_quant_configs[{op!r}] maps no caches to configs.")
+            if len({kc.quant_input_idx for kc in configs.values()}) > 1:
+                raise ValueError(
+                    f"kv_cache_quant_configs[{op!r}] configs must quantize the same input."
+                )
             warnings_list: list[str] = []
             if self.global_config is not None and op in (self.global_config.op_type_config or {}):
                 warnings_list.append("global_config.op_type_config")

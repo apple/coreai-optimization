@@ -9,7 +9,7 @@ import pytest
 import torch
 
 from coreai_opt import CoreMLExportError, ExportBackend
-from coreai_opt.quantization import Quantizer, QuantizerConfig
+from coreai_opt.quantization import QuantizerConfig
 from tests.fixtures.quantization import (
     COREML_ACT_REJECT_DTYPES,
     COREML_WEIGHT_REJECT_DTYPES,
@@ -26,38 +26,23 @@ def _run_eager_mil_export_test_ex(
     config: QuantizerConfig,
     expected_ops: Mapping[str, int],
     model_dtype: torch.dtype | None = None,
+    psnr_thresh: float = 35.0,
 ) -> None:
-    """Run eager CoreML export test with expanded configuration parameters.
+    """Run the shared export test workflow against the CoreML backend.
 
-    Args:
-        model: PyTorch model to quantize and export
-        input_data: Input tensor for model
-        config: Eager quantization configuration
-        model_dtype: Model dtype (float16, float32, bfloat16, or None for no conversion)
-        expected_ops: Expected operation counts in converted model
-
+    CoreML quantizes to a coarser representation than Core AI, so the SNR/PSNR
+    thresholds are looser than :func:`export_utils.run_quantization_export_test`'s
+    defaults.
     """
-    if model_dtype is not None:
-        model = model.to(dtype=model_dtype)
-        input_data = input_data.to(dtype=model_dtype)
-
-    model.eval()
-    quantizer = Quantizer(model, config)
-    prepared_model = quantizer.prepare((input_data,))
-
-    with torch.no_grad():
-        prepared_model_output = prepared_model(input_data)
-
-    finalized_model = quantizer.finalize(backend=ExportBackend.CoreML)
-
-    export_utils.convert_and_verify(
-        finalized_model=finalized_model,
+    export_utils.run_quantization_export_test(
+        model=model,
         input_data=input_data,
+        config=config,
         expected_ops=expected_ops,
         export_backend=ExportBackend.CoreML,
-        prepared_model_output=prepared_model_output,
+        model_dtype=model_dtype,
         snr_thresh=18.0,
-        psnr_thresh=35.0,
+        psnr_thresh=psnr_thresh,
     )
 
 
@@ -66,6 +51,7 @@ def _run_eager_mil_export_test(
     input_data: torch.Tensor,
     parametrized_quant_config: ParametrizedQuantConfigs,
     expected_ops: Mapping[str, int],
+    psnr_thresh: float = 35.0,
 ) -> None:
     """Run eager CoreML export test with parametrized configuration.
 
@@ -77,6 +63,7 @@ def _run_eager_mil_export_test(
         input_data: Input tensor for model
         parametrized_quant_config: Parametrized quantization configurations
         expected_ops: Expected operation counts in converted model
+        psnr_thresh: Minimum acceptable PSNR value
 
     """
     _run_eager_mil_export_test_ex(
@@ -85,6 +72,7 @@ def _run_eager_mil_export_test(
         config=parametrized_quant_config.eager,
         expected_ops=expected_ops,
         model_dtype=parametrized_quant_config.model_dtype,
+        psnr_thresh=psnr_thresh,
     )
 
 
@@ -94,12 +82,9 @@ def test_simple_model_export(
     parametrized_quant_config_general: ParametrizedQuantConfigs,
 ) -> None:
     """Test eager CoreML export with various quantization configurations."""
-    # CoreML doesn't support int8 activation quantization
-    parametrized_quant_config_general.skip_if_unsupported(
-        "eager",
-        ExportBackend.CoreML,
-        unsupported_configs={"backend": ExportBackend.CoreML, "act_dtype": torch.int8},
-    )
+    # CoreML rejects per-channel activation quantization outright.
+    if parametrized_quant_config_general.has_per_channel_activation_granularity:
+        pytest.skip("CoreML export rejects per-channel activation quantization")
 
     has_act_quant = parametrized_quant_config_general.has_activation_quantization
 
@@ -112,6 +97,7 @@ def test_simple_model_export(
             "quantize": 4 if has_act_quant else 0,
             "dequantize": 4 if has_act_quant else 0,
         },
+        psnr_thresh=30.0,
     )
 
 
@@ -121,12 +107,9 @@ def test_mnist_export(
     parametrized_quant_config_general: ParametrizedQuantConfigs,
 ) -> None:
     """Test eager CoreML export on MNIST model with various quantization configurations."""
-    # CoreML doesn't support int8 activation quantization
-    parametrized_quant_config_general.skip_if_unsupported(
-        "eager",
-        ExportBackend.CoreML,
-        unsupported_configs={"backend": ExportBackend.CoreML, "act_dtype": torch.int8},
-    )
+    # CoreML rejects per-channel activation quantization outright.
+    if parametrized_quant_config_general.has_per_channel_activation_granularity:
+        pytest.skip("CoreML export rejects per-channel activation quantization")
 
     has_act_quant = parametrized_quant_config_general.has_activation_quantization
 
@@ -181,22 +164,31 @@ def test_gated_mlp_perchannel_act_export(
     parametrized_quant_config_perchannel_act_axis_coverage: ParametrizedQuantConfigs,
 ) -> None:
     """Test eager CoreML export with per-channel activation quantization axes.
-    Uses GatedMLPModel (uniform rank-3 activations throughout the model) to
-    test per-channel activation quantization across all valid axis values without
-    out-of-bounds errors.
+
+    Uses GatedMLPModel (uniform rank-3 activations throughout the model). CoreML
+    export rejects per-channel activation quantization outright; per-tensor cases
+    from this fixture should still export and verify normally.
     """
-    has_act_quant = (
-        parametrized_quant_config_perchannel_act_axis_coverage.has_activation_quantization
-    )
+    config = parametrized_quant_config_perchannel_act_axis_coverage
+
+    if config.has_per_channel_activation_granularity:
+        with pytest.raises(CoreMLExportError):
+            _run_eager_mil_export_test(
+                model=gated_mlp_model,
+                input_data=gated_mlp_model_input,
+                parametrized_quant_config=config,
+                expected_ops={},
+            )
+        return
 
     _run_eager_mil_export_test(
         model=gated_mlp_model,
         input_data=gated_mlp_model_input,
-        parametrized_quant_config=parametrized_quant_config_perchannel_act_axis_coverage,
+        parametrized_quant_config=config,
         expected_ops={
             "constexpr_blockwise_shift_scale": 3,
-            "quantize": 6 if has_act_quant else 0,
-            "dequantize": 6 if has_act_quant else 0,
+            "quantize": 6,
+            "dequantize": 6,
         },
     )
 

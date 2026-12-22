@@ -12,6 +12,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from coreai_opt import ExportBackend
 from coreai_opt.pruning import (
     MagnitudePruner,
     MagnitudePrunerConfig,
@@ -24,6 +25,7 @@ from coreai_opt.pruning.config import (
     PolynomialDecaySchedule,
 )
 from coreai_opt.pruning.spec import ChannelStructured, PruneImplBase, Unstructured
+from coreai_opt.pruning.spec.prune import _MagnitudePruneImpl
 
 
 @pytest.fixture
@@ -72,8 +74,9 @@ class TestMagnitudePruner:
         assert "weight" in linear_10x20_unique.parametrizations
         assert isinstance(linear_10x20_unique.parametrizations.weight[0], PruneImplBase)
 
-    def test_torch_finalize(self) -> None:
-        """Finalize with Torch backend is a no-op (parametrizations stay active)."""
+    @pytest.mark.requires_coreai
+    def test_coreai_finalize(self) -> None:
+        """CoreAI finalize keeps the weight parametrized, with the pruned values unchanged."""
         model = nn.Linear(100, 50, bias=False)
         with torch.no_grad():
             model.weight.copy_(torch.arange(1, 5001, dtype=torch.float32).reshape(50, 100))
@@ -83,7 +86,8 @@ class TestMagnitudePruner:
 
         prepared_weight = model.weight.detach().clone()
 
-        finalized = pruner.finalize()
+        finalized = pruner.finalize(backend=ExportBackend.CoreAI)
+        assert not pruner._is_model_prepared(finalized)
         assert hasattr(finalized, "parametrizations")
         assert "weight" in finalized.parametrizations
 
@@ -91,13 +95,40 @@ class TestMagnitudePruner:
         sparsity = (finalized.weight == 0).float().mean().item()
         assert sparsity == 0.5
 
+    def test_finalize_torch_folds_mask(self) -> None:
+        """Torch finalize folds the pruning mask into a dense weight that strict-loads
+        into a fresh model."""
+        model = nn.Linear(100, 50, bias=False)
+        with torch.no_grad():
+            model.weight.copy_(torch.arange(1, 5001, dtype=torch.float32).reshape(50, 100))
+        example_input = torch.randn(1, 100)
+
+        pruner = MagnitudePruner(model)
+        prepared_model = pruner.prepare((example_input,))
+        prepared_weight = prepared_model.weight.detach().clone()
+        expected_output = prepared_model(example_input)
+
+        finalized = pruner.finalize(backend=ExportBackend.Torch)
+
+        assert not pruner._is_model_prepared(finalized)
+        assert not hasattr(finalized, "parametrizations")
+        assert torch.equal(finalized.weight, prepared_weight)
+        torch.testing.assert_close(finalized(example_input), expected_output)
+        fresh_model = nn.Linear(100, 50, bias=False)
+        fresh_model.load_state_dict(finalized.state_dict(), strict=True)
+        assert torch.equal(fresh_model.weight, prepared_weight)
+        torch.testing.assert_close(fresh_model(example_input), expected_output)
+
     def test_invalid_state(self) -> None:
-        """Double prepare raises; finalize without prepare raises."""
+        """Double prepare raises; finalize or step without prepare raises."""
         model = nn.Linear(10, 10)
         pruner = MagnitudePruner(model)
 
         with pytest.raises(RuntimeError, match="must be prepared"):
             pruner.finalize()
+
+        with pytest.raises(RuntimeError, match="must be prepared before step"):
+            pruner.step()
 
         pruner.prepare((torch.randn(1, 10),))
 
@@ -369,7 +400,8 @@ class TestMagnitudePruner:
         )
         assert torch.equal(model.weight.detach(), expected)
 
-    def test_channel_structured_conv2d(self) -> None:
+    @pytest.mark.parametrize("axis", [0, -4])
+    def test_channel_structured_conv2d(self, axis: int) -> None:
         """Channel-structured pruning on Conv2d zeros entire output filters."""
         torch.manual_seed(42)
         model = nn.Conv2d(3, 8, kernel_size=3, bias=False)
@@ -379,7 +411,7 @@ class TestMagnitudePruner:
                 op_state_spec={
                     "weight": PruningSpec(
                         target_sparsity=0.5,
-                        pruning_scheme=ChannelStructured(axis=0),
+                        pruning_scheme=ChannelStructured(axis=axis),
                     )
                 }
             )
@@ -394,6 +426,72 @@ class TestMagnitudePruner:
         for i in range(8):
             filt = weight[i]
             assert filt.eq(0).all() or filt.ne(0).all(), f"Filter {i} is partially pruned"
+
+    @pytest.mark.parametrize("target_sparsity", [0.5, 0.75])
+    @pytest.mark.parametrize(
+        "negative_axis,positive_axis",
+        [(-1, 1), (-2, 0)],
+        ids=["last-dim", "first-dim"],
+    )
+    def test_channel_structured_negative_axis(
+        self, negative_axis: int, positive_axis: int, target_sparsity: float
+    ) -> None:
+        """A negative axis prunes the same channels as its positive equivalent."""
+
+        def prune_along(axis: int) -> torch.Tensor:
+            model = nn.Linear(4, 4, bias=False)
+            with torch.no_grad():
+                model.weight.copy_(
+                    torch.tensor(
+                        [
+                            [1.0, 2.0, 3.0, 4.0],
+                            [5.0, 6.0, 7.0, 8.0],
+                            [9.0, 10.0, 11.0, 12.0],
+                            [13.0, 14.0, 15.0, 16.0],
+                        ]
+                    )
+                )
+
+            config = MagnitudePrunerConfig(
+                global_config=ModuleMagnitudePrunerConfig(
+                    op_state_spec={
+                        "weight": PruningSpec(
+                            target_sparsity=target_sparsity,
+                            pruning_scheme=ChannelStructured(axis=axis),
+                        )
+                    }
+                )
+            )
+            pruner = MagnitudePruner(model, config)
+            pruner.prepare((torch.randn(1, 4),))
+            return model.weight.detach()
+
+        pruned = prune_along(negative_axis)
+        assert torch.equal(pruned, prune_along(positive_axis))
+
+        # L1 norms increase with index along both axes, so the highest indices survive.
+        num_keep = 4 - int(4 * target_sparsity)
+        kept = [i for i in range(4) if pruned.select(positive_axis, i).ne(0).any()]
+        assert kept == list(range(4 - num_keep, 4))
+
+    @pytest.mark.parametrize("axis", [-3, 2], ids=["below-range", "above-range"])
+    def test_channel_structured_axis_out_of_range(self, axis: int) -> None:
+        """An axis outside [-ndim, ndim) raises ValueError."""
+        model = nn.Linear(4, 4, bias=False)
+        config = MagnitudePrunerConfig(
+            global_config=ModuleMagnitudePrunerConfig(
+                op_state_spec={
+                    "weight": PruningSpec(
+                        target_sparsity=0.5,
+                        pruning_scheme=ChannelStructured(axis=axis),
+                    )
+                }
+            )
+        )
+        pruner = MagnitudePruner(model, config)
+
+        with pytest.raises(ValueError, match="Invalid axis"):
+            pruner.prepare((torch.randn(1, 4),))
 
     def test_linear_unstructured_conv2d_channel_structured(self) -> None:
         """Apply unstructured to Linear and channel-structured to Conv2d in same model."""
@@ -642,37 +740,111 @@ class TestSparsitySchedule:
         assert self._impl(model[0]).sparsity == 0.5
         assert self._impl(model[1]).sparsity == 0.25
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason="Pruner step count is not persisted in model.state_dict — resumes from 0.",
-    )
-    def test_save_resume_midschedule(self, linear_100x100_unique: nn.Linear) -> None:
-        """Saving the model mid-schedule and resuming should continue from the saved step."""
-        target = 0.5
-        total_iters = 10
 
-        def _build(model: nn.Linear) -> MagnitudePruner:
-            config = MagnitudePrunerConfig(
-                global_config=ModuleMagnitudePrunerConfig(
-                    op_state_spec={"weight": PruningSpec(target_sparsity=target)},
-                    sparsity_schedule=PolynomialDecaySchedule(
-                        begin_step=0, total_iters=total_iters, power=1.0
-                    ),
-                )
+class TestPrepareFromStateDict:
+    """Pruner-specific behavior of ``prepare(state_dict=...)``."""
+
+    def test_skips_mask_computation(self, monkeypatch, linear_100x100_unique: nn.Linear) -> None:
+        """Masks are loaded, not computed, including on the first forward after loading."""
+        example_input = torch.randn(1, 100)
+        source = copy.deepcopy(linear_100x100_unique)
+        MagnitudePruner(source).prepare((example_input,))
+        expected = source(example_input)
+
+        def _raise(*args, **kwargs):
+            raise AssertionError("masks must not be computed when loading from a state dict")
+
+        monkeypatch.setattr(_MagnitudePruneImpl, "compute_mask", staticmethod(_raise))
+        reloaded = MagnitudePruner(copy.deepcopy(linear_100x100_unique)).prepare(
+            (example_input,), state_dict=source.state_dict()
+        )
+
+        # Reloaded state is exact; outputs may differ  slightly
+        torch.testing.assert_close(reloaded.state_dict(), source.state_dict(), rtol=0, atol=0)
+        torch.testing.assert_close(reloaded(example_input), expected)
+
+    @pytest.mark.parametrize("load_after_prepare", [False, True])
+    def test_resumes_schedule_mid_way(
+        self, monkeypatch, linear_100x100_unique: nn.Linear, load_after_prepare: bool
+    ) -> None:
+        """A model reloaded mid-schedule, through ``prepare(state_dict=...)`` or by calling
+        ``load_state_dict`` after ``prepare``, uses its saved masks and continues exactly like
+        an uninterrupted run."""
+        config = MagnitudePrunerConfig(
+            global_config=ModuleMagnitudePrunerConfig(
+                op_state_spec={"weight": PruningSpec(target_sparsity=0.6)},
+                # Updating every other step makes off-boundary steps reuse the previous sparsity.
+                sparsity_schedule=PolynomialDecaySchedule(
+                    begin_step=0, total_iters=10, power=3.0, update_frequency=2
+                ),
             )
-            p = MagnitudePruner(model, config)
-            p.prepare((torch.randn(1, 100),))
-            return p
+        )
+        example_input = torch.randn(1, 100)
+        uninterrupted = copy.deepcopy(linear_100x100_unique)
+        pruner = MagnitudePruner(uninterrupted, config)
+        pruner.prepare((example_input,))
+        for _ in range(5):
+            pruner.step()
+        saved = copy.deepcopy(uninterrupted.state_dict())
 
-        model_orig = copy.deepcopy(linear_100x100_unique)
-        pruner_orig = _build(model_orig)
-        halfway = total_iters // 2
-        for _ in range(halfway):
-            pruner_orig.step()
+        resumed = copy.deepcopy(linear_100x100_unique)
+        resumed_pruner = MagnitudePruner(resumed, config)
+        if load_after_prepare:
+            resumed_pruner.prepare((example_input,))
+            resumed.load_state_dict(saved)
+        else:
+            resumed_pruner.prepare((example_input,), state_dict=saved)
+        original_impl = uninterrupted.parametrizations["weight"][0]
+        resumed_impl = resumed.parametrizations["weight"][0]
+        assert resumed_pruner._step_count == 5
+        assert resumed_impl.sparsity == original_impl.sparsity
 
-        state = model_orig.state_dict()
-        model_resumed = copy.deepcopy(linear_100x100_unique)
-        pruner_resumed = _build(model_resumed)
-        model_resumed.load_state_dict(state)
+        def _raise(*args, **kwargs):
+            raise AssertionError("the loaded mask must be used, not recomputed")
 
-        assert pruner_resumed._step_count == halfway
+        with monkeypatch.context() as patch:
+            patch.setattr(_MagnitudePruneImpl, "compute_mask", staticmethod(_raise))
+            resumed(example_input)
+
+        for _ in range(4):
+            pruner.step()
+            resumed_pruner.step()
+            assert resumed_impl.sparsity == original_impl.sparsity
+            assert torch.equal(resumed_impl.mask, original_impl.mask)
+
+    @pytest.mark.parametrize("load_after_prepare", [False, True])
+    def test_rejects_mismatched_step_counts(self, load_after_prepare: bool) -> None:
+        """Loading a state dict whose pruning modules have different step counts raises."""
+        model = nn.Sequential(nn.Linear(10, 10), nn.Linear(10, 10))
+        example_input = torch.randn(1, 10)
+        source = copy.deepcopy(model)
+        pruner = MagnitudePruner(source)
+        pruner.prepare((example_input,))
+        pruner.step()
+        saved = source.state_dict()
+        saved["1.parametrizations.weight.0.step_count"] = torch.tensor(2)
+
+        reloaded = copy.deepcopy(model)
+        reloaded_pruner = MagnitudePruner(reloaded)
+        with pytest.raises(RuntimeError, match="same step_count"):
+            if load_after_prepare:
+                reloaded_pruner.prepare((example_input,))
+                reloaded.load_state_dict(saved)
+            else:
+                reloaded_pruner.prepare((example_input,), state_dict=saved)
+
+    def test_reloads_into_other_dtype(self, linear_100x100_unique: nn.Linear) -> None:
+        """A mask loaded from a state dict saved in another dtype is cast to the weight's."""
+        example_input = torch.randn(1, 100)
+        source = copy.deepcopy(linear_100x100_unique)
+        MagnitudePruner(source).prepare((example_input,))
+
+        reloaded = copy.deepcopy(linear_100x100_unique).to(torch.bfloat16)
+        MagnitudePruner(reloaded).prepare(
+            (example_input.to(torch.bfloat16),), state_dict=source.state_dict()
+        )
+
+        assert reloaded(example_input.to(torch.bfloat16)).dtype == torch.bfloat16
+        reloaded_mask = reloaded.parametrizations["weight"][0].mask
+        assert reloaded_mask.dtype == torch.bfloat16
+        assert torch.equal(reloaded_mask, source.parametrizations["weight"][0].mask.bfloat16())

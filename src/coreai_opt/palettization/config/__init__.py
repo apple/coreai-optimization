@@ -9,10 +9,14 @@ from .palettization_config import (
     KMeansPalettizerConfig,
     ModuleKMeansPalettizerConfig,
     OpKMeansPalettizerConfig,
+    PATSchedule,
+    VectorKMeansConfig,
 )
 
 __all__ = [
     "KMeansPalettizerConfig",
     "ModuleKMeansPalettizerConfig",
     "OpKMeansPalettizerConfig",
+    "PATSchedule",
+    "VectorKMeansConfig",
 ]

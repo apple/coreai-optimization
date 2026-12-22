@@ -11,11 +11,14 @@ Tests are parametrized via the ``execution_mode`` fixture so every scenario
 runs for both graph and eager mode in a single test definition.
 """
 
+import warnings
+
 import pytest
 import torch
 import torch.nn as nn
 
 from coreai_opt import ExportBackend
+from coreai_opt.config.spec import CompressionTargetTensor
 from coreai_opt.quantization import (
     ModuleQuantizerConfig,
     QuantizationSpec,
@@ -25,7 +28,9 @@ from coreai_opt.quantization import (
 from coreai_opt.quantization._graph.quantizer import GraphQuantizer
 from coreai_opt.quantization.config.quantization_config import QATSchedule
 from coreai_opt.quantization.spec import (
+    PerBlockGranularity,
     PerTensorGranularity,
+    QuantizationGranularity,
     QuantizationScheme,
     default_activation_quantization_spec,
     default_weight_quantization_spec,
@@ -35,6 +40,7 @@ from coreai_opt.quantization.spec.qparams_calculator import (
     DynamicQParamsCalculator,
     MovingAverageQParamsCalculator,
 )
+from tests.fixtures.quantization import make_quant_config
 from tests.models.simple import SimpleLinearModel
 
 # ---------------------------------------------------------------------------
@@ -490,14 +496,15 @@ class TestDynamicActivationQuantization:
         [
             (ExportBackend.CoreAI, False),
             (ExportBackend.CoreML, False),
-            (ExportBackend._TORCH, True),
+            (ExportBackend.Torch, True),
         ],
     )
     def test_finalize_rejects_dynamic_for_non_torch_backends(
         self, execution_mode, backend, is_supported
     ):
         """``finalize`` must reject CoreAI/CoreML for dynamic FakeQuantize
-        modules. ``_TORCH`` is allowed since it returns the prepared model as-is."""
+        modules. ``Torch`` is allowed since it keeps activation fake quantization,
+        so dynamic qparams are still recomputed every forward."""
         config = self._make_mixed_dynamic_static_config(execution_mode)
         quantizer = Quantizer(SimpleLinearModel(), config)
         prepared_model = quantizer.prepare((torch.randn(4, 64),))
@@ -533,6 +540,540 @@ class TestDynamicActivationQuantization:
 
         assert moving_avg_fq.observer_enabled.item() == 0
         assert dynamic_fq.observer_enabled.item() == 1
+
+
+class TestCalibrationAfterPrepare:
+    """Calibrated activation ranges must come from calibration data only.
+
+    ``prepare()`` runs one observed forward pass on ``example_inputs`` to
+    initialize qparams. Those statistics must not leak into the running range
+    that calibration builds, otherwise two builds with identical calibration
+    data but different (often random) example inputs produce different models.
+    Only the first observed batch after ``prepare()`` replaces the range; later
+    observing phases continue from it.
+    """
+
+    _OBSERVING_MODES = ["calibration_mode", "training_mode"]
+
+    @staticmethod
+    def _make_config(execution_mode: str, qparam_calculator_cls: str) -> QuantizerConfig:
+        """W8A8 config with the given activation qparams calculator."""
+        activation_spec = QuantizationSpec(
+            dtype=torch.int8,
+            qscheme=QuantizationScheme.SYMMETRIC,
+            granularity=PerTensorGranularity(),
+            qparam_calculator_cls=qparam_calculator_cls,
+        )
+        return QuantizerConfig(
+            global_config=ModuleQuantizerConfig(
+                op_state_spec={"weight": default_weight_quantization_spec()},
+                op_input_spec={"*": activation_spec},
+                op_output_spec=None,
+            )
+        ).set_execution_mode(execution_mode)
+
+    @staticmethod
+    def _prepare(
+        config: QuantizerConfig, example_input: torch.Tensor
+    ) -> tuple[Quantizer, nn.Module]:
+        torch.manual_seed(0)
+        quantizer = Quantizer(SimpleLinearModel().eval(), config)
+        return quantizer, quantizer.prepare((example_input,))
+
+    @staticmethod
+    def _observe(
+        quantizer: Quantizer,
+        prepared_model: nn.Module,
+        observing_mode: str,
+        batches: list[torch.Tensor],
+    ) -> None:
+        """Run ``batches`` through the model inside ``calibration_mode`` or ``training_mode``."""
+        with getattr(quantizer, observing_mode)(), torch.no_grad():
+            for batch in batches:
+                prepared_model(batch)
+
+    @staticmethod
+    def _activation_calculators(prepared_model: nn.Module) -> list[nn.Module]:
+        return [
+            m.qparams_calculator
+            for m in prepared_model.modules()
+            if isinstance(m, FakeQuantizeImplBase)
+            and m.quantization_target == CompressionTargetTensor.ACTIVATION
+        ]
+
+    @staticmethod
+    def _activation_scales(prepared_model: nn.Module) -> list[torch.Tensor]:
+        return [
+            calculator.scale.clone()
+            for calculator in TestCalibrationAfterPrepare._activation_calculators(prepared_model)
+        ]
+
+    @pytest.mark.parametrize("observing_mode", _OBSERVING_MODES)
+    @pytest.mark.parametrize("qparam_calculator_cls", ["moving_average", "global_minmax"])
+    def test_calibrated_scales_independent_of_example_inputs(
+        self, execution_mode, qparam_calculator_cls, observing_mode
+    ):
+        config = self._make_config(execution_mode, qparam_calculator_cls)
+        generator = torch.Generator().manual_seed(0)
+        calibration_data = [torch.rand(4, 64, generator=generator) for _ in range(5)]
+        small_example_input = torch.rand(4, 64, generator=generator)
+        large_example_input = 100 * torch.randn(4, 64, generator=generator)
+
+        scales = []
+        for example_input in (small_example_input, large_example_input):
+            quantizer, prepared_model = self._prepare(config, example_input)
+            self._observe(quantizer, prepared_model, observing_mode, calibration_data)
+            # Calibration must replace the unset marker (+inf/-inf) with real ranges.
+            for calculator in self._activation_calculators(prepared_model):
+                assert torch.isfinite(calculator.running_min).all()
+                assert torch.isfinite(calculator.running_max).all()
+            scales.append(self._activation_scales(prepared_model))
+        scales_small, scales_large = scales
+
+        assert len(scales_small) > 0
+        for scale_small, scale_large in zip(scales_small, scales_large, strict=True):
+            torch.testing.assert_close(scale_small, scale_large)
+
+    @pytest.mark.parametrize("second_observing_mode", _OBSERVING_MODES)
+    @pytest.mark.parametrize("qparam_calculator_cls", ["moving_average", "global_minmax"])
+    def test_second_observing_phase_continues_from_calibrated_range(
+        self, execution_mode, qparam_calculator_cls, second_observing_mode
+    ):
+        """A later calibration_mode or training_mode must update, not replace, calibrated ranges."""
+        config = self._make_config(execution_mode, qparam_calculator_cls)
+        generator = torch.Generator().manual_seed(0)
+        example_input = torch.rand(4, 64, generator=generator)
+        large_batch = 50 * torch.rand(4, 64, generator=generator)
+        small_batch = torch.rand(4, 64, generator=generator)
+
+        quantizer, prepared_model = self._prepare(config, example_input)
+        self._observe(quantizer, prepared_model, "calibration_mode", [large_batch])
+        calibrated_scales = self._activation_scales(prepared_model)
+
+        self._observe(quantizer, prepared_model, second_observing_mode, [small_batch])
+
+        continued_scales = self._activation_scales(prepared_model)
+        assert len(continued_scales) > 0
+        for calibrated, continued in zip(calibrated_scales, continued_scales, strict=True):
+            # Replacing the range with the small batch's would shrink the scale ~50x. Global
+            # min/max keeps it unchanged; the moving average moves it 1% towards the small batch.
+            torch.testing.assert_close(continued, calibrated, rtol=0.05, atol=0.0)
+
+    def test_loaded_state_dict_range_is_updated_not_replaced(self, execution_mode):
+        """Resuming calibration from a loaded state_dict must keep the loaded range."""
+        generator = torch.Generator().manual_seed(0)
+        example_input = torch.rand(4, 64, generator=generator)
+        large_batch = 50 * torch.rand(4, 64, generator=generator)
+        small_batch = torch.rand(4, 64, generator=generator)
+
+        def prepare() -> tuple[Quantizer, nn.Module]:
+            torch.manual_seed(0)
+            quantizer = Quantizer(SimpleLinearModel().eval(), _make_w8a8_config(execution_mode))
+            return quantizer, quantizer.prepare((example_input,))
+
+        quantizer, prepared_model = prepare()
+        with quantizer.calibration_mode(), torch.no_grad():
+            prepared_model(large_batch)
+        state_dict = prepared_model.state_dict()
+        calibrated_scales = self._activation_scales(prepared_model)
+
+        quantizer, prepared_model = prepare()
+        prepared_model.load_state_dict(state_dict)
+        with quantizer.calibration_mode(), torch.no_grad():
+            prepared_model(small_batch)
+
+        resumed_scales = self._activation_scales(prepared_model)
+        assert len(resumed_scales) > 0
+        for calibrated, resumed in zip(calibrated_scales, resumed_scales, strict=True):
+            # The moving average moves 1% towards the small batch, so the scale stays close.
+            torch.testing.assert_close(resumed, calibrated, rtol=0.05, atol=0.0)
+
+    def test_partial_load_without_ranges_does_not_keep_prepare_range(self, execution_mode):
+        """A ``strict=False`` load without range keys (e.g. weights only) must not keep the
+        range observed in ``prepare()``."""
+        config = _make_w8a8_config(execution_mode)
+        generator = torch.Generator().manual_seed(0)
+        calibration_data = [torch.rand(4, 64, generator=generator) for _ in range(5)]
+        small_example_input = torch.rand(4, 64, generator=generator)
+        large_example_input = 100 * torch.randn(4, 64, generator=generator)
+
+        quantizer, calibrated_model = self._prepare(config, small_example_input)
+        self._observe(quantizer, calibrated_model, "calibration_mode", calibration_data)
+        expected_scales = self._activation_scales(calibrated_model)
+
+        quantizer, prepared_model = self._prepare(config, large_example_input)
+        prepared_model.load_state_dict(dict(calibrated_model.named_parameters()), strict=False)
+        self._observe(quantizer, prepared_model, "calibration_mode", calibration_data)
+
+        scales = self._activation_scales(prepared_model)
+        assert len(scales) > 0
+        for expected, scale in zip(expected_scales, scales, strict=True):
+            torch.testing.assert_close(scale, expected)
+
+    def test_uncalibrated_checkpoint_does_not_keep_prepare_range(self, execution_mode):
+        """Calibrating after reloading a checkpoint saved before calibration starts afresh."""
+        config = _make_w8a8_config(execution_mode)
+        generator = torch.Generator().manual_seed(0)
+        calibration_data = [torch.rand(4, 64, generator=generator) for _ in range(5)]
+        small_example_input = torch.rand(4, 64, generator=generator)
+        large_example_input = 100 * torch.randn(4, 64, generator=generator)
+
+        quantizer, prepared_model = self._prepare(config, small_example_input)
+        self._observe(quantizer, prepared_model, "calibration_mode", calibration_data)
+        expected_scales = self._activation_scales(prepared_model)
+
+        _, uncalibrated_model = self._prepare(config, large_example_input)
+        state_dict = uncalibrated_model.state_dict()
+        torch.manual_seed(0)
+        quantizer = Quantizer(SimpleLinearModel().eval(), config)
+        prepared_model = quantizer.prepare((large_example_input,), state_dict=state_dict)
+        self._observe(quantizer, prepared_model, "calibration_mode", calibration_data)
+
+        scales = self._activation_scales(prepared_model)
+        assert len(scales) > 0
+        for expected, scale in zip(expected_scales, scales, strict=True):
+            torch.testing.assert_close(scale, expected)
+
+    @pytest.mark.parametrize("float_range", [[-1.0, 1.0], [None, 1.0]], ids=["both", "one_sided"])
+    def test_fixed_float_range_keeps_finite_running_range(self, execution_mode, float_range):
+        """With fixed ``float_range`` bounds, calibrated running ranges are finite.
+
+        Both bounds fixed: prepare() skips the reset. One bound fixed: the reset runs and the
+        first calibration batch replaces the marker.
+        """
+        activation_spec = QuantizationSpec(dtype=torch.int8, float_range=float_range)
+        config = QuantizerConfig(
+            global_config=ModuleQuantizerConfig(
+                op_state_spec={"weight": default_weight_quantization_spec()},
+                op_input_spec={"*": activation_spec},
+                op_output_spec=None,
+            )
+        ).set_execution_mode(execution_mode)
+        quantizer, prepared_model = self._prepare(config, torch.randn(4, 64))
+        self._observe(quantizer, prepared_model, "calibration_mode", [torch.rand(4, 64)])
+
+        calculators = self._activation_calculators(prepared_model)
+        assert len(calculators) > 0
+        for calculator in calculators:
+            assert torch.isfinite(calculator.running_min).all()
+            assert torch.isfinite(calculator.running_max).all()
+
+    def test_prepared_model_runs_without_calibration(self, execution_mode):
+        """prepare() unsets the running range but keeps the qparams from ``example_inputs``."""
+        example_input = torch.rand(4, 64)
+        _, prepared_model = self._prepare(_make_w8a8_config(execution_mode), example_input)
+
+        calculators = self._activation_calculators(prepared_model)
+        assert len(calculators) > 0
+        for calculator in calculators:
+            assert torch.isposinf(calculator.running_min).all()
+            assert torch.isneginf(calculator.running_max).all()
+            assert calculator.scale.numel() > 0
+        with torch.no_grad():
+            assert torch.isfinite(prepared_model(example_input)).all()
+
+
+class TestSkippedTensorSummary:
+    """prepare() must summarize tensors left unquantized due to block size incompatibility."""
+
+    @staticmethod
+    def _make_model(depthwise: bool = True) -> nn.Module:
+        class ConvModel(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.conv = nn.Conv2d(128, 128, 1)
+                # Depthwise weight (128, 1, 3, 3) can't be blocked along axis 1.
+                self.dw = nn.Conv2d(128, 128, 3, padding=1, groups=128) if depthwise else None
+                self.pw = nn.Conv2d(128, 72, 1)
+                self.pw2 = nn.Conv2d(72, 128, 1)  # weight (128, 72, 1, 1)
+                self.fc = nn.Linear(128, 10)
+
+            def forward(self, x):
+                x = self.conv(x)
+                if self.dw is not None:
+                    x = self.dw(x)
+                x = self.pw2(self.pw(x))
+                return self.fc(x.mean((2, 3)))
+
+        return ConvModel().eval()
+
+    def test_summary_warning_counts_skipped_tensors(self, execution_mode, caplog):
+        config = QuantizerConfig.presets.w4_per_block(
+            block_size=128, axis=1, execution_mode=execution_mode
+        )
+        with pytest.warns(UserWarning, match=r"left 2 tensor\(s\) unquantized") as record:
+            Quantizer(self._make_model(), config).prepare((torch.randn(1, 128, 8, 8),))
+
+        assert len([w for w in record if "unquantized" in str(w.message)]) == 1
+        # The details the summary points to: one log record per skipped tensor.
+        skipped_logs = [
+            r.getMessage() for r in caplog.records if "Skipping quantization" in r.getMessage()
+        ]
+        assert len(skipped_logs) == 2
+        assert any("'dw.weight'" in message for message in skipped_logs)
+
+    def test_no_summary_when_nothing_skipped(self, execution_mode):
+        config = QuantizerConfig.presets.w4_per_block(
+            block_size=8, axis=1, execution_mode=execution_mode
+        )
+        with warnings.catch_warnings(record=True) as record:
+            warnings.simplefilter("always")
+            Quantizer(self._make_model(depthwise=False), config).prepare(
+                (torch.randn(1, 128, 8, 8),)
+            )
+        assert not [w for w in record if "unquantized" in str(w.message)]
+
+
+class TestPerBlockActivationQuantization:
+    """Per-block activation quantization is supported for prepare/simulation but
+    is not exportable."""
+
+    class _TwoConvModel(nn.Module):
+        def __init__(self, channels: int = 32) -> None:
+            super().__init__()
+            self.conv1 = nn.Conv2d(channels, channels, 3, padding=1)
+            self.conv2 = nn.Conv2d(channels, channels, 3, padding=1)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.conv2(self.conv1(x))
+
+    @staticmethod
+    def _make_per_block_activation_config(
+        execution_mode: str, weight_axis: int = 1, activation_axis: int = -1
+    ) -> QuantizerConfig:
+        return QuantizerConfig(
+            global_config=ModuleQuantizerConfig(
+                op_state_spec={
+                    "weight": QuantizationSpec(
+                        dtype=torch.int8,
+                        qscheme=QuantizationScheme.SYMMETRIC,
+                        granularity=PerBlockGranularity(axis=weight_axis, block_size=16),
+                    )
+                },
+                op_input_spec={
+                    "*": QuantizationSpec(
+                        dtype=torch.int8,
+                        qscheme=QuantizationScheme.SYMMETRIC,
+                        granularity=PerBlockGranularity(axis=activation_axis, block_size=16),
+                    )
+                },
+                op_output_spec=None,
+            ),
+        ).set_execution_mode(execution_mode)
+
+    @pytest.mark.parametrize(
+        "weight_axis,expected_weight_scale_shape,activation_axis,expected_activation_scale_shape",
+        [
+            (1, (32, 2, 1, 1), 1, (1, 2, 16, 16)),
+            (0, (2, 32, 1, 1), -1, (1, 32, 16, 1)),
+        ],
+    )
+    def test_per_block_scale_shape(
+        self,
+        execution_mode,
+        weight_axis,
+        expected_weight_scale_shape,
+        activation_axis,
+        expected_activation_scale_shape,
+    ):
+        """Weight and Activations should use respective logic for block_size"""
+        config = self._make_per_block_activation_config(
+            execution_mode, weight_axis, activation_axis
+        )
+
+        example_input = torch.randn(1, 32, 16, 16)
+        quantizer = Quantizer(self._TwoConvModel(), config)
+        prepared_model = quantizer.prepare((example_input,))
+        prepared_model(example_input)
+
+        act_scale_shapes = {
+            tuple(m.calculate_qparams()[0].shape)
+            for m in prepared_model.modules()
+            if isinstance(m, FakeQuantizeImplBase)
+            and m.quantization_target == CompressionTargetTensor.ACTIVATION
+            and not m.is_disabled()
+        }
+        assert act_scale_shapes == {expected_activation_scale_shape}, (
+            f"Expected activation scale shape {expected_activation_scale_shape}, "
+            f"got {act_scale_shapes}"
+        )
+
+        weight_scale_shapes = {
+            tuple(m.calculate_qparams()[0].shape)
+            for m in prepared_model.modules()
+            if isinstance(m, FakeQuantizeImplBase)
+            and m.quantization_target == CompressionTargetTensor.WEIGHT
+            and not m.is_disabled()
+        }
+        assert weight_scale_shapes == {expected_weight_scale_shape}, (
+            f"Expected weight scale shape {expected_weight_scale_shape}, got {weight_scale_shapes}"
+        )
+
+    @pytest.mark.parametrize(
+        "backend",
+        [
+            pytest.param(ExportBackend.CoreAI, marks=pytest.mark.requires_coreai),
+            ExportBackend.CoreML,
+        ],
+    )
+    def test_finalize_rejects_per_block_activation(self, execution_mode, backend):
+        config = self._make_per_block_activation_config(execution_mode)
+        quantizer = Quantizer(SimpleLinearModel(), config)
+
+        prepared_model = quantizer.prepare((torch.randn(4, 64),))
+        prepared_model(torch.randn(4, 64))
+
+        with pytest.raises(Exception, match="does not support PerBlockGranularity on activation"):
+            quantizer.finalize(prepared_model, backend=backend)
+
+
+class TestInt6Uint6Quantization:
+    """``torch.int6`` and ``torch.uint6`` are only supported for the Torch backend for now."""
+
+    @pytest.mark.parametrize("dtype", [torch.int6, torch.uint6], ids=["int6", "uint6"])
+    @pytest.mark.parametrize("target", ["weight", "activation"])
+    def test_finalize_supports_6bit_only_for_torch_backend(self, execution_mode, dtype, target):
+        if target == "weight":
+            weight_dtype, act_dtype = dtype, None
+        else:
+            weight_dtype, act_dtype = torch.int8, dtype
+        config = make_quant_config(
+            weight_dtype=weight_dtype, act_dtype=act_dtype, execution_mode=execution_mode
+        )
+        quantizer = Quantizer(SimpleLinearModel(), config)
+        example_input = torch.randn(4, 64)
+        prepared_model = quantizer.prepare((example_input,))
+        prepared_output = prepared_model(example_input)
+
+        for backend in (ExportBackend.CoreAI, ExportBackend.CoreML):
+            with pytest.raises(NotImplementedError, match=str(dtype)):
+                quantizer.finalize(prepared_model, backend=backend)
+        # No explicit model: the check falls back to the quantizer's own prepared model.
+        with pytest.raises(NotImplementedError, match=str(dtype)):
+            quantizer.finalize(backend=ExportBackend.CoreAI)
+
+        finalized = quantizer.finalize(prepared_model, backend=ExportBackend.Torch)
+        torch.testing.assert_close(finalized(example_input), prepared_output)
+
+
+class TestIntegerE8M0Quantization:
+    """int8 with e8m0 scales runs in torch at any granularity; built-in export rejects it."""
+
+    @staticmethod
+    def _int8_e8m0_spec(granularity: QuantizationGranularity) -> QuantizationSpec:
+        return QuantizationSpec(
+            dtype=torch.int8,
+            qscheme=QuantizationScheme.SYMMETRIC,
+            granularity=granularity,
+            scale_dtype=torch.float8_e8m0fnu,
+        )
+
+    @staticmethod
+    def _e8m0_fake_quants(model: nn.Module) -> list[FakeQuantizeImplBase]:
+        return [
+            m
+            for m in model.modules()
+            if isinstance(m, FakeQuantizeImplBase)
+            and m.qparams_calculator.scale_dtype == torch.float8_e8m0fnu
+        ]
+
+    @classmethod
+    def _make_config(cls, execution_mode: str, target: str) -> QuantizerConfig:
+        """int8 with e8m0 scales on per-block weights or on per-tensor activations."""
+        is_weight = target == "weight"
+        return QuantizerConfig(
+            global_config=ModuleQuantizerConfig(
+                op_state_spec={
+                    "weight": cls._int8_e8m0_spec(PerBlockGranularity(axis=1, block_size=32))
+                    if is_weight
+                    else default_weight_quantization_spec()
+                },
+                op_input_spec=None
+                if is_weight
+                else {"*": cls._int8_e8m0_spec(PerTensorGranularity())},
+                op_output_spec=None,
+            )
+        ).set_execution_mode(execution_mode)
+
+    @pytest.mark.parametrize("target", ["weight", "activation"])
+    def test_scales_are_powers_of_two(self, execution_mode, target):
+        quantizer = Quantizer(SimpleLinearModel(), self._make_config(execution_mode, target))
+        prepared_model = quantizer.prepare((torch.randn(4, 64),))
+        with quantizer.calibration_mode():
+            prepared_model(torch.randn(4, 64))
+        prepared_model(torch.randn(4, 64))
+
+        scales = [m.calculate_qparams()[0] for m in self._e8m0_fake_quants(prepared_model)]
+        assert scales, f"No e8m0 FakeQuantize modules for target={target}"
+        for scale in scales:
+            assert torch.equal(scale.log2(), scale.log2().round())
+
+    @pytest.mark.parametrize("target", ["weight", "activation"])
+    @pytest.mark.parametrize(
+        "backend,is_supported",
+        [
+            (ExportBackend.CoreAI, False),
+            (ExportBackend.CoreML, False),
+            (ExportBackend.Torch, True),
+        ],
+    )
+    def test_finalize_rejects_non_torch_backends(
+        self, execution_mode, target, backend, is_supported
+    ):
+        quantizer = Quantizer(SimpleLinearModel(), self._make_config(execution_mode, target))
+        prepared_model = quantizer.prepare((torch.randn(4, 64),))
+        prepared_model(torch.randn(4, 64))
+
+        if is_supported:
+            assert quantizer.finalize(prepared_model, backend=backend) is not None
+        else:
+            with pytest.raises(NotImplementedError, match="float8_e8m0fnu"):
+                quantizer.finalize(prepared_model, backend=backend)
+
+    def test_graph_relu_output_keeps_symmetric_scheme(self):
+        """relu's asymmetric proposal yields to the symmetric scheme an e8m0 spec requires."""
+        config = QuantizerConfig(
+            global_config=ModuleQuantizerConfig(
+                op_state_spec={"weight": default_weight_quantization_spec()},
+                op_input_spec=None,
+                op_output_spec={"*": self._int8_e8m0_spec(PerTensorGranularity())},
+            )
+        ).set_execution_mode("graph")
+        model = nn.Sequential(nn.Linear(64, 64), nn.ReLU())
+
+        prepared_model = Quantizer(model, config).prepare((torch.randn(4, 64),))
+
+        e8m0_qschemes = {m.qscheme for m in self._e8m0_fake_quants(prepared_model)}
+        assert e8m0_qschemes == {QuantizationScheme.SYMMETRIC}
+
+    def test_graph_shared_observer_keeps_symmetric_scheme(self):
+        """sigmoid's asymmetric proposal yields to the e8m0 scale its consumer brings in."""
+        int8_spec = QuantizationSpec(
+            dtype=torch.int8,
+            qscheme=QuantizationScheme.SYMMETRIC,
+            granularity=PerTensorGranularity(),
+        )
+        config = QuantizerConfig(
+            global_config=ModuleQuantizerConfig(
+                op_state_spec={"weight": default_weight_quantization_spec()},
+                op_input_spec=None,
+                op_output_spec={"*": int8_spec},
+            ),
+            module_name_configs={
+                "2": ModuleQuantizerConfig(
+                    op_state_spec={"weight": default_weight_quantization_spec()},
+                    op_input_spec={"*": self._int8_e8m0_spec(PerTensorGranularity())},
+                    op_output_spec=None,
+                )
+            },
+        ).set_execution_mode("graph")
+        # sigmoid's output and the second Linear's input share one observer.
+        model = nn.Sequential(nn.Linear(64, 64), nn.Sigmoid(), nn.Linear(64, 64))
+
+        prepared_model = Quantizer(model, config).prepare((torch.randn(4, 64),))
+
+        e8m0_qschemes = {m.qscheme for m in self._e8m0_fake_quants(prepared_model)}
+        assert e8m0_qschemes == {QuantizationScheme.SYMMETRIC}
 
 
 class TestSharedWeightQuantization:

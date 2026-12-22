@@ -4,41 +4,42 @@
 # be found in the LICENSE file or at https://opensource.org/licenses/BSD-3-Clause
 
 import logging
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from functools import partial
 from typing import Any, Literal
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.fx import Node
+from torch.fx.experimental.symbolic_shapes import statically_known_true
 from torch.fx.passes.utils.matcher_utils import InternalMatch
 from torch.fx.passes.utils.matcher_with_name_node_map_utils import (
     SubgraphMatcherWithNameNodeMap,
 )
 from torch.fx.passes.utils.source_matcher_utils import SourcePartition
-from torchao.quantization.pt2e import WrapperModule, find_sequential_partitions
+from torchao.quantization.pt2e import WrapperModule
 from torchao.quantization.pt2e.quantizer import (
-    FixedQParamsQuantizationSpec,
     QuantizationAnnotation,
     QuantizationSpec as TorchAOQuantizationSpec,
-    SharedQuantizationSpec as _SharedQuantizationSpec,
     get_module_name_filter,
 )
 from torchao.quantization.pt2e.quantizer.quantizer import Q_ANNOTATION_KEY
 
 from coreai_opt._utils.config_utils import (
-    ALL_TENSORS as _ALL_TENSORS,
-    ConfigLevel as _ConfigLevel,
+    ALL_TENSORS,
+    ConfigLevel,
     get_last_matching_spec,
 )
 from coreai_opt._utils.fx_utils import (
     get_local_state_name,
     get_module_boundary_nodes,
+    get_node_type,
     is_coreai_compressed_state_node,
 )
 from coreai_opt._utils.python_utils import get_fn_arg_names
-from coreai_opt._utils.version_utils import version_ge as _version_ge
+from coreai_opt._utils.version_utils import version_ge
 from coreai_opt.config.compression_config import ModuleConfigDict
 from coreai_opt.config.spec import CompressionTargetTensor
 from coreai_opt.quantization.config import ModuleQuantizerConfig
@@ -46,7 +47,10 @@ from coreai_opt.quantization.config.quantization_config import (
     _ACTIVATION_SPEC_DICT,
     _STATE_SPEC_DICT,
 )
-from coreai_opt.quantization.spec import QuantizationSpec
+from coreai_opt.quantization.spec import (
+    QuantizationScheme,
+    QuantizationSpec,
+)
 
 from ._annotation_config import AnnotationConfig, AnnotationContext
 
@@ -84,7 +88,7 @@ def _get_aten_graph_module_for_pattern(
         )
 
     exported_program = torch.export.export(pattern, example_inputs, kwargs, strict=False)
-    if _version_ge(torch, "2.9"):
+    if version_ge(torch, "2.9"):
         aten_pattern = exported_program.module(check_guards=False)
     else:
         aten_pattern = exported_program.module()
@@ -131,43 +135,53 @@ _supported_activations = (
     F.hardsigmoid,
 )
 
-_tanh_qspec = FixedQParamsQuantizationSpec(
-    dtype=torch.uint8,
-    scale=2.0 / 256.0,
-    zero_point=128,
-    quant_min=0,
-    quant_max=255,
-    qscheme=torch.per_tensor_symmetric,
-)
-
-_sigmoid_qspec = FixedQParamsQuantizationSpec(
-    dtype=torch.uint8,
-    scale=1.0 / 256.0,
-    zero_point=0,
-    quant_min=0,
-    quant_max=255,
-    qscheme=torch.per_tensor_affine,
-)
-
+# Dictionary mapping ops with known output bounds to (qscheme, float_range).
+# float_range elements may be None to leave that side data-driven.
 _fixed_q_params_ops = {
-    torch.ops.aten.tanh.default: _tanh_qspec,
-    torch.ops.aten.tanh_.default: _tanh_qspec,
-    torch.ops.aten.sigmoid.default: _sigmoid_qspec,
-    torch.ops.aten.sigmoid_.default: _sigmoid_qspec,
-    torch.ops.aten.hardsigmoid.default: _sigmoid_qspec,
-    torch.ops.aten.hardsigmoid_.default: _sigmoid_qspec,
+    # tanh: bounded to [-1, 1]
+    torch.ops.aten.tanh.default: (QuantizationScheme.SYMMETRIC, (-1.0, 1.0)),
+    torch.ops.aten.tanh_.default: (QuantizationScheme.SYMMETRIC, (-1.0, 1.0)),
+    # sigmoid: bounded to [0, 1]
+    torch.ops.aten.sigmoid.default: (QuantizationScheme.ASYMMETRIC, (0.0, 1.0)),
+    torch.ops.aten.sigmoid_.default: (QuantizationScheme.ASYMMETRIC, (0.0, 1.0)),
+    # hardsigmoid: bounded to [0, 1]
+    torch.ops.aten.hardsigmoid.default: (QuantizationScheme.ASYMMETRIC, (0.0, 1.0)),
+    torch.ops.aten.hardsigmoid_.default: (QuantizationScheme.ASYMMETRIC, (0.0, 1.0)),
+    # relu: always >= 0, upper bound is data-driven
+    torch.ops.aten.relu.default: (QuantizationScheme.ASYMMETRIC, (0.0, None)),
+    torch.ops.aten.relu_.default: (QuantizationScheme.ASYMMETRIC, (0.0, None)),
+    # relu6: clipped to [0, 6]
+    torch.ops.aten.relu6.default: (QuantizationScheme.ASYMMETRIC, (0.0, 6.0)),
+    torch.ops.aten.relu6_.default: (QuantizationScheme.ASYMMETRIC, (0.0, 6.0)),
+    # softmax: bounded to [0, 1] regardless of dim
+    torch.ops.aten.softmax.int: (QuantizationScheme.ASYMMETRIC, (0.0, 1.0)),
+    torch.ops.aten._softmax.default: (QuantizationScheme.ASYMMETRIC, (0.0, 1.0)),
 }
 
-_always_affine_ops = (
-    torch.ops.aten.relu.default,
-    torch.ops.aten.relu_.default,
-    torch.ops.aten.relu6.default,
-    torch.ops.aten.relu6_.default,
+# hardtanh bounds are configurable via node arguments; handled separately.
+_hardtanh_ops = (
+    torch.ops.aten.hardtanh.default,
+    torch.ops.aten.hardtanh_.default,
 )
+
+
+def softmax(input: torch.Tensor) -> torch.Tensor:
+    """Softmax with ``dim`` bound, since ``F.softmax`` warns on an implicit ``dim``.
+
+    The pattern matcher ignores literal arguments, so the choice of ``dim`` here does not
+    restrict which models match.
+
+    Note:
+        This function is deliberately named ``softmax`` so its ``__name__`` lines up with what
+        ``F.softmax`` would have provided, since pattern names are built from ``__name__``.
+        ``functools.partial(F.softmax, dim=-1)`` would not work because a partial object has
+        no ``__name__``.
+    """
+    return F.softmax(input, dim=-1)
 
 
 # These activation functions don't have an inplace argument
-_supported_activations_no_inplace = (F.gelu, F.sigmoid, F.logsigmoid, F.tanh)
+_supported_activations_no_inplace = (F.gelu, F.sigmoid, F.logsigmoid, F.tanh, softmax)
 
 
 # Map of dimension to convolution and convtranspose functions
@@ -182,135 +196,12 @@ def is_node_annotated(node: Node) -> bool:
     return node and Q_ANNOTATION_KEY in node.meta and node.meta[Q_ANNOTATION_KEY]._annotated
 
 
-def is_any_annotated(nodes: list[Node]) -> bool:
-    """
-    Given a list of nodes (that represents an operator pattern),
-    check if any of the node is annotated, return True if any of the node
-    is annotated, otherwise return False.
-    """
-    return any(is_node_annotated(node) for node in nodes)
-
-
-def is_all_annotated(nodes: list[Node]) -> bool:
-    """
-    Given a list of nodes (that represents an operator pattern),
-    return True if all of the node is annotated, otherwise return False.
-    """
-    return all(is_node_annotated(node) for node in nodes)
-
-
-def mark_nodes_as_annotated(nodes: Iterable[Node]) -> None:
-    for node in nodes:
-        if node is not None:
-            if Q_ANNOTATION_KEY not in node.meta:
-                node.meta[Q_ANNOTATION_KEY] = QuantizationAnnotation()
-            node.meta[Q_ANNOTATION_KEY]._annotated = True
-
-
-def _propagate_qscheme_to_child_nodes(
-    root_node: torch.fx.Node,
-    qscheme: torch.qscheme,
-    shared_observer_nodes: set[torch.fx.Node] | None = None,
-) -> None:
-    """
-    Given a qscheme, propagate the qscheme to all applicable children. Any input qspecs
-    which are not shared qspecs will have qschemes updated. The propagation logic
-    continues downwards through the graph until we encounter a non-shared observer op.
-    """
-    nodes_to_propagate = [(root_node, user) for user in root_node.users.keys()]
-    while nodes_to_propagate:
-        parent, curr_node = nodes_to_propagate.pop(0)
-        if not is_node_annotated(curr_node):
-            continue
-        curr_input_qspec = curr_node.meta[Q_ANNOTATION_KEY].input_qspec_map.get(parent)
-        if curr_input_qspec is None:
-            continue
-        if (
-            isinstance(curr_input_qspec, _SharedQuantizationSpec)
-            and root_node not in curr_input_qspec.edge_or_node
-        ):
-            # This is a case in which we encounter a multi input op which already has a
-            # shared input qspec referencing a different edge. Here, we will not update
-            # the qscheme since it would unnecessarily constrain the range of the other
-            # edge. Here, there is the possiblity of having back to back quantize
-            # dequantize ops inserted.
-            continue
-        if not isinstance(curr_input_qspec, _SharedQuantizationSpec):
-            adjusted_qspec = TorchAOQuantizationSpec(
-                observer_or_fake_quant_ctr=curr_input_qspec.observer_or_fake_quant_ctr,
-                dtype=curr_input_qspec.dtype,
-                qscheme=qscheme,
-                quant_min=curr_input_qspec.quant_min,
-                quant_max=curr_input_qspec.quant_max,
-            )
-            curr_node.meta[Q_ANNOTATION_KEY].input_qspec_map[parent] = adjusted_qspec
-
-        if curr_node in shared_observer_nodes:
-            nodes_to_propagate.extend([(curr_node, user) for user in curr_node.users.keys()])
-
-
-def adjust_output_qspec_for_qscheme_and_propagate(
-    node: torch.fx.Node, shared_observer_nodes: set[torch.fx.Node]
-) -> None:
-    """
-    Adjust output quantization spec for ops which can use fixed qparams
-    or ops for which we can use affine quantization mode during
-    symmetric quantization because their output is always positive.
-    Propagate the updated qscheme to input qspecs of child ops.
-
-    Args:
-        node: The node whose output qspec should be updated if necessary
-        shared_observer_nodes: Set of shared observer nodes for which adjusted qschemes
-            should propagate through
-    """
-    if not is_node_annotated(node):
-        return
-
-    qspec = node.meta[Q_ANNOTATION_KEY].output_qspec
-    if qspec is None:
-        return
-
-    # ReLU6 activation maps to torch.ops.aten.hardtanh.default with
-    # min_val = 0 and max_val = 6
-    is_always_affine_op = node.target in _always_affine_ops or (
-        node.target in [torch.ops.aten.hardtanh.default, torch.ops.aten.hardtanh_.default]
-        and node.args[1] == 0  # min_val, corresponding to ReLU6
-        and node.args[2] == 6  # max_val, corresponding to ReLU6
-    )
-
-    adjusted_qspec = None
-    if node.target in _fixed_q_params_ops:
-        adjusted_qspec = TorchAOQuantizationSpec(
-            observer_or_fake_quant_ctr=qspec.observer_or_fake_quant_ctr,
-            dtype=qspec.dtype,
-            qscheme=_fixed_q_params_ops[node.target].qscheme,
-            quant_min=qspec.quant_min,
-            quant_max=qspec.quant_max,
-        )
-        # FIXME: Because of a bug in PyTorch in function _create_obs_or_fq_from_qspec
-        #        in module torch/ao/quantization/fx/prepare.py  which creates a
-        #        FixedQParamsFakeQuantize partial, instead of an instance, we cannot
-        #        actually create FixedQParamsQuantizationSpec
-    elif is_always_affine_op:
-        adjusted_qspec = TorchAOQuantizationSpec(
-            observer_or_fake_quant_ctr=qspec.observer_or_fake_quant_ctr,
-            dtype=qspec.dtype,
-            qscheme=torch.per_tensor_affine,
-            quant_min=qspec.quant_min,
-            quant_max=qspec.quant_max,
-        )
-
-    if adjusted_qspec is not None:
-        node.meta[Q_ANNOTATION_KEY].output_qspec = adjusted_qspec
-        _propagate_qscheme_to_child_nodes(node, adjusted_qspec.qscheme, shared_observer_nodes)
-
-
 def _get_weighted_mod_pattern(
     mod_fn: Callable,
     example_inputs: tuple[torch.Tensor, ...],
     act_fn: Callable | None = None,
     act_in_place: bool = False,
-) -> torch.nn.Module:
+) -> torch.fx.GraphModule:
     """
     Returns an aten graph corresponding to a sequence of these ops:
     input -> weighted_mod -> activation -> output
@@ -328,7 +219,6 @@ def _get_weighted_mod_pattern(
         output = mod_out
         node_dict = {
             "input": input,
-            "mod": mod_out,
             "weight": weight,
             "bias": bias,
         }
@@ -346,7 +236,7 @@ def _get_weighted_mod_bn_pattern(
     example_inputs: tuple[torch.Tensor, ...],
     act_fn: Callable | None = None,
     act_in_place: bool = False,
-) -> torch.nn.Module:
+) -> torch.fx.GraphModule:
     """
     Returns an aten graph corresponding to a sequence of these ops:
     input -> weighted_mod -> batch_norm -> activation -> output
@@ -369,7 +259,6 @@ def _get_weighted_mod_bn_pattern(
 
         node_dict = {
             "input": input,
-            "mod": mod_out,
             "bn": bn_out,
             "weight": weight,
             "bias": bias,
@@ -471,61 +360,66 @@ def _create_module_graph_pattern(
     )
 
 
+def _get_conv_fns(conv_dim: int, is_transpose: bool) -> list[Callable]:
+    """Return the conv functions to trace patterns from, one per aten overload of the conv.
+
+    A conv with integer padding exports as ``aten.convNd.default``, while one with string
+    padding ("same" / "valid") exports as ``aten.convNd.padding``.
+    Transposed convs only accept integer padding.
+    """
+    if is_transpose:
+        assert conv_dim in _conv_transpose_fn_map, (
+            f"Dimension {conv_dim} is not supported for ConvTranspose layers."
+        )
+        conv_fns = [_conv_transpose_fn_map[conv_dim]]
+    else:
+        assert conv_dim in _conv_fn_map, (
+            f"Dimension {conv_dim} is not supported for Convolution layers."
+        )
+        conv_fn = _conv_fn_map[conv_dim]
+        conv_fns = [conv_fn, partial(conv_fn, padding="valid")]
+    return conv_fns
+
+
 def get_conv_pattern(
     conv_dim: int,
     is_transpose: bool = False,
     act_fn: Callable | None = None,
     act_in_place: bool = False,
-) -> torch.nn.Module:
+) -> list[torch.fx.GraphModule]:
     """
-    Returns an aten graph corresponding to a sequence of these ops:
+    Returns aten graphs corresponding to a sequence of these ops:
     input -> conv/conv_transpose -> activation -> output
 
+    One graph is returned per conv aten overload (see ``_get_conv_fns``).
     No activation is used if ``act_fn`` is ``None``.
     ``act_fn`` is an activation function from _supported_activations or
     _supported_activations_no_inplace
     """
-    if is_transpose:
-        assert conv_dim in _conv_transpose_fn_map, (
-            f"Dimension {conv_dim} is not supported for ConvTranspose layers."
-        )
-    else:
-        assert conv_dim in _conv_fn_map, (
-            f"Dimension {conv_dim} is not supported for Convolution layers."
-        )
-
-    conv_func = _conv_transpose_fn_map[conv_dim] if is_transpose else _conv_fn_map[conv_dim]
-
     example_inputs = (
         torch.randn(1, 1, *[3] * conv_dim),  # input
         torch.randn(1, 1, *[1] * conv_dim),  # conv weight
         torch.randn(1),  # conv bias
     )
-    return _get_weighted_mod_pattern(conv_func, example_inputs, act_fn, act_in_place)
+    patterns = []
+    for conv_fn in _get_conv_fns(conv_dim, is_transpose):
+        pattern_gm = _get_weighted_mod_pattern(conv_fn, example_inputs, act_fn, act_in_place)
+        patterns.append(pattern_gm)
+    return patterns
 
 
 def get_conv_bn_pattern(
     conv_dim: int, is_transpose: bool, act_fn: Callable | None = None, act_in_place: bool = False
-) -> torch.nn.Module:
+) -> list[torch.fx.GraphModule]:
     """
-    Returns an aten graph corresponding to a sequence of these ops:
+    Returns aten graphs corresponding to a sequence of these ops:
     input -> conv -> batch_norm -> activation -> output
 
+    One graph is returned per conv aten overload (see ``_get_conv_fns``).
     No activation is used if ``act_fn`` is ``None``.
     ``act_fn`` is an activation function from _supported_activations or
     _supported_activations_no_inplace
     """
-    if is_transpose:
-        assert conv_dim in _conv_transpose_fn_map, (
-            f"Dimension {conv_dim} is not supported for ConvTranspose layers."
-        )
-    else:
-        assert conv_dim in _conv_fn_map, (
-            f"Dimension {conv_dim} is not supported for Convolution layers."
-        )
-
-    conv_func = _conv_transpose_fn_map[conv_dim] if is_transpose else _conv_fn_map[conv_dim]
-
     example_inputs = (
         torch.randn(1, 1, *[3] * conv_dim),  # input
         torch.randn(1, 1, *[1] * conv_dim),  # conv weight
@@ -535,7 +429,11 @@ def get_conv_bn_pattern(
         torch.randn(1),  # bn_run_mean
         torch.randn(1),  # bn_run_var
     )
-    return _get_weighted_mod_bn_pattern(conv_func, example_inputs, act_fn, act_in_place)
+    patterns = []
+    for conv_fn in _get_conv_fns(conv_dim, is_transpose):
+        pattern_gm = _get_weighted_mod_bn_pattern(conv_fn, example_inputs, act_fn, act_in_place)
+        patterns.append(pattern_gm)
+    return patterns
 
 
 def get_linear_pattern(
@@ -595,26 +493,11 @@ def get_embedding_pattern() -> torch.nn.Module:
         output = mod_out
         node_dict = {
             "input": input,
-            "mod": mod_out,
             "weight": weight,
         }
         return output, node_dict
 
     return _get_aten_graph_module_for_pattern(WrapperModule(_embedding), example_inputs)
-
-
-def find_consumers(
-    pattern_nodes: Iterable[torch.fx.Node], target_nodes: list[torch.fx.Node]
-) -> set[torch.fx.Node]:
-    """Find all nodes that take as input any of the target nodes"""
-    consumers = []
-    for node in pattern_nodes:
-        if node is None:
-            continue
-        for arg in node.all_input_nodes:
-            if arg in target_nodes:
-                consumers.append(node)
-    return set(consumers)
 
 
 def _is_fx_node_floating_point(node: torch.fx.Node) -> bool:
@@ -634,6 +517,26 @@ def _is_fx_node_floating_point(node: torch.fx.Node) -> bool:
             # Only quantize floating-point activations, skip integers, SymInt etc
             return fake_tensor.dtype.is_floating_point
     return False
+
+
+def _is_fx_node_single_element_tensor(node: torch.fx.Node) -> bool:
+    """
+    Check if a fx node is a floating-point tensor with at most one element.
+
+    Such tensors, activations and states alike, are not quantized, matching eager mode,
+    which skips any tensor with ``numel() <= 1``.
+
+    Args:
+        node: The FX node to check
+
+    Returns:
+        bool: True if node is a floating-point tensor known to have at most one element,
+            False otherwise.
+    """
+    if not _is_fx_node_floating_point(node):
+        return False
+    # A dynamic numel is a SymInt; only skip when it is provably at most one.
+    return bool(statically_known_true(node.meta["val"].numel() <= 1))
 
 
 def _get_state_aliases(
@@ -659,6 +562,7 @@ def _warn_non_quantizable_tensor_setting(
     spec_type: Literal["input", "output", "state"],
     identifier: int | str,
     spec_dict: dict[str | int, TorchAOQuantizationSpec | None],
+    spec_scope: Literal["op", "module"] = "op",
 ) -> None:
     """
     Warn that the user has configured quantization for a non-floating-point tensor.
@@ -668,8 +572,10 @@ def _warn_non_quantizable_tensor_setting(
         spec_type: Type of spec being configured ("input", "state", or "output")
         identifier: The index or state name used in the config
         spec_dict: The full spec dictionary for context in the warning
+        spec_scope: Whether the spec dictionary is an op-level ("op_*_spec") or
+            module-level ("module_*_spec") config field
     """
-    spec_dict_name = f"op_{spec_type}_spec"
+    spec_dict_name = f"{spec_scope}_{spec_type}_spec"
 
     if isinstance(identifier, int):
         identifier_str = f"idx {identifier}"
@@ -719,7 +625,7 @@ def _get_input_qspec_map(
     op_state_spec = quantization_config.op_state_spec
 
     for idx, node in enumerate(input_and_state_nodes):
-        if not _is_fx_node_floating_point(node):
+        if not _is_fx_node_floating_point(node) or _is_fx_node_single_element_tensor(node):
             # If input/state was specifically configured to set some qspec, log a
             # warning (settings using "*" will not be flagged)
             if idx in op_input_spec:
@@ -811,130 +717,95 @@ def _fill_input_qspec_map_for_input(
         input_qspec_map[input_node] = input_node.meta[Q_ANNOTATION_KEY].output_qspec
 
 
-def _get_output_qspec(
-    node: torch.fx.Node,
-    quantization_config: AnnotationConfig,
-    shared_observer_nodes: set[torch.fx.Node] | None = None,
-) -> TorchAOQuantizationSpec | None:
+def _single_op_partition(node: Node, op_type: str) -> SourcePartition:
+    """Wrap one op node in a ``SourcePartition`` of its own."""
+    input_nodes = [arg for arg in node.all_input_nodes if arg.op != "get_attr"]
+    output_nodes = [node] if node.users else []
+    partition = SourcePartition(
+        nodes=[node], source=op_type, input_nodes=input_nodes, output_nodes=output_nodes
+    )
+    return partition
+
+
+def _find_sequential_partitions(
+    model: torch.fx.GraphModule, op_types: list[str]
+) -> list[tuple[SourcePartition, ...]]:
+    """Find every chain of ops in ``model`` whose op types are ``op_types``, in order.
+
+    Each chain is returned as a tuple with one ``SourcePartition`` per element of
+    ``op_types``, each holding exactly one call_function node.
+
+    This is a local replacement for torchao's ``find_sequential_partitions``: it returns
+    results in the same format, but does not merge unrelated ops into one partition.
+
+    torchao's ``find_sequential_partitions`` gets the ops from torch's
+    ``get_source_partitions``, which can put separate nodes into a single partition: it
+    builds partitions based on the first element of ``node.meta["torch_fn"]``, a name that
+    can be the same for two separate nodes. For example::
+
+        def forward(self, x1, x2):
+            s = x1 + x2           # add:   torch_fn ("add_1", "method_descriptor.add")
+            t = torch.add(s, x2)  # add_1: torch_fn ("add_1", "builtin_function_or_method.add")
+            out = torch.relu(t)   # relu:  only add_1 feeds it
+            return out
+
+    Both adds get the ``torch_fn`` name ``"add_1"``. Writing each partition as the list of
+    its nodes, torchao's ``find_sequential_partitions`` returns:
+
+    - for ``["add"]``: one chain, ``([add, add_1],)``: a single partition holding both adds.
+    - for ``["add", "relu"]``: one chain, ``([add, add_1], [relu])``.
+
+    This function returns:
+
+    - for ``["add"]``: two chains, ``([add],)`` and ``([add_1],)``.
+    - for ``["add", "relu"]``: one chain, ``([add_1], [relu])``.
+
+    So each add gets its own match, and the inputs of both adds are quantized.
     """
-    Get the output qspec which should be associated with the node. Check child nodes
-    first to see if any input qspec is already set, and if so, reuse the qspec.
-    If there are multiple child nodes, the qspec will be the first valid one found when
-    checking all child nodes.
-    When encountering shared observer nodes as child nodes, continue checking their
-    children if no valid input qspec is found.
-    """
-    op_output_spec = quantization_config.op_output_spec
+    chains = []
+    for node in model.graph.nodes:
+        if node.op == "call_function" and get_node_type(node, warn_on_failure=False) == op_types[0]:
+            chains.append([node])
 
-    # Early exit if input node is not floating point dtype
-    if not _is_fx_node_floating_point(node):
-        # Hardcoding for index 0 for now while we only support single output setting
-        if 0 in op_output_spec:
-            _warn_non_quantizable_tensor_setting(node, "output", 0, op_output_spec)
-        return None
+    for op_type in op_types[1:]:
+        extended_chains = []
+        for chain in chains:
+            for user in chain[-1].users:
+                if (
+                    user.op == "call_function"
+                    and get_node_type(user, warn_on_failure=False) == op_type
+                ):
+                    extended_chains.append([*chain, user])
+        chains = extended_chains
 
-    # First read qspec from config without applying it yet.
-    qspec_from_config, _ = get_last_matching_spec([0], op_output_spec)
-
-    # Don't set output qspec if it is specified to be None. If the op has multiple child
-    # ops where a subset of child ops don't have input quantization, we should not
-    # insert a quantizer for the op's output.
-    if qspec_from_config is None:
-        return None
-
-    # Check child ops to see if qspec settings should be taken from them.
-    # Current logic simply uses the first child qspec found as the qspec to use.
-    # This logic might need to be updated to be smarter in how the qspec to use is
-    # determined.
-    if not shared_observer_nodes:
-        shared_observer_nodes = set()
-    nodes_to_check = [user for user in node.users]
-    while nodes_to_check:
-        curr_node = nodes_to_check.pop(0)
-        if (
-            is_node_annotated(curr_node)
-            and curr_node.meta[Q_ANNOTATION_KEY].input_qspec_map.get(node) is not None
-        ):
-            return curr_node.meta[Q_ANNOTATION_KEY].input_qspec_map.get(node)
-        # Check children of shared observer nodes as well in a DFS fashion
-        if curr_node in shared_observer_nodes:
-            nodes_to_check[:0] = curr_node.users
-
-    # If no valid qspec was found, refer to quantization config
-    return qspec_from_config
-
-
-def _propagate_output_qspec(
-    node: torch.fx.Node,
-    output_qspec: TorchAOQuantizationSpec,
-    shared_observer_nodes: set[torch.fx.Node] | None = None,
-):
-    """
-    Propagate output qspec to child ops which are shared observer nodes. These node
-    types should simply echo the qspec which is coming from its input.
-    Propagated specs will be SharedQuantizationSpecs except for the first input qspec
-    that is set, since all subsequent SharedQuantizationSpecs will be referring to the
-    first input qspec set.
-    This function should be called for each annotation function which is defined.
-    """
-    if output_qspec is None or not shared_observer_nodes or not node.users:
-        return
-    if not shared_observer_nodes:
-        shared_observer_nodes = set()
-    spec_to_propagate = output_qspec
-    nodes_to_propagate = [user for user in node.users if user in shared_observer_nodes]
-
-    while nodes_to_propagate:
-        user = nodes_to_propagate.pop(0)
-        # Skip propagation for a node which is already annotated
-        if is_any_annotated([user]):
-            continue
-        input_qspec_map = {}
-        if isinstance(spec_to_propagate, _SharedQuantizationSpec):
-            # If spec to propagate is already a shared qspec, we can simply update all
-            # shared observer inputs and outputs with the shared qspec
-            for input_node in user.all_input_nodes:
-                input_qspec_map[input_node] = spec_to_propagate
-        else:
-            # If spec is not a shared qspec, this is the very first qspec we are
-            # setting. Set the first input to be this qspec, then update
-            # spec_to_propagate to be a shared qspec to be used for all other updates
-            first_user_input = user.all_input_nodes[0]
-            input_qspec_map[first_user_input] = spec_to_propagate
-            spec_to_propagate = _SharedQuantizationSpec((first_user_input, user))
-            for input_node in user.all_input_nodes[1:]:
-                input_qspec_map[input_node] = spec_to_propagate
-
-        user.meta[Q_ANNOTATION_KEY] = QuantizationAnnotation(
-            input_qspec_map=input_qspec_map, output_qspec=spec_to_propagate
+    sequences = []
+    for chain in chains:
+        sequence = tuple(
+            _single_op_partition(node, op_type)
+            for node, op_type in zip(chain, op_types, strict=True)
         )
-        mark_nodes_as_annotated([user])
-
-        nodes_to_propagate.extend([child for child in user.users if child in shared_observer_nodes])
-
-
-def _get_call_function_node_from_partition(partition: SourcePartition) -> torch.fx.Node:
-    """Return the first call_function node in the partition."""
-    return [node for node in partition.nodes if node.op == "call_function"][0]
+        sequences.append(sequence)
+    return sequences
 
 
 def match_pattern_with_sequential_partitions(
     model: torch.fx.GraphModule, pattern: OpsListPattern
-) -> dict[torch.fx.Node, tuple[SourcePartition]]:
+) -> dict[torch.fx.Node, tuple[SourcePartition, ...]]:
     """
     Helper function for matching model nodes with pattern using
-    find_sequential_partitions.
+    ``_find_sequential_partitions``.
 
     Returns a dictionary mapping nodes to matches.
     """
-    node_to_match_dict: dict[torch.fx.Node, tuple[SourcePartition]] = {}
+    node_to_match_dict: dict[torch.fx.Node, tuple[SourcePartition, ...]] = {}
 
-    partitions = find_sequential_partitions(model, pattern.pattern)
-    # Each sequential partition is a tuple of source partitions, one per pattern element.
+    partitions = _find_sequential_partitions(model, pattern.pattern)
+    # Each sequential partition is a tuple of source partitions, one per pattern element,
+    # each holding a single op node.
     for sequential_partition in partitions:
         if _is_branching_partition(sequential_partition):
             continue
-        first_op_node = _get_call_function_node_from_partition(sequential_partition[0])
+        first_op_node = sequential_partition[0].nodes[0]
         assert first_op_node not in node_to_match_dict
 
         # Use the first node in the sequences as the key
@@ -942,7 +813,7 @@ def match_pattern_with_sequential_partitions(
     return node_to_match_dict
 
 
-def _is_branching_partition(sequential_partition: tuple[SourcePartition]) -> bool:
+def _is_branching_partition(sequential_partition: tuple[SourcePartition, ...]) -> bool:
     """
     Return True if the partition is a branching partition, False otherwise.
 
@@ -951,7 +822,7 @@ def _is_branching_partition(sequential_partition: tuple[SourcePartition]) -> boo
     """
     # Ignore the final node in the pattern since it is ok for it to have multiple outputs
     for source_partition in sequential_partition[:-1]:
-        node = _get_call_function_node_from_partition(source_partition)
+        node = source_partition.nodes[0]
         if len(node.users) > 1:
             return True
     return False
@@ -964,193 +835,43 @@ def match_pattern_with_subgraph_matcher(
     Helper function for matching model nodes with pattern using
     SubgraphMatcherWithNameNodeMap.
 
-    Returns a dictionary mapping nodes to matches.
+    Used for ``WeightedModulePattern`` patterns, whose name node map must have a
+    "weight" entry. The primary node of each match is the op in the match that
+    consumes the weight (the weight may also feed ops outside the match).
+
+    Returns a dictionary mapping each match's primary node to the match.
+
+    Raises:
+        RuntimeError: If the pattern's name node map has no "weight" entry.
     """
     node_to_match_dict: dict[torch.fx.Node, InternalMatch] = {}
     matcher = SubgraphMatcherWithNameNodeMap(pattern_gm, ignore_literals=True)
+    if "weight" not in matcher.name_node_map:
+        raise RuntimeError(
+            'Expected the pattern\'s name node map to have a "weight" entry, got keys '
+            f"{list(matcher.name_node_map)}."
+        )
     matches = matcher.match(model.graph)
 
     for subgraph_match in matches:
-        name_node_map = subgraph_match.name_node_map
-        mod_node = name_node_map["mod"]
-        assert mod_node not in node_to_match_dict
-
-        # Use the node marked with "mod" as the key
-        node_to_match_dict[mod_node] = subgraph_match
+        # "subgraph_match.nodes_map" maps each node in "pattern_gm" to its node in "model".
+        # To find "weight_users", keep only the model nodes whose pattern node is a
+        # call_function (not a placeholder).
+        # When weights are shared there maybe multiple users within the model, but only
+        # one should be present in the subgraph corresponding to the pattern.
+        matched_ops = {
+            model_node
+            for pattern_node, model_node in subgraph_match.nodes_map.items()
+            if pattern_node.op == "call_function"
+        }
+        weight_users = [
+            user for user in subgraph_match.name_node_map["weight"].users if user in matched_ops
+        ]
+        assert len(weight_users) == 1, f"Expected one weighted op in the match, got {weight_users}"
+        primary_node = weight_users[0]
+        assert primary_node not in node_to_match_dict
+        node_to_match_dict[primary_node] = subgraph_match
     return node_to_match_dict
-
-
-def annotate_weighted_mod_match(
-    annotator_match: InternalMatch,
-    quantization_config: AnnotationConfig,
-    context: AnnotationContext,
-) -> None:
-    """
-    Try to annotate specific nodes in the model designated by ``annotator_match`` using
-    ``quantization_config``.
-    """
-    # Entries in name_node_map will be determined by what is populated in
-    # node_dict when the pattern was created.
-    name_node_map = annotator_match.name_node_map
-    mod_node = name_node_map["mod"]
-    bn_node = name_node_map.get("bn")
-    output_node = None
-    if "output" in name_node_map:
-        # In this case, an activation is applied to the weighted module output
-        output_node = name_node_map["output"]
-        # If the output is same as bn_node or mod_node, it means we have an inplace
-        # activation, so we need to correct the node.
-        if bn_node is not None and bn_node == output_node:
-            bn_node = bn_node.args[0]
-        elif mod_node == output_node:
-            mod_node = mod_node.args[0]
-
-    # TODO: skip partition if any intermediate node output is used by an op outside the pattern.
-
-    # Skip partition if already annotated
-    partition = [mod_node]
-    partition.extend(filter(None, [bn_node, output_node]))
-
-    if is_any_annotated(partition):
-        return
-
-    shared_observer_nodes = context.shared_observer_nodes
-    input_qspec_map = _get_input_qspec_map(
-        mod_node.all_input_nodes,
-        quantization_config,
-        context,
-    )
-    output_qspec = _get_output_qspec(
-        output_node or mod_node, quantization_config, shared_observer_nodes
-    )
-    # set mod_node
-    mod_node.meta[Q_ANNOTATION_KEY] = QuantizationAnnotation(
-        input_qspec_map=input_qspec_map,
-        output_qspec=None if output_node else output_qspec,
-    )
-    # set output_node if exists
-    if output_node:
-        output_node.meta[Q_ANNOTATION_KEY] = QuantizationAnnotation(output_qspec=output_qspec)
-
-    # apply output spec to either final output_node or mod_node
-    _propagate_output_qspec(output_node or mod_node, output_qspec, shared_observer_nodes)
-
-    # Mark all nodes in pattern as annotated
-    mark_nodes_as_annotated(partition)
-
-
-def annotate_n_ary_act_match(
-    annotator_match: tuple[SourcePartition],
-    quantization_config: AnnotationConfig,
-    context: AnnotationContext,
-) -> None:
-    """
-    Try to annotate specific nodes in the model designated by ``annotator_match`` using
-    ``quantization_config``.
-    """
-    if len(annotator_match) > 2:
-        error_msg = (
-            "Sequential list of ops is longer than 2. Only lists of up to "
-            "length 2 (op + [act]_ are supported."
-        )
-        raise RuntimeError(error_msg)
-    nodes_to_annotate = [
-        _get_call_function_node_from_partition(partition) for partition in annotator_match
-    ]
-    first_op_node = nodes_to_annotate[0]
-    last_op_node = nodes_to_annotate[-1]
-
-    if is_any_annotated(nodes_to_annotate):
-        return
-
-    # TODO: skip partition if any intermediate node output is used by an op outside the pattern.
-
-    shared_observer_nodes = context.shared_observer_nodes
-    input_qspec_map = _get_input_qspec_map(
-        first_op_node.all_input_nodes,
-        quantization_config,
-        context,
-    )
-    output_qspec = _get_output_qspec(last_op_node, quantization_config, shared_observer_nodes)
-    if len(nodes_to_annotate) == 1:
-        first_op_node.meta[Q_ANNOTATION_KEY] = QuantizationAnnotation(
-            input_qspec_map=input_qspec_map,
-            output_qspec=output_qspec,
-            _annotated=True,
-        )
-    else:
-        first_op_node.meta[Q_ANNOTATION_KEY] = QuantizationAnnotation(
-            input_qspec_map=input_qspec_map,
-            _annotated=True,
-        )
-        last_op_node.meta[Q_ANNOTATION_KEY] = QuantizationAnnotation(
-            output_qspec=output_qspec,
-            _annotated=True,
-        )
-    _propagate_output_qspec(last_op_node, output_qspec, shared_observer_nodes)
-
-
-def _adjust_input_qspec_map_for_shared_observers(
-    op_node: Node, input_qspec_map: dict[Node, TorchAOQuantizationSpec]
-) -> _SharedQuantizationSpec | None:
-    """
-    For shared observer ops, check if any inputs have qspecs. If so,
-    1. set the first input to the first valid qspec
-    2. set all subsequent inputs to use SharedObserverQspec tied to the first input
-
-    This logic is mainly needed for multi-input shared observer ops (concat).
-    A SharedObserverQspec is returned for use as output_qspec.
-    """
-    shared_qspec = None
-    for input_node in op_node.all_input_nodes:
-        if input_qspec_map[input_node] is not None:
-            input_qspec_map[op_node.all_input_nodes[0]] = input_qspec_map[input_node]
-    if input_qspec_map[op_node.all_input_nodes[0]] is not None:
-        shared_qspec = _SharedQuantizationSpec((op_node.all_input_nodes[0], op_node))
-        for input_node in op_node.all_input_nodes[1:]:
-            input_qspec_map[input_node] = shared_qspec
-    return shared_qspec
-
-
-def annotate_shared_observer_match(
-    annotator_match: tuple[SourcePartition],
-    quantization_config: AnnotationConfig,
-    context: AnnotationContext,
-) -> None:
-    """
-    Try to annotate specific nodes in the model designated by ``annotator_match`` using
-    ``quantization_config``.
-    """
-    if len(annotator_match) > 1:
-        error_msg = (
-            "Shared observer pattern is expected to be length 1, but got "
-            f"{len(annotator_match)}. Annotator match: {annotator_match}."
-        )
-        raise RuntimeError(error_msg)
-
-    op_node = _get_call_function_node_from_partition(annotator_match[0])
-    if is_node_annotated(op_node):
-        return
-
-    shared_observer_nodes = context.shared_observer_nodes
-    input_qspec_map = _get_input_qspec_map(
-        op_node.all_input_nodes,
-        quantization_config,
-        context,
-    )
-    output_qspec = _adjust_input_qspec_map_for_shared_observers(op_node, input_qspec_map)
-
-    if output_qspec is None:
-        # Only use a different output qspec if it isn't sharing with its input
-        output_qspec = _get_output_qspec(op_node, quantization_config, shared_observer_nodes)
-
-    # input and output of op will share quantization parameter with input of op
-    op_node.meta[Q_ANNOTATION_KEY] = QuantizationAnnotation(
-        input_qspec_map=input_qspec_map,
-        output_qspec=output_qspec,
-        _annotated=True,
-    )
-    _propagate_output_qspec(op_node, output_qspec, shared_observer_nodes)
 
 
 def annotate_module_level_specs(
@@ -1170,7 +891,7 @@ def annotate_module_level_specs(
             by the full state name.
         model: Model to annotate.
     """
-    for config_level in [_ConfigLevel.MODULE_TYPE, _ConfigLevel.MODULE_NAME]:
+    for config_level in [ConfigLevel.MODULE_TYPE, ConfigLevel.MODULE_NAME]:
         for module_name, module_config in module_configs[config_level].items():
             if _module_config_has_module_level_input_output_spec(module_config):
                 _annotate_nodes_for_module_level_input_output_spec(
@@ -1235,7 +956,7 @@ def _annotate_nodes_for_module_level_state_spec(
           configured with outer_param's spec.
     """
     for node in model.graph.nodes:
-        if is_coreai_compressed_state_node(node):
+        if is_coreai_compressed_state_node(node) and not _is_fx_node_single_element_tensor(node):
             _match_and_annotate_state_node(node, module_configs, module_name_to_state_names_map)
 
 
@@ -1248,7 +969,7 @@ def _match_and_annotate_state_node(
     Given a state node, check if any of the module_configs have applicable
     module_state_specs and apply if so.
     """
-    for level in _ConfigLevel.priority_order():
+    for level in ConfigLevel.priority_order():
         # Reversed is needed because two different modules may have shared params where
         # both module configs are setting module_state_spec for the param using their
         # respective local names for the same parameter.
@@ -1321,8 +1042,8 @@ def _get_spec_from_spec_dict(
     for i in identifier:
         if i in spec_dict:
             return (True, spec_dict[i])
-    if _ALL_TENSORS in spec_dict:
-        return (True, spec_dict[_ALL_TENSORS])
+    if ALL_TENSORS in spec_dict:
+        return (True, spec_dict[ALL_TENSORS])
     return (False, None)
 
 
@@ -1406,6 +1127,23 @@ def _find_and_apply_module_level_spec(
             names, "*") to specs
         is_input: True if the input of the node is to be annotated, False for output
     """
+    tensor_node = input_node if is_input else node_to_annotate
+    # Skip nodes that are not floating-point tensors (e.g. SymInt/int boundary values, which
+    # have no qparams) and single-element tensors, matching op-level processing.
+    if tensor_node is not None and (
+        not _is_fx_node_floating_point(tensor_node)
+        or _is_fx_node_single_element_tensor(tensor_node)
+    ):
+        # Only explicitly indexed entries are flagged (settings using "*" will not be)
+        if identifier in spec_dict:
+            _warn_non_quantizable_tensor_setting(
+                tensor_node,
+                "input" if is_input else "output",
+                identifier,
+                spec_dict,
+                spec_scope="module",
+            )
+        return
     found, spec = _get_spec_from_spec_dict(spec_dict, identifier)
     # If spec is not found, do not do any more processing (as opposed to disabling
     # quantization for the node as is done in op-level processing)

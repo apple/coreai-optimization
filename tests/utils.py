@@ -3,13 +3,38 @@
 # Use of this source code is governed by a BSD-3-Clause license that can
 # be found in the LICENSE file or at https://opensource.org/licenses/BSD-3-Clause
 
+from contextlib import AbstractContextManager
 from pathlib import Path
+from typing import Any
+from unittest.mock import patch
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import yaml
 from torch.nn.utils.parametrize import is_parametrized
+
+from coreai_opt.palettization.kmeans.kmeans_fake_palettize import _KMeansFakePalettize
+
+
+def spy_cluster_weights(cluster_dim: int) -> AbstractContextManager[Any]:
+    """Patch the k-means method for ``cluster_dim`` with a call-recording mock that runs it."""
+    name = "_cluster_weights_1d" if cluster_dim == 1 else "_cluster_weights_2d"
+    return patch.object(
+        _KMeansFakePalettize, name, autospec=True, side_effect=getattr(_KMeansFakePalettize, name)
+    )
+
+
+def clustered_block_count(spy: Any, cluster_dim: int) -> int:
+    """Blocks a ``spy_cluster_weights`` mock clustered.
+
+    ``_cluster_weights_1d`` takes one block per call, while ``_cluster_weights_2d`` takes all
+    remaining blocks of a tensor in one batched call, so call counts are not comparable.
+    """
+    if cluster_dim == 1:
+        return spy.call_count
+    # autospec records ``self`` first, so the list of blocks is the second argument.
+    return sum(len(call.args[1]) for call in spy.call_args_list)
 
 
 def count_weight_parametrizations(model: nn.Module, parametrization_cls: type) -> int:

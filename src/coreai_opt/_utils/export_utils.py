@@ -8,8 +8,11 @@ from pathlib import Path
 
 import torch
 
-from coreai_opt._utils.torch_utils import is_tensor_on_cpu
-from coreai_opt.common import ExportBackend
+from coreai_opt._utils.torch_utils import get_parent_module_and_attr_name, is_tensor_on_cpu
+from coreai_opt.common import CoreMLExportError, ExportBackend
+from coreai_opt.config.spec import CompressionTargetTensor
+from coreai_opt.quantization.spec import QuantizationSpec
+from coreai_opt.quantization.spec.granularity import PerTensorGranularity, QuantizationGranularity
 
 COREML_SUPPORTED_WEIGHT_DTYPES: frozenset[torch.dtype] = frozenset(
     {
@@ -33,6 +36,93 @@ COREML_SUPPORTED_LUT_DTYPES: frozenset[torch.dtype] = frozenset(
         torch.uint8,
     }
 )
+
+COREML_SUPPORTED_ACTIVATION_GRANULARITIES: frozenset[type[QuantizationGranularity]] = frozenset(
+    {PerTensorGranularity}
+)
+
+_COREML_SUPPORTED_DTYPES_BY_TARGET: dict[CompressionTargetTensor, frozenset[torch.dtype]] = {
+    CompressionTargetTensor.WEIGHT: COREML_SUPPORTED_WEIGHT_DTYPES,
+    CompressionTargetTensor.ACTIVATION: COREML_SUPPORTED_ACTIVATION_DTYPES,
+    CompressionTargetTensor.LUT: COREML_SUPPORTED_LUT_DTYPES,
+}
+
+
+def validate_coreml_compatibility(
+    target: CompressionTargetTensor,
+    dtype: torch.dtype,
+    context: str,
+    granularity: QuantizationGranularity | None = None,
+) -> None:
+    """Raise CoreMLExportError if this weight/activation/LUT config isn't CoreML-exportable.
+
+    Centralizes every reason CoreML export can reject a quantization config, so
+    new restrictions are added here once rather than at each call site.
+
+    Args:
+        target (CompressionTargetTensor): Which tensor category is being checked.
+        dtype (torch.dtype): The quantization dtype to validate.
+        context (str): Human-readable description of what's being checked, used
+            in the error message (e.g. "weight 'conv.weight' of module 'conv'").
+        granularity (QuantizationGranularity | None): The quantization
+            granularity, if applicable. Only checked for ACTIVATION — CoreML
+            only supports per-tensor activation quantization.
+
+    Raises:
+        CoreMLExportError: If the dtype or granularity isn't supported.
+    """
+    if dtype not in _COREML_SUPPORTED_DTYPES_BY_TARGET[target]:
+        raise CoreMLExportError.from_dtype(dtype, context)
+    if target == CompressionTargetTensor.ACTIVATION and not isinstance(
+        granularity, tuple(COREML_SUPPORTED_ACTIVATION_GRANULARITIES)
+    ):
+        raise CoreMLExportError.from_config(granularity, context)
+
+
+def validate_coreml_palettization_compatibility(
+    cluster_dim: int,
+    lut_qspec: QuantizationSpec | None,
+    enable_per_channel_scale: bool,
+    context: str,
+) -> None:
+    """Raise CoreMLExportError if this palettization config isn't CoreML-exportable.
+
+    Checks the LUT dtype (delegating to validate_coreml_compatibility) and
+    whether the config combines multiple features CoreML/MIL export cannot yet
+    fuse into a single compatible op chain: CoreML export supports at most one
+    of {vector palettization, LUT quantization, per-channel scale} at a time;
+    combining any two hits an unsupported CoreML/MIL op configuration
+    (mismatched tensor ranks, or `lut_to_dense` divisibility errors).
+
+    Args:
+        cluster_dim (int): Palettization cluster dimension; > 1 indicates
+            vector palettization.
+        lut_qspec (QuantizationSpec | None): LUT quantization spec, or None if
+            the LUT is not quantized.
+        enable_per_channel_scale (bool): Whether per-channel scaling is enabled.
+        context (str): Human-readable description of what's being checked.
+
+    Raises:
+        CoreMLExportError: If the LUT dtype isn't supported, or if two or more
+            of the three features above are combined.
+    """
+    if lut_qspec is not None:
+        validate_coreml_compatibility(
+            CompressionTargetTensor.LUT, lut_qspec.dtype, f"LUT of {context}"
+        )
+
+    active_features = []
+    if cluster_dim > 1:
+        active_features.append("cluster_dim")
+    if lut_qspec is not None:
+        active_features.append("lut_qspec")
+    if enable_per_channel_scale:
+        active_features.append("enable_per_channel_scale")
+
+    if len(active_features) >= 2:
+        raise CoreMLExportError(
+            f"CoreML export does not support {' + '.join(active_features)} on {context}."
+        )
 
 
 def validate_mmap_backend_and_device(
@@ -95,6 +185,21 @@ def prepare_mmap_dir(mmap_dir: str | PathLike[str] | None) -> None:
         raise FileExistsError(f"mmap_dir {mmap_dir!r} is non-empty. Pass an empty directory.")
 
 
+def _zero_size_placeholder(tensor: torch.Tensor) -> torch.Tensor:
+    """Build the zero-size stand-in that replaces a released dense tensor.
+
+    Args:
+        tensor (torch.Tensor): The dense tensor being released.
+
+    Returns:
+        torch.Tensor: A zero-size tensor of the same dtype, device and kind.
+    """
+    placeholder = torch.empty(0, dtype=tensor.dtype, device=tensor.device)
+    if isinstance(tensor, torch.nn.Parameter):
+        return torch.nn.Parameter(placeholder, requires_grad=False)
+    return placeholder
+
+
 def clear_parametrization_original(
     module: torch.nn.Module,
     param_name: str,
@@ -119,9 +224,27 @@ def clear_parametrization_original(
     param_list = module.parametrizations[param_name]
     if not hasattr(param_list, "original"):
         return
-    orig = param_list.original
-    placeholder = torch.empty(0, dtype=orig.dtype, device=orig.device)
-    if isinstance(orig, torch.nn.Parameter):
-        param_list.original = torch.nn.Parameter(placeholder, requires_grad=False)
-    else:
-        param_list.original = placeholder
+    param_list.original = _zero_size_placeholder(param_list.original)
+
+
+def clear_dense_tensor(
+    model: torch.nn.Module,
+    target: str,
+) -> None:
+    """Replace the parameter or buffer at ``target`` with a zero-size placeholder,
+    freeing its storage.
+
+    This is the graph-mode counterpart of :func:`clear_parametrization_original`.
+
+    Args:
+        model (nn.Module): The root module owning the attribute.
+        target (str): Dotted path to the parameter or buffer (e.g. ``"conv.weight"``).
+
+    Raises:
+        TypeError: If ``target`` does not resolve to a tensor.
+    """
+    parent_module, attr_name = get_parent_module_and_attr_name(model, target)
+    tensor = getattr(parent_module, attr_name)
+    if not isinstance(tensor, torch.Tensor):
+        raise TypeError(f"Cannot clear {target!r}: expected a tensor, got {type(tensor).__name__}.")
+    setattr(parent_module, attr_name, _zero_size_placeholder(tensor))

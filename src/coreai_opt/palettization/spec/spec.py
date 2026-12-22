@@ -9,6 +9,7 @@ import torch
 from pydantic import (
     BaseModel,
     BeforeValidator,
+    Field,
     PositiveInt,
     PrivateAttr,
     model_validator,
@@ -23,6 +24,7 @@ from coreai_opt.quantization.spec import (
 )
 
 from .granularity import PalettizationGranularity, PerTensorGranularity
+from .training_strategy import DefaultTrainingSpec, TrainingStrategySpec
 
 _SUPPORTED_LUT_DTYPES = {torch.int8, torch.uint8, torch.float8_e4m3fn, torch.float8_e5m2}
 
@@ -60,6 +62,23 @@ class PalettizationSpec(CompressionSpec):
         enable_per_channel_scale: When set to True, weights are normalized along the
             output channels using per-channel scales before being palettized.
             Default: False.
+        training_strategy_spec: Which training-time behavior this weight's
+            fake-palettize module uses, and that strategy's settings.
+            ``DefaultTrainingSpec()`` is post-training, one-shot k-means
+            (today's KMeansPalettizer behavior). Additional strategies are added
+            by subclassing ``TrainingStrategySpec`` (registered via
+            ``TrainingStrategySpec.register()``) and pointing its
+            ``_strategy_cls`` at a ``TrainingStrategy`` subclass. Default:
+            DefaultTrainingSpec().
+        sparsity_detection_threshold: Minimum fraction of exact zeros, in [0, 1], at which an
+            already-sparse weight (for example, from a pruned model) is palettized jointly with
+            its sparsity. The nonzero mask is detected on the first forward pass and kept fixed.
+            Only the nonzero values are palettized: k-means fits the palette on them alone, and
+            the zeros stay exactly zero. In the final model, the weight uses a sparse
+            representation (a mask plus the nonzero values), with the palettized ops applied to
+            the nonzero values only, so the zeros take no indices. A weight needs at least one
+            exact zero to be detected. If None, no sparsity is detected and the weight is
+            palettized densely. Default: None.
 
     Example:
         >>> # Basic 4-bit palettization
@@ -91,6 +110,11 @@ class PalettizationSpec(CompressionSpec):
     ] = PerTensorGranularity()
     cluster_dim: PositiveInt = 1
     enable_per_channel_scale: bool = False
+    training_strategy_spec: Annotated[
+        TrainingStrategySpec,
+        BeforeValidator(TrainingStrategySpec.maybe_build_from_dict),
+    ] = DefaultTrainingSpec()
+    sparsity_detection_threshold: float | None = Field(default=None, ge=0.0, le=1.0)
 
     # Private attribute for compression type
     _compression_type: CompressionType = PrivateAttr(default=CompressionType.PALETTIZATION)
@@ -118,6 +142,13 @@ class PalettizationSpec(CompressionSpec):
                 "lut_qspec.qformulation=MINVAL is not supported for palettization. "
                 "Use lut_qspec.qformulation=ZP instead."
             )
+
+        if not self.lut_qspec.dtype.is_floating_point and self.lut_qspec.scale_dtype is not None:
+            msg = (
+                "lut_qspec.scale_dtype must be None for integer lut_qspec.dtype, "
+                f"got scale_dtype={self.lut_qspec.scale_dtype}"
+            )
+            raise ValueError(msg)
 
         return self
 

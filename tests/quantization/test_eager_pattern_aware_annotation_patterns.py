@@ -348,7 +348,12 @@ def test_conv_nd_and_conv_transpose_patterns(
         pytest.param(
             MulActModel,
             "inplace",
-            {"mul__quantize_input", "mul__quantize_other", "relu.relu_quantize_output_0"},
+            {
+                "clone_quantize_input",
+                "clone_quantize_output_0",
+                "mul__quantize_other",
+                "relu.relu_quantize_output_0",
+            },
             id="mul_inplace_act",
         ),
         pytest.param(
@@ -377,7 +382,8 @@ def test_conv_nd_and_conv_transpose_patterns(
             SubToLinearModel,
             "inplace",
             {
-                "sub__quantize_input",
+                "clone_quantize_input",
+                "clone_quantize_output_0",
                 "sub__quantize_other",
                 "sub__quantize_output_0",
                 "fc.linear_quantize_output_0",
@@ -502,8 +508,8 @@ def test_shared_observer_propagation_and_pooling_patterns(case_id, caplog):
                     "flatten": ModuleQuantizerConfig(op_state_spec=None, op_input_spec=None)
                 },
             }
-            expected = {"flatten.flatten_quantize_output_0"}
-            shared = ()
+            expected = {"flatten.flatten_quantize_input", "flatten.flatten_quantize_output_0"}
+            shared = ("flatten.flatten_quantize_input", "flatten.flatten_quantize_output_0")
         else:
             per_chan = QuantizationSpec(
                 dtype=torch.int8,
@@ -528,12 +534,17 @@ def test_shared_observer_propagation_and_pooling_patterns(case_id, caplog):
             }
             shared = ("conv.conv2d_quantize_output_0", "flatten.flatten_quantize_output_0")
 
-        eager_prepared, _ = _assert_matches_graph_mode(model, batches, caplog, **cfg)
+        eager_prepared, _ = _assert_matches_graph_mode(
+            model, batches, None if case_id == "flatten_forces_per_tensor" else caplog, **cfg
+        )
         fqs = activation_fqs(eager_prepared)
         assert set(fqs) == expected
         if shared:
             assert fqs[shared[0]] is fqs[shared[1]]
         if case_id == "flatten_forces_per_tensor":
+            warnings = coreai_opt_warnings(caplog)
+            assert warnings
+            assert all("Forcing per-tensor granularity" in r.getMessage() for r in warnings)
             shared_fq = fqs["flatten.flatten_quantize_output_0"]
             assert isinstance(shared_fq.granularity, PerTensorGranularity)
             assert shared_fq.qparams_calculator.scale.numel() == 1
@@ -744,9 +755,9 @@ def test_hierarchical_config_precedence_over_patterns(
             },
         )
         fqs = activation_fqs(eager_prepared)
-        assert set(fqs) == {"conv.conv2d_quantize_input", "relu.relu_quantize_input"}
+        assert set(fqs) == {"conv.conv2d_quantize_input", "conv.conv2d_quantize_output_0"}
         assert fqs["conv.conv2d_quantize_input"].dtype == torch.int8
-        assert fqs["relu.relu_quantize_input"].dtype == torch.int4
+        assert fqs["conv.conv2d_quantize_output_0"].dtype == torch.int4
         return
 
     if case_id == "specific_index_and_op_name_on_mul_relu":

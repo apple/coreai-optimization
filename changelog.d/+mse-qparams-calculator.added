@@ -1,0 +1,1 @@
+Added `MSEQParamsCalculator` (`qparam_calculator_cls="mse"`), a weight-only qparams calculator that fits each quantization block's scale and offset to minimize quantization error instead of using the block's min/max.

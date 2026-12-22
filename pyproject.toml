@@ -17,7 +17,7 @@ keywords = [
     "quantization",
 ]
 license = "BSD-3-Clause"
-requires-python = ">=3.11,<3.14"
+requires-python = ">=3.11,<3.16"
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Developers",
@@ -27,32 +27,48 @@ classifiers = [
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
 dynamic = [ "version" ]
 dependencies = [
-    "coremltools>=8.3",
-    "numpy>=2,<2.4",              # TODO: Remove once coremltools has released a version > 9.0
+    # Required at runtime by torch.utils.cpp_extension to JIT-compile the vendored
+    # kmeans1d C++ core (a C++ toolchain must also be present on the host).
+    "ninja>=1.11",
+    "numpy>=2",
+    "packaging>=23.0",
     "pydantic>=2.0.0",
+    "pyyaml>=6.0",
     "rich>=13.0.0",
-    "safetensors>=0.5.3,<=0.7.0",
-    # PyTorch >= 2.9.0 requires torchao >= 0.15.0
-    # Python's standard dependency specification (PEP 508) doesn't support conditional dependencies
-    # based on other package versions. We can either 1) add a stricter check to require the newer torchao
-    # version for everyone, or 2) add a runtime check in src/coreai_opt/init.py to ensure torchao
-    # version >= 0.15.0 for torch version >= 2.9.0. Opting option 1.
-    # These torch versions must be in bounds of lowest_tested_torch and highest_tested_torch
-    "torch>=2.8.0,<=2.11.0",
-    "torchao>=0.15.0,<=0.17.0",
+    "safetensors>=0.5.3",
+    # Required at runtime by torch.utils.cpp_extension
+    "setuptools>=42",
+    # Floor-only, deliberately. PEP 508 cannot express conditional inter-package
+    # dependencies, so an upper bound here would block installs on every future torch.
+    # Compatibility is enforced at import instead (src/coreai_opt/_utils/version_utils.py):
+    #   - torchao_torch_incompatibility: errors on a known-bad torchao/torch pair
+    #   - untested_torch_version: warns when torch is newer than the tested range
+    # The torch_2_* dependency groups below define what CI actually tests.
+    "torch>=2.8.0",
+    "torchao>=0.15.0",
     "tqdm>=4.65",
 ]
 [[project.authors]]
 name = "Apple Core AI Optimization Team"
 [project.optional-dependencies]
 coreai = [
-    "coreai-core==1.0.0b2",
-    "coreai-torch==0.4.1",
+    "coreai-core==1.0.0",
+    "coreai-torch==0.4.4",
     "scikit-learn>=1.7.2",
+]
+coreml = [
+    "coremltools>=8.3; python_version<'3.14'",
+    "numpy>=2,<2.4; python_version<'3.14'",    # TODO: Remove once coremltools has released a version > 9.0
+]
+# Faster GPU clustering for vector palettization (cluster_dim > 1). Needs Triton, hence Linux only.
+flash-kmeans = [
+    "flash-kmeans>=0.3.1; sys_platform=='linux' and python_version<'3.15'",
 ]
 [project.urls]
 Changelog = "https://github.com/apple/coreai-optimization/blob/main/CHANGELOG.md"
@@ -95,21 +111,9 @@ docs = [
 # installs CoreAI by default (see tool.uv.default-groups). The extra is the
 # single source of truth; this group self-references it to avoid duplicating the
 # package list.
+# This applies to the `coreml` group as well.
 coreai = [ "coreai-opt[coreai]" ]
-# Used in CI to force latest mimimum supported torch version
-# These torch versions must be in bounds of torch versions listed in project dependencies
-highest_tested_torch = [
-    "torch==2.11.0",
-    "torchao==0.17.0",
-    "torchvision==0.26.0",
-]
-# Used in CI to force lowest mimimum supported torch version
-# These torch versions must be in bounds of torch versions listed in project dependencies
-lowest_tested_torch = [
-    "torch==2.8.0",
-    "torchao==0.15.0",
-    "torchvision==0.23.0",
-]
+coreml = [ "coreai-opt[coreml]" ]
 pre-commit = [
     "bashate>=2.1.1",
     "darker>=3.0.0",
@@ -122,21 +126,54 @@ pre-commit = [
     "pre-commit>=3.0.0",
     "pre-commit-hooks>=5.0.0",
     "pymarkdownlnt>=0.9.33",
-    "pyproject-fmt",
+    "pyproject-fmt==2.29.4",
     "python-kacl",
     "ruff>=0.14.8",
     "taplo>=0.9.3",
-    # pyproject-fmt 2.21.2 imports the private `_build_cli` from toml-fmt-common,
-    # which was renamed to `build_cli` in 1.3.3. Pin until pyproject-fmt updates.
-    "toml-fmt-common==1.3.2",
     "toml-sort>=0.24.3",
     "tomli-w>=1.0.0",
 ]
 tamm-export = []
+# These torch versions must be in bounds of torch versions listed in project dependencies
+torch_2_10 = [
+    "torch==2.10.0",
+    "torchao==0.16.0",
+    "torchvision==0.25.0",
+]
+torch_2_11 = [
+    "torch==2.11.0",
+    "torchao==0.18.0",
+    "torchvision==0.26.0",
+]
+torch_2_12 = [
+    "torch==2.12.1",
+    "torchao==0.18.0",
+    "torchvision==0.27.1",
+]
+torch_2_13 = [
+    "torch==2.13.0",
+    "torchao==0.18.0",
+    "torchvision==0.28.0",
+]
+torch_2_14 = [
+    "torch==2.14.0",
+    "torchao==0.18.0",
+    "torchvision==0.29.0",
+]
+torch_2_8 = [
+    "torch==2.8.0",
+    "torchao==0.15.0",
+    "torchvision==0.23.0",
+]
+torch_2_9 = [
+    "torch==2.9.1",
+    "torchao==0.15.0",
+    "torchvision==0.24.1",
+]
 # Since torch and torchao are project dependencies, we need to include torchvision in dev
 # This allows standard `make test` to find torchvision
 torchvision = [
-    "torchvision>=0.23.0,<=0.26.0",
+    "torchvision>=0.23.0,<=0.29.0",
 ]
 tutorial = [
     "ipykernel>=7.2.0",
@@ -145,30 +182,34 @@ tutorial = [
     "papermill>=2.7.0",
     "torchinfo>=1.8.0",
     { include-group = "coreai" },
+    { include-group = "coreml" },
     { include-group = "torchvision" },
 ]
 
 [tool.setuptools]
 package-dir = { "" = "src" }
+[tool.setuptools.packages]
+find.where = [ "src" ]
+find.exclude = [ "coreai_opt_benchmarking*", "tests*" ]
+[tool.setuptools.package-data]
+coreai_opt = [ "deps/_kmeans1d/_core.cpp", "deps/_kmeans1d/LICENSE", "py.typed" ]
 [tool.setuptools.dynamic]
 version = { attr = "coreai_opt._about.__version__" }
-[tool.setuptools.package-data]
-coreai_opt = [ "py.typed" ]
-[tool.setuptools.packages]
-find.exclude = [ "coreai_opt_benchmarking*", "tests*" ]
-find.where = [ "src" ]
 
 # make env group installed by default with uv sync
 [tool.uv]
-default-groups = [ "dev", "coreai" ]
+default-groups = [ "dev", "coreai", "coreml" ]
 index = [
     { explicit = true, name = "pytorch-cpu", url = "https://download.pytorch.org/whl/cpu" },
-    { explicit = true, name = "pytorch-cu128", url = "https://download.pytorch.org/whl/cu128" },
+    { explicit = true, name = "pytorch-cu129", url = "https://download.pytorch.org/whl/cu129" },
+    { explicit = true, name = "pytorch-cu130", url = "https://download.pytorch.org/whl/cu130" },
 ]
 # Only resolve for platforms where all dependencies (including coreai) exist
 environments = [
-    "sys_platform == 'darwin' and platform_machine == 'arm64'",
-    "sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "sys_platform == 'darwin' and platform_machine == 'arm64' and python_full_version < '3.15'",
+    "sys_platform == 'darwin' and platform_machine == 'arm64' and python_full_version >= '3.15'",
+    "sys_platform == 'linux' and platform_machine == 'x86_64' and python_full_version < '3.15'",
+    "sys_platform == 'linux' and platform_machine == 'x86_64' and python_full_version >= '3.15'",
 ]
 # Security: only install distributions on PyPI for at least 3 days, giving
 # malicious uploads time to be detected and yanked before they reach CI.
@@ -178,18 +219,44 @@ exclude-newer-package = { coreai-core = false, coreai-torch = false }
 # Declare conflicting groups so uv does not error
 conflicts = [
     [
-        { group = "highest_tested_torch" },
-        { group = "lowest_tested_torch" },
+        { group = "torch_2_8" },
+        { group = "torch_2_9" },
+        { group = "torch_2_10" },
+        { group = "torch_2_11" },
+        { group = "torch_2_12" },
+        { group = "torch_2_13" },
+        { group = "torch_2_14" },
     ],
 ]
+[tool.uv.dependency-groups]
+torch_2_8 = { requires-python = "<3.15" }
+torch_2_9 = { requires-python = "<3.15" }
+torch_2_10 = { requires-python = "<3.15" }
+torch_2_11 = { requires-python = "<3.15" }
+torch_2_12 = { requires-python = "<3.15" }
+torch_2_13 = { requires-python = "<3.15" }
 [tool.uv.sources]
 torch = [
     { index = "pytorch-cpu", marker = "sys_platform != 'linux'" },
-    { index = "pytorch-cu128", marker = "sys_platform == 'linux'" },
+    { index = "pytorch-cu129", marker = "sys_platform == 'linux'", group = "torch_2_8" },
+    { index = "pytorch-cu129", marker = "sys_platform == 'linux'", group = "torch_2_9" },
+    { index = "pytorch-cu129", marker = "sys_platform == 'linux'", group = "torch_2_10" },
+    { index = "pytorch-cu129", marker = "sys_platform == 'linux'", group = "torch_2_11" },
+    { index = "pytorch-cu129", marker = "sys_platform == 'linux'", group = "torch_2_12" },
+    { index = "pytorch-cu129", marker = "sys_platform == 'linux'", group = "torch_2_13" },
+    { index = "pytorch-cu130", marker = "sys_platform == 'linux'", group = "torch_2_14" },
+    { index = "pytorch-cu130", marker = "sys_platform == 'linux' and python_full_version >= '3.15'" },
 ]
 torchvision = [
     { index = "pytorch-cpu", marker = "sys_platform != 'linux'" },
-    { index = "pytorch-cu128", marker = "sys_platform == 'linux'" },
+    { index = "pytorch-cu129", marker = "sys_platform == 'linux'", group = "torch_2_8" },
+    { index = "pytorch-cu129", marker = "sys_platform == 'linux'", group = "torch_2_9" },
+    { index = "pytorch-cu129", marker = "sys_platform == 'linux'", group = "torch_2_10" },
+    { index = "pytorch-cu129", marker = "sys_platform == 'linux'", group = "torch_2_11" },
+    { index = "pytorch-cu129", marker = "sys_platform == 'linux'", group = "torch_2_12" },
+    { index = "pytorch-cu129", marker = "sys_platform == 'linux'", group = "torch_2_13" },
+    { index = "pytorch-cu130", marker = "sys_platform == 'linux'", group = "torch_2_14" },
+    { index = "pytorch-cu130", marker = "sys_platform == 'linux' and python_full_version >= '3.15'" },
 ]
 
 [tool.ruff]
@@ -212,6 +279,7 @@ select = [
     "RUF100", # remove unused noqa pragmas
     "TC004",  # catch runtime imports in TYPE_CHECKING blocks
     "UP",     # apply pyupgrade modernization rules
+    "W605",   # invalid escape sequences (SyntaxWarning since Python 3.12)
 ]
 ignore = [
     "ANN401", # allow type `Any`.
@@ -248,26 +316,34 @@ warn_return_any = true
 plugins = [ "pydantic.mypy" ]
 warn_unused_configs = true
 overrides = [
-    { follow_imports = "skip", module = "numpy.*" },
-    { follow_imports = "skip", module = "torch.*" },
-    { follow_imports = "skip", module = "torchvision.*" },
+    { module = "numpy.*", follow_imports = "skip" },
+    { module = "torch.*", follow_imports = "skip" },
+    { module = "torchvision.*", follow_imports = "skip" },
     { module = "torchao.*", ignore_missing_imports = true, follow_imports = "skip" },
     { module = "tests.*", ignore_errors = true },
+    # Optional vector k-means backends, imported lazily where used.
+    { module = "flash_kmeans.*", ignore_missing_imports = true },
+    { module = "sklearn.*", ignore_missing_imports = true },
 ]
 no_implicit_optional = true
 
 [tool.pytest]
 [tool.pytest.ini_options]
-log_date_format = "%Y-%m-%d %H:%M:%S.%f%z"
-log_format = "%(asctime)s %(levelname)s %(name)s:%(lineno)d: %(message)s"
-log_level = "NOTSET"
+testpaths = [ "tests" ]
+# The repo root on sys.path lets tests outside the `tests` package (docs/tests/)
+# import `scripts.*` without make's PYTHONPATH.
+pythonpath = [ "." ]
+norecursedirs = [ ".oss-export" ]
 markers = [
-    "seed(value): enable deterministic seeding; no value uses default seed (42), value=None means nondeterministic seeding",
+    "cuda: marks tests that require an NVIDIA GPU",
+    # `seed` and `requires_coreai` are registered by tests/config/plugin.py, alongside the
+    # code that reads them.
     "slow: marks tests as slow (deselect with '-m \"not slow\"')",
 ]
-norecursedirs = [ ".oss-export" ]
+log_format = "%(asctime)s %(levelname)s %(name)s:%(lineno)d: %(message)s"
+log_date_format = "%Y-%m-%d %H:%M:%S.%f%z"
+log_level = "NOTSET"
 strict = true
-testpaths = [ "tests" ]
 
 [tool.towncrier]
 directory = "changelog.d"
