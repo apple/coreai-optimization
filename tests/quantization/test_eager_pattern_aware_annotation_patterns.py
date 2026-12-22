@@ -4,7 +4,6 @@
 # be found in the LICENSE file or at https://opensource.org/licenses/BSD-3-Clause
 
 import copy
-import logging
 
 import pytest
 import torch
@@ -13,8 +12,7 @@ import torch.nn.functional as F
 from torch.nn.utils.fusion import fuse_conv_bn_eval
 from torch.nn.utils.parametrize import is_parametrized
 
-from coreai_opt.config.spec import CompressionTargetTensor
-from coreai_opt.quantization import ModuleQuantizerConfig, Quantizer, QuantizerConfig
+from coreai_opt.quantization import ModuleQuantizerConfig
 from coreai_opt.quantization._graph._annotation_pattern_registry import (
     NAryActPattern,
     _AnnotationPatternRegistry,
@@ -29,7 +27,14 @@ from coreai_opt.quantization.spec import (
     default_activation_quantization_spec,
     default_weight_quantization_spec,
 )
-from coreai_opt.quantization.spec.fake_quantize import FakeQuantizeImplBase
+from tests.quantization.eager_pattern_aware_utils import (
+    activation_fqs,
+    coreai_opt_warnings,
+    distinct_activation_fqs,
+    prepare,
+    prepare_and_calibrate_both_modes,
+    random_inputs,
+)
 from tests.quantization.test_quantization_spec import (
     expanded_dtype_allowlist,  # noqa: F401
 )
@@ -50,70 +55,26 @@ _INT4 = _qspec(torch.int4)
 _INT8 = _qspec(torch.int8)
 
 
-def _activation_fqs(model: nn.Module) -> dict[str, FakeQuantizeImplBase]:
-    # Shared quantizers are registered under every site name they cover.
-    return {
-        name: module
-        for name, module in model.named_modules(remove_duplicate=False)
-        if isinstance(module, FakeQuantizeImplBase)
-        and module.quantization_target == CompressionTargetTensor.ACTIVATION
-    }
-
-
-def _distinct_activation_fqs(model: nn.Module) -> list[FakeQuantizeImplBase]:
-    return list({id(fq): fq for fq in _activation_fqs(model).values()}.values())
-
-
-def _random_inputs(*shapes: tuple[int, ...]) -> tuple[torch.Tensor, ...]:
-    return tuple(torch.randn(*shape) for shape in shapes)
-
-
-def _prepare(
-    model: nn.Module,
-    inputs: tuple[torch.Tensor, ...],
-    execution_mode: str = "eager",
-    is_training: bool = False,
-    **config_kwargs,
-) -> tuple[Quantizer, nn.Module]:
-    model.train(is_training)
-    quantizer = Quantizer(model, QuantizerConfig(execution_mode=execution_mode, **config_kwargs))
-    return quantizer, quantizer.prepare(inputs, _pattern_aware=True)
-
-
 def _assert_matches_graph_mode(
     model: nn.Module,
     batches: list[tuple[torch.Tensor, ...]],
     caplog: pytest.LogCaptureFixture | None = None,
     **config_kwargs,
 ) -> tuple[nn.Module, nn.Module]:
-    models: dict[str, nn.Module] = {}
-    outputs: list[torch.Tensor] = []
-    for execution_mode in ("eager", "graph"):
-        quantizer, prepared = _prepare(
-            copy.deepcopy(model).eval(),
-            batches[0],
-            execution_mode=execution_mode,
-            **config_kwargs,
-        )
-        with quantizer.calibration_mode():
-            for batch in batches:
-                prepared(*batch)
-        with torch.no_grad():
-            out = prepared(*batches[1])
-        models[execution_mode] = prepared
-        outputs.append(out[0] if isinstance(out, tuple) else out)
-
-    if caplog is not None:
-        assert not [
-            r
-            for r in caplog.records
-            if r.levelno >= logging.WARNING and r.name.startswith("coreai_opt")
-        ]
-    assert len(_distinct_activation_fqs(models["eager"])) == len(
-        _distinct_activation_fqs(models["graph"])
+    results = prepare_and_calibrate_both_modes(
+        copy.deepcopy(model).eval(), batches, **config_kwargs
     )
-    torch.testing.assert_close(outputs[0], outputs[1], rtol=0, atol=1e-6)
-    return models["eager"], models["graph"]
+    (eager, eager_out), (graph, graph_out) = results["eager"], results["graph"]
+    if caplog is not None:
+        assert not coreai_opt_warnings(caplog)
+    assert len(distinct_activation_fqs(eager)) == len(distinct_activation_fqs(graph))
+    torch.testing.assert_close(
+        eager_out[0] if isinstance(eager_out, tuple) else eager_out,
+        graph_out[0] if isinstance(graph_out, tuple) else graph_out,
+        rtol=0,
+        atol=1e-6,
+    )
+    return eager, graph
 
 
 class SimpleLinearBNAct(nn.Module):
@@ -294,7 +255,7 @@ def relu_pattern():
 )
 def test_linear_bn_and_act_patterns(use_act, expected_tail, caplog):
     torch.manual_seed(0)
-    batches = [_random_inputs((2, 8)) for _ in range(4)]
+    batches = [random_inputs((2, 8)) for _ in range(4)]
     full_module_cfg = ModuleQuantizerConfig(
         op_state_spec={"weight": default_weight_quantization_spec()},
         op_input_spec={"*": default_activation_quantization_spec()},
@@ -310,12 +271,12 @@ def test_linear_bn_and_act_patterns(use_act, expected_tail, caplog):
         for is_training in (False, True):
             caplog.clear()
             model = SimpleLinearBNAct(use_act=use_act)
-            _, prepared = _prepare(
-                copy.deepcopy(model), batches[0], is_training=is_training, **config_kwargs
+            _, prepared = prepare(
+                copy.deepcopy(model).train(is_training), batches[0], **config_kwargs
             )
             assert prepared.training is is_training
             assert is_parametrized(prepared.linear, "weight")
-            assert set(_activation_fqs(prepared)) == {
+            assert set(activation_fqs(prepared)) == {
                 "linear.linear_quantize_input",
                 expected_tail,
             }
@@ -347,12 +308,12 @@ def test_conv_nd_and_conv_transpose_patterns(
     dim, transpose, shape, op_name, use_bn, use_act, expected_tail, caplog
 ):
     torch.manual_seed(0)
-    batches = [_random_inputs(shape) for _ in range(3)]
+    batches = [random_inputs(shape) for _ in range(3)]
     model = SimpleConvND(dim=dim, transpose=transpose, use_bn=use_bn, use_act=use_act).eval()
 
-    _, prepared = _prepare(copy.deepcopy(model), batches[0])
+    _, prepared = prepare(copy.deepcopy(model), batches[0])
     assert is_parametrized(prepared.conv, "weight")
-    assert set(_activation_fqs(prepared)) == {
+    assert set(activation_fqs(prepared)) == {
         f"conv.{op_name}_quantize_input",
         expected_tail,
     }
@@ -427,10 +388,10 @@ def test_conv_nd_and_conv_transpose_patterns(
 )
 def test_mul_act_and_sub_patterns(model_cls, mode, expected, caplog):
     torch.manual_seed(0)
-    batches = [_random_inputs((2, 6), (2, 6)) for _ in range(4)]
+    batches = [random_inputs((2, 6), (2, 6)) for _ in range(4)]
     model = model_cls(mode).eval()
     eager_prepared, _ = _assert_matches_graph_mode(model, batches, caplog)
-    assert set(_activation_fqs(eager_prepared)) == expected
+    assert set(activation_fqs(eager_prepared)) == expected
 
 
 @pytest.mark.parametrize(
@@ -440,7 +401,7 @@ def test_mul_act_and_sub_patterns(model_cls, mode, expected, caplog):
 def test_pattern_branching_matrix(is_subgraph, caplog):
     torch.manual_seed(0)
     if is_subgraph:
-        batches = [_random_inputs((2, 4)) for _ in range(4)]
+        batches = [random_inputs((2, 4)) for _ in range(4)]
         cases = [
             (None, {"linear.linear_quantize_input", "relu.relu_quantize_output_0"}),
             (
@@ -458,7 +419,7 @@ def test_pattern_branching_matrix(is_subgraph, caplog):
         ]
         build = SubgraphBranchingModel
     else:
-        batches = [_random_inputs((2, 4), (2, 4)) for _ in range(4)]
+        batches = [random_inputs((2, 4), (2, 4)) for _ in range(4)]
         cases = [
             (None, {"add_quantize_input", "add_quantize_other", "relu.relu_quantize_output_0"}),
             (
@@ -481,7 +442,7 @@ def test_pattern_branching_matrix(is_subgraph, caplog):
         caplog.clear()
         model = build(branch_op).eval()
         eager_prepared, graph_prepared = _assert_matches_graph_mode(model, batches, caplog)
-        assert set(_activation_fqs(eager_prepared)) == expected_names
+        assert set(activation_fqs(eager_prepared)) == expected_names
         with torch.no_grad():
             eager_out = eager_prepared(*batches[1])
             graph_out = graph_prepared(*batches[1])
@@ -506,7 +467,7 @@ def test_pattern_branching_matrix(is_subgraph, caplog):
 def test_shared_observer_propagation_and_pooling_patterns(case_id, caplog):
     torch.manual_seed(0)
     if case_id.startswith("flatten_"):
-        batches = [_random_inputs((2, 3, 2, 2)) for _ in range(4)]
+        batches = [random_inputs((2, 3, 2, 2)) for _ in range(4)]
         model = SimpleFlattenModel().eval()
         if case_id == "flatten_output_qspec_set":
             cfg = {"global_config": ModuleQuantizerConfig(op_state_spec=None)}
@@ -568,7 +529,7 @@ def test_shared_observer_propagation_and_pooling_patterns(case_id, caplog):
             shared = ("conv.conv2d_quantize_output_0", "flatten.flatten_quantize_output_0")
 
         eager_prepared, _ = _assert_matches_graph_mode(model, batches, caplog, **cfg)
-        fqs = _activation_fqs(eager_prepared)
+        fqs = activation_fqs(eager_prepared)
         assert set(fqs) == expected
         if shared:
             assert fqs[shared[0]] is fqs[shared[1]]
@@ -588,12 +549,12 @@ def test_shared_observer_propagation_and_pooling_patterns(case_id, caplog):
         is_cat = case_id == "cat_shared_observer"
         fn = torch.cat if is_cat else torch.concat
         op_out_name = "cat_quantize_output_0" if is_cat else "concat_quantize_output_0"
-        batches = [_random_inputs((2, 4), (2, 4)) for _ in range(4)]
+        batches = [random_inputs((2, 4), (2, 4)) for _ in range(4)]
         cfg = {"global_config": ModuleQuantizerConfig(op_state_spec=None, op_input_spec=None)}
         eager_prepared, _ = _assert_matches_graph_mode(
             SimpleConcatModel(fn).eval(), batches, caplog, **cfg
         )
-        fqs = _activation_fqs(eager_prepared)
+        fqs = activation_fqs(eager_prepared)
         assert set(fqs) == {
             "linear1.linear_quantize_output_0",
             "linear2.linear_quantize_output_0",
@@ -618,11 +579,11 @@ def test_shared_observer_propagation_and_pooling_patterns(case_id, caplog):
     ]
     for pool_name, dim, shape, pool_fn in pool_specs:
         caplog.clear()
-        batches = [_random_inputs(shape) for _ in range(3)]
+        batches = [random_inputs(shape) for _ in range(3)]
         eager_prepared, _ = _assert_matches_graph_mode(
             PoolChainModel(dim, pool_fn).eval(), batches, caplog
         )
-        fqs = _activation_fqs(eager_prepared)
+        fqs = activation_fqs(eager_prepared)
         assert fqs["relu.relu_quantize_output_0"] is fqs[f"{pool_name}_quantize_output_0"]
 
 
@@ -659,7 +620,7 @@ def test_hierarchical_config_precedence_over_patterns(
             def forward(self, x):
                 return self.relu2(self.linear2(self.relu1(self.linear1(x))))
 
-        batches = [_random_inputs((2, 4)) for _ in range(4)]
+        batches = [random_inputs((2, 4)) for _ in range(4)]
         eager_prepared, _ = _assert_matches_graph_mode(
             TwoLinearRelu().eval(),
             batches,
@@ -676,7 +637,7 @@ def test_hierarchical_config_precedence_over_patterns(
                 )
             },
         )
-        fqs = _activation_fqs(eager_prepared)
+        fqs = activation_fqs(eager_prepared)
         assert set(fqs) == {"relu1.relu_quantize_output_0"}
         assert fqs["relu1.relu_quantize_output_0"].dtype == torch.int4
         return
@@ -692,7 +653,7 @@ def test_hierarchical_config_precedence_over_patterns(
             def forward(self, x):
                 return self.linear2(self.linear1(x))
 
-        batches = [_random_inputs((2, 4)) for _ in range(4)]
+        batches = [random_inputs((2, 4)) for _ in range(4)]
         eager_prepared, _ = _assert_matches_graph_mode(
             TwoLinear().eval(),
             batches,
@@ -711,7 +672,7 @@ def test_hierarchical_config_precedence_over_patterns(
                 ),
             },
         )
-        fqs = _activation_fqs(eager_prepared)
+        fqs = activation_fqs(eager_prepared)
         assert set(fqs) == {"linear1.linear_quantize_output_0"}
         assert fqs["linear1.linear_quantize_output_0"].dtype == torch.int4
         return
@@ -737,7 +698,7 @@ def test_hierarchical_config_precedence_over_patterns(
             def forward(self, x):
                 return self.block2(self.block1(x))
 
-        batches = [_random_inputs((2, 4)) for _ in range(4)]
+        batches = [random_inputs((2, 4)) for _ in range(4)]
         eager_prepared, _ = _assert_matches_graph_mode(
             NestedModel().eval(),
             batches,
@@ -751,7 +712,7 @@ def test_hierarchical_config_precedence_over_patterns(
                 )
             },
         )
-        assert set(_activation_fqs(eager_prepared)) == {
+        assert set(activation_fqs(eager_prepared)) == {
             "block1.linear1.linear_quantize_input",
             "block1.relu.relu_quantize_output_0",
         }
@@ -768,7 +729,7 @@ def test_hierarchical_config_precedence_over_patterns(
             def forward(self, x):
                 return self.relu(self.conv(x))
 
-        batches = [_random_inputs((1, 3, 6, 6)) for _ in range(4)]
+        batches = [random_inputs((1, 3, 6, 6)) for _ in range(4)]
         eager_prepared, _ = _assert_matches_graph_mode(
             ConvReLU().eval(),
             batches,
@@ -782,14 +743,14 @@ def test_hierarchical_config_precedence_over_patterns(
                 )
             },
         )
-        fqs = _activation_fqs(eager_prepared)
+        fqs = activation_fqs(eager_prepared)
         assert set(fqs) == {"conv.conv2d_quantize_input", "relu.relu_quantize_input"}
         assert fqs["conv.conv2d_quantize_input"].dtype == torch.int8
         assert fqs["relu.relu_quantize_input"].dtype == torch.int4
         return
 
     if case_id == "specific_index_and_op_name_on_mul_relu":
-        batches = [_random_inputs((2, 4), (2, 4)) for _ in range(4)]
+        batches = [random_inputs((2, 4), (2, 4)) for _ in range(4)]
         eager_prepared, _ = _assert_matches_graph_mode(
             AddLinearMulModel().eval(),
             batches,
@@ -812,7 +773,7 @@ def test_hierarchical_config_precedence_over_patterns(
                 },
             ),
         )
-        assert set(_activation_fqs(eager_prepared)) == {
+        assert set(activation_fqs(eager_prepared)) == {
             "add_quantize_other",
             "linear.linear_quantize_input",
             "simple_mul_model.relu.relu_quantize_output_0",
@@ -833,7 +794,7 @@ def test_hierarchical_config_precedence_over_patterns(
                 )
             },
         )
-        assert set(_activation_fqs(eager_op_name)) == {
+        assert set(activation_fqs(eager_op_name)) == {
             "simple_mul_model.mul_quantize_input",
             "simple_mul_model.mul_quantize_other",
             "simple_mul_model.relu.relu_quantize_output_0",
@@ -851,7 +812,7 @@ def test_hierarchical_config_precedence_over_patterns(
             def forward(self, x):
                 return F.linear(F.linear(x, self.w1), self.w2)
 
-        batches = [_random_inputs((2, 4)) for _ in range(4)]
+        batches = [random_inputs((2, 4)) for _ in range(4)]
         eager_prepared, _ = _assert_matches_graph_mode(
             TwoFunctionalLinears().eval(),
             batches,
@@ -876,7 +837,7 @@ def test_hierarchical_config_precedence_over_patterns(
                 },
             ),
         )
-        fqs = _activation_fqs(eager_prepared)
+        fqs = activation_fqs(eager_prepared)
         assert set(fqs) == {
             "linear_quantize_input",
             "linear_quantize_output_0",
@@ -915,7 +876,7 @@ def test_hierarchical_config_precedence_over_patterns(
             x = self.backbone(x)
             return self.features.decoder(x.flatten(1))
 
-    batches = [_random_inputs((2, 16)) for _ in range(3)]
+    batches = [random_inputs((2, 16)) for _ in range(3)]
     cfg = {
         "global_config": ModuleQuantizerConfig(
             op_state_spec=None,
@@ -975,7 +936,7 @@ def test_hierarchical_config_precedence_over_patterns(
     eager_prepared, _ = _assert_matches_graph_mode(
         ComplexPatternModel().eval(), batches, caplog, **cfg
     )
-    fqs = _activation_fqs(eager_prepared)
+    fqs = activation_fqs(eager_prepared)
     expected_dtypes = {
         "add_relu.relu_quantize_output_0": torch.int8,
         "type_conv.1.relu_quantize_output_0": torch.int4,

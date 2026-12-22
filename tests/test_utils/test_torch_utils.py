@@ -7,10 +7,12 @@
 
 import pytest
 import torch
+import torch.nn.modules.module as torch_module
 from torchao.quantization.pt2e import allow_exported_model_train_eval
 
 from coreai_opt._utils.fx_utils import normalize_module_fqn
 from coreai_opt._utils.torch_utils import (
+    export_model,
     move_model_to_eval,
     move_model_to_train,
 )
@@ -88,3 +90,36 @@ class TestNormalizeModuleFqn:
     def test_normalize_module_fqn(raw: str, expected: str) -> None:
         """Verify various path formats are normalized correctly."""
         assert normalize_module_fqn(raw) == expected
+
+
+class TestExportModel:
+    """Test export_model."""
+
+    @staticmethod
+    def test_failed_export_does_not_leak_registration_hooks():
+        """A failed export leaves the global registration hooks of torch unchanged."""
+
+        class DataDependent(torch.nn.Module):
+            def forward(self, x):
+                return x if x.sum() > 0 else -x
+
+        registries = (
+            torch_module._global_module_registration_hooks,
+            torch_module._global_parameter_registration_hooks,
+            torch_module._global_buffer_registration_hooks,
+        )
+        hooks_before = [dict(registry) for registry in registries]
+        with pytest.raises(RuntimeError, match="Failed to trace the model"):
+            export_model(
+                DataDependent(),
+                (torch.randn(2),),
+                dynamic_shapes=None,
+                export_with_no_grad=False,
+            )
+        assert [dict(registry) for registry in registries] == hooks_before
+
+        module = torch.nn.Module()
+        module.register_buffer("buffer", torch.zeros(1))
+        module.register_module("linear", torch.nn.Linear(1, 1))
+        assert torch.equal(module.buffer, torch.zeros(1))
+        assert isinstance(module.linear, torch.nn.Linear)

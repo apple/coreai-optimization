@@ -3,8 +3,6 @@
 # Use of this source code is governed by a BSD-3-Clause license that can
 # be found in the LICENSE file or at https://opensource.org/licenses/BSD-3-Clause
 
-import copy
-import logging
 from functools import wraps
 
 import pytest
@@ -13,9 +11,13 @@ import torch.nn as nn
 import torchao
 
 import coreai_opt.quantization._graph.quantizer as graph_quantizer_module
-from coreai_opt.config.spec import CompressionTargetTensor
-from coreai_opt.quantization import Quantizer, QuantizerConfig
 from coreai_opt.quantization.spec.fake_quantize import FakeQuantizeImplBase
+from tests.quantization.eager_pattern_aware_utils import (
+    activation_fq_names,
+    coreai_opt_warnings,
+    prepare_and_calibrate_both_modes,
+    random_inputs,
+)
 
 # torch.library registrations are process-global, so the ops live in a namespace of this file.
 _NS = "coreai_opt_test_pa_utils"
@@ -127,55 +129,17 @@ class NoKwargsCustomOp(nn.Module):
         return self.l2(_ops.identity(self.l1(x)))
 
 
-def _activation_fq_names(model: nn.Module) -> set[str]:
-    return {
-        name
-        for name, module in model.named_modules(remove_duplicate=False)
-        if isinstance(module, FakeQuantizeImplBase)
-        and module.quantization_target == CompressionTargetTensor.ACTIVATION
-    }
-
-
-def _random_inputs(*shapes: tuple[int, ...]) -> tuple[torch.Tensor, ...]:
-    return tuple(torch.randn(*shape) for shape in shapes)
-
-
-def _coreai_opt_warnings(caplog) -> list[logging.LogRecord]:
-    return [
-        record
-        for record in caplog.records
-        if record.levelno >= logging.WARNING and record.name.startswith("coreai_opt")
-    ]
-
-
-def _prepare_and_calibrate_both_modes(
-    model: nn.Module, batches: list[tuple], **config_kwargs
-) -> dict[str, tuple[nn.Module, torch.Tensor]]:
-    """Return the calibrated prepared model and its output on a batch, per execution mode."""
-    results = {}
-    for execution_mode in ("eager", "graph"):
-        config = QuantizerConfig(execution_mode=execution_mode, **config_kwargs)
-        quantizer = Quantizer(copy.deepcopy(model), config)
-        prepared = quantizer.prepare(batches[0], _pattern_aware=True)
-        with quantizer.calibration_mode():
-            for batch in batches:
-                prepared(*batch)
-        with torch.no_grad():
-            results[execution_mode] = (prepared, prepared(*batches[1]))
-    return results
-
-
 def test_wraps_decorated_forward_with_excluded_module(caplog):
     torch.manual_seed(0)
-    batches = [_random_inputs((2, 10)) for _ in range(4)]
-    results = _prepare_and_calibrate_both_modes(
+    batches = [random_inputs((2, 10)) for _ in range(4)]
+    results = prepare_and_calibrate_both_modes(
         WrapsDecoratedForward().eval(), batches, module_name_configs={"linear2": None}
     )
-    assert not _coreai_opt_warnings(caplog)
+    assert not coreai_opt_warnings(caplog)
 
     eager, eager_out = results["eager"]
     graph, graph_out = results["graph"]
-    assert _activation_fq_names(eager) == {
+    assert activation_fq_names(eager) == {
         "linear1.linear_quantize_input",
         "relu_quantize_output_0",
     }
@@ -184,7 +148,7 @@ def test_wraps_decorated_forward_with_excluded_module(caplog):
         for name, module in eager.named_modules()
         if isinstance(module, FakeQuantizeImplBase)
     )
-    assert len(_activation_fq_names(graph)) == 2
+    assert len(activation_fq_names(graph)) == 2
 
     # Neither linear2's weight nor its output goes through a fake quantizer in graph mode.
     (weight,) = [
@@ -285,16 +249,16 @@ def test_op_kwargs_survive_prepare_in_both_modes(
         monkeypatch.setattr(graph_quantizer_module, "_strip_non_aten_metadata_kwargs", record_strip)
 
     torch.manual_seed(0)
-    batches = [_random_inputs(shape) for _ in range(4)]
-    results = _prepare_and_calibrate_both_modes(model_cls().eval(), batches)
-    assert not _coreai_opt_warnings(caplog)
+    batches = [random_inputs(shape) for _ in range(4)]
+    results = prepare_and_calibrate_both_modes(model_cls().eval(), batches)
+    assert not coreai_opt_warnings(caplog)
     # Eager mode plans its placement from a graph-mode prepare, so each mode strips once.
     assert stripped == (expected_stripped * 2 if legacy_torchao else [])
 
     eager, eager_out = results["eager"]
     graph, graph_out = results["graph"]
-    assert _activation_fq_names(eager) == expected_placement
-    assert len(_activation_fq_names(graph)) == len(expected_placement)
+    assert activation_fq_names(eager) == expected_placement
+    assert len(activation_fq_names(graph)) == len(expected_placement)
     kwargs = [
         {k: _NODE if isinstance(v, torch.fx.Node) else v for k, v in node.kwargs.items()}
         for node in graph.graph.nodes

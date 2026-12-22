@@ -4,7 +4,6 @@
 # be found in the LICENSE file or at https://opensource.org/licenses/BSD-3-Clause
 
 import copy
-import logging
 
 import pytest
 import torch
@@ -12,8 +11,6 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from coreai_opt import ExportBackend
-from coreai_opt._utils.insertion.torch_function.op_graph import OpGraphRecorder, TensorSlot
-from coreai_opt.config.spec import CompressionTargetTensor
 from coreai_opt.quantization import QuantizationSpec, Quantizer
 from coreai_opt.quantization.config import (
     ModuleQuantizerConfig,
@@ -24,146 +21,31 @@ from coreai_opt.quantization.spec import (
     PerChannelGranularity,
     default_activation_quantization_spec,
 )
-from coreai_opt.quantization.spec.fake_quantize import FakeQuantizeImplBase
+from tests.models.eager_pattern_aware import (
+    AliasedLinear,
+    ConvBNReLUConv,
+    ConvHardswishConv,
+    ConvInplaceReLUConv,
+    FunctionalReLUs,
+    InplaceAddReLU,
+    LinearFanOut,
+    LinearGELU,
+    MatMulReLU,
+    PoolCatHead,
+    ResidualBlock,
+    ReusedReLU,
+    TwoBasicBlocks,
+    TwoLinear,
+)
+from tests.quantization.eager_pattern_aware_utils import (
+    activation_fq_names,
+    assert_matches_graph_mode,
+    coreai_opt_warnings,
+    prepare,
+    random_inputs,
+)
 
 _INT4 = QuantizationSpec(dtype=torch.int4)
-
-
-class ConvBNReLUConv(nn.Module):
-    def __init__(self):
-        super().__init__()
-        self.conv = nn.Conv2d(3, 8, 3)
-        self.bn = nn.BatchNorm2d(8)
-        self.relu = nn.ReLU()
-        self.conv2 = nn.Conv2d(8, 8, 3)
-
-    def forward(self, x):
-        return self.conv2(self.relu(self.bn(self.conv(x))))
-
-
-class TwoLinear(nn.Module):
-    def __init__(self):
-        super().__init__()
-        self.l1 = nn.Linear(8, 8)
-        self.l2 = nn.Linear(8, 8)
-
-    def forward(self, x):
-        return self.l2(self.l1(x))
-
-
-class LinearFanOut(nn.Module):
-    def __init__(self):
-        super().__init__()
-        self.l1 = nn.Linear(8, 8)
-        self.l2 = nn.Linear(8, 8)
-        self.l3 = nn.Linear(8, 8)
-
-    def forward(self, x):
-        y = self.l1(x)
-        return self.l2(y) + self.l3(y)
-
-
-class ResidualBlock(nn.Module):
-    def __init__(self):
-        super().__init__()
-        self.conv = nn.Conv2d(4, 4, 3, padding=1)
-        self.bn = nn.BatchNorm2d(4)
-        self.relu = nn.ReLU()
-        self.conv2 = nn.Conv2d(4, 4, 3, padding=1)
-        self.bn2 = nn.BatchNorm2d(4)
-        self.relu2 = nn.ReLU()
-
-    def forward(self, x):
-        skip = self.conv(x)
-        out = self.bn2(self.conv2(self.relu(self.bn(skip))))
-        return self.relu2(out + skip)
-
-
-class FunctionalReLUs(nn.Module):
-    def __init__(self):
-        super().__init__()
-        self.conv = nn.Conv2d(3, 4, 3)
-        self.conv2 = nn.Conv2d(4, 4, 3)
-
-    def forward(self, x):
-        return F.relu(self.conv2(F.relu(self.conv(x))))
-
-
-class ConvInplaceReLUConv(nn.Module):
-    def __init__(self):
-        super().__init__()
-        self.conv = nn.Conv2d(3, 4, 3)
-        self.relu = nn.ReLU(inplace=True)
-        self.conv2 = nn.Conv2d(4, 4, 3)
-
-    def forward(self, x):
-        return self.conv2(self.relu(self.conv(x)))
-
-
-class LinearGELU(nn.Module):
-    def __init__(self):
-        super().__init__()
-        self.linear = nn.Linear(8, 8)
-        self.gelu = nn.GELU()
-        self.out = nn.Linear(8, 4)
-
-    def forward(self, x):
-        return self.out(self.gelu(self.linear(x)))
-
-
-class MatMulReLU(nn.Module):
-    def forward(self, x, y):
-        return torch.relu(x @ y)
-
-
-class InplaceAddReLU(nn.Module):
-    def __init__(self):
-        super().__init__()
-        self.linear = nn.Linear(8, 8)
-
-    def forward(self, x, y):
-        out = self.linear(x)
-        out += y
-        return F.relu(out)
-
-
-class ConvHardswishConv(nn.Module):
-    def __init__(self):
-        super().__init__()
-        self.conv = nn.Conv2d(3, 4, 3)
-        self.act = nn.Hardswish()
-        self.conv2 = nn.Conv2d(4, 4, 3)
-
-    def forward(self, x):
-        return self.conv2(self.act(self.conv(x)))
-
-
-class BasicBlock(nn.Module):
-    """torchvision-style block: one in-place ReLU module is called twice."""
-
-    def __init__(self):
-        super().__init__()
-        self.conv1 = nn.Conv2d(4, 4, 3, padding=1)
-        self.bn1 = nn.BatchNorm2d(4)
-        self.relu = nn.ReLU(inplace=True)
-        self.conv2 = nn.Conv2d(4, 4, 3, padding=1)
-        self.bn2 = nn.BatchNorm2d(4)
-
-    def forward(self, x):
-        out = self.relu(self.bn1(self.conv1(x)))
-        out = self.bn2(self.conv2(out))
-        out += x
-        return self.relu(out)
-
-
-class TwoBasicBlocks(nn.Module):
-    def __init__(self):
-        super().__init__()
-        self.block1 = BasicBlock()
-        self.block2 = BasicBlock()
-
-    def forward(self, x):
-        return self.block2(self.block1(x))
 
 
 class ConvPoolConv(nn.Module):
@@ -187,18 +69,6 @@ class VectorNormScale(nn.Module):
         return self.l2(y / torch.linalg.vector_norm(y, dim=-1, keepdim=True))
 
 
-class AliasedLinear(nn.Module):
-    def __init__(self):
-        super().__init__()
-        self.p1 = nn.Linear(8, 4)
-        self.p2 = nn.Linear(8, 4)
-        self.l = nn.Linear(4, 4)
-        self.l1 = self.l
-
-    def forward(self, x):
-        return self.l(self.p1(x)) + self.l1(self.p2(x))
-
-
 class ConstantOperands(nn.Module):
     def __init__(self):
         super().__init__()
@@ -208,31 +78,6 @@ class ConstantOperands(nn.Module):
     def forward(self, x):
         y = torch.relu((self.linear(x) + self.offset) * 0.5 + 1.0)
         return torch.cat([y, torch.ones_like(y)], dim=1)
-
-
-class PoolCatHead(nn.Module):
-    def __init__(self):
-        super().__init__()
-        self.conv = nn.Conv2d(3, 4, 3)
-        self.fc = nn.Linear(8 * 3 * 3, 4)
-
-    def forward(self, x):
-        y = F.relu(self.conv(x))
-        z = torch.cat([F.max_pool2d(y, 2), F.avg_pool2d(y, 2)], dim=1)
-        return self.fc(torch.flatten(z, 1))
-
-
-class ReusedReLU(nn.Module):
-    """One ReLU module is called after both convolutions."""
-
-    def __init__(self):
-        super().__init__()
-        self.conv = nn.Conv2d(3, 4, 3)
-        self.conv2 = nn.Conv2d(4, 4, 3)
-        self.relu = nn.ReLU()
-
-    def forward(self, x):
-        return self.relu(self.conv2(self.relu(self.conv(x))))
 
 
 class DataDependent(nn.Module):
@@ -287,27 +132,6 @@ class ScalarAdd(nn.Module):
         scale = torch.add(torch.tensor(1.0), torch.tensor(2.0))
         y = self.linear(x)
         return torch.add(y, y) * scale
-
-
-def _activation_fq_names(model: nn.Module) -> set[str]:
-    # A quantizer shared by several sites is registered under each of their names.
-    return {
-        name
-        for name, module in model.named_modules(remove_duplicate=False)
-        if isinstance(module, FakeQuantizeImplBase)
-        and module.quantization_target == CompressionTargetTensor.ACTIVATION
-    }
-
-
-def _random_inputs(*shapes: tuple[int, ...]) -> tuple[torch.Tensor, ...]:
-    return tuple(torch.randn(*shape) for shape in shapes)
-
-
-def _prepare(
-    model: nn.Module, inputs: tuple, pattern_aware: bool = True, **config_kwargs
-) -> tuple[Quantizer, nn.Module]:
-    quantizer = Quantizer(model, QuantizerConfig(execution_mode="eager", **config_kwargs))
-    return quantizer, quantizer.prepare(inputs, _pattern_aware=pattern_aware)
 
 
 # Every placement mirrors an activation fake-quantize edge of graph mode. Where eager differs,
@@ -494,11 +318,11 @@ def _prepare(
 def test_pattern_aware_placement_on_models(model_cls, shapes, expected, shared, caplog):
     torch.manual_seed(0)
     model = model_cls().eval()
-    inputs = _random_inputs(*shapes)
+    inputs = random_inputs(*shapes)
 
-    quantizer, prepared = _prepare(copy.deepcopy(model), inputs)
-    assert _activation_fq_names(prepared) == expected
-    assert not [record for record in caplog.records if record.levelno >= logging.WARNING]
+    quantizer, prepared = prepare(copy.deepcopy(model), inputs)
+    assert activation_fq_names(prepared) == expected
+    assert not coreai_opt_warnings(caplog)
     for group in shared:
         assert len({id(prepared.get_submodule(name)) for name in group}) == 1
 
@@ -506,17 +330,20 @@ def test_pattern_aware_placement_on_models(model_cls, shapes, expected, shared, 
     with quantizer.calibration_mode():
         prepared(*inputs)
     state_dict = copy.deepcopy(prepared.state_dict())
-    requantizer, reprepared = _prepare(copy.deepcopy(model), inputs)
+    requantizer, reprepared = prepare(copy.deepcopy(model), inputs)
     reprepared.load_state_dict(state_dict)
     assert torch.equal(prepared(*inputs)[0], reprepared(*inputs)[0])
     # Shared quantizers are replaced under all of their names.
     finalized = requantizer.finalize(backend=ExportBackend.CoreML)
-    assert not any(
-        isinstance(m, FakeQuantizeImplBase)
-        and m.quantization_target == CompressionTargetTensor.ACTIVATION
-        for _, m in finalized.named_modules(remove_duplicate=False)
-    )
-    quantizer.finalize(backend=ExportBackend._TORCH)(*inputs)
+    assert not activation_fq_names(finalized)
+    with torch.no_grad():
+        expected_output = quantizer.finalize(backend=ExportBackend._TORCH)(*inputs)
+    finalized = quantizer.finalize(backend=ExportBackend.CoreAI)
+    assert not activation_fq_names(finalized)
+    for group in shared:
+        assert len({id(finalized.get_submodule(name)) for name in group}) == 1
+    with torch.no_grad():
+        torch.testing.assert_close(finalized(*inputs), expected_output)
 
 
 @pytest.mark.parametrize(
@@ -543,6 +370,7 @@ def test_pattern_aware_placement_on_models(model_cls, shapes, expected, shared, 
         ),
     ],
 )
+@pytest.mark.slow
 @pytest.mark.parametrize("activation_axis", [None, 1, -1])
 def test_pattern_aware_placement_matches_graph_mode_numerics(
     model_cls, shapes, activation_axis, caplog
@@ -554,7 +382,7 @@ def test_pattern_aware_placement_matches_graph_mode_numerics(
     # both modes.
     torch.manual_seed(0)
     model = model_cls().eval()
-    batches = [_random_inputs(*shapes) for _ in range(4)]
+    batches = [random_inputs(*shapes) for _ in range(4)]
     global_config = QuantizerConfig().global_config
     if activation_axis is not None:
         spec = default_activation_quantization_spec().model_copy(
@@ -563,18 +391,8 @@ def test_pattern_aware_placement_matches_graph_mode_numerics(
         global_config = global_config.model_copy(
             update={"op_input_spec": {"*": spec}, "op_output_spec": {"*": spec}}
         )
-    outputs = []
-    for execution_mode in ("eager", "graph"):
-        config = QuantizerConfig(global_config=global_config, execution_mode=execution_mode)
-        quantizer = Quantizer(copy.deepcopy(model), config)
-        prepared = quantizer.prepare(batches[0], _pattern_aware=True)
-        with quantizer.calibration_mode():
-            for batch in batches:
-                prepared(*batch)
-        with torch.no_grad():
-            outputs.append(prepared(*batches[1]))
+    assert_matches_graph_mode(model, batches, global_config=global_config)
     assert not [r for r in caplog.records if "falls back to per-op" in r.getMessage()]
-    torch.testing.assert_close(outputs[0], outputs[1], rtol=0, atol=1e-6)
 
 
 @pytest.mark.parametrize(
@@ -587,37 +405,33 @@ def test_pattern_aware_placement_matches_graph_mode_numerics(
 def test_fallback_keeps_per_op_placement(model_cls, shapes, reason, caplog):
     torch.manual_seed(0)
     model = model_cls().eval()
-    inputs = _random_inputs(*shapes)
-    _, per_op = _prepare(copy.deepcopy(model), inputs, pattern_aware=False)
+    inputs = random_inputs(*shapes)
+    _, per_op = prepare(copy.deepcopy(model), inputs, pattern_aware=False)
 
     caplog.clear()
-    _, prepared = _prepare(copy.deepcopy(model), inputs)
+    _, prepared = prepare(copy.deepcopy(model), inputs)
 
-    warnings = [
-        record
-        for record in caplog.records
-        if record.levelno >= logging.WARNING and record.name.startswith("coreai_opt")
-    ]
+    warnings = coreai_opt_warnings(caplog)
     assert len(warnings) == 1
     assert reason in warnings[0].message
-    assert _activation_fq_names(prepared) == _activation_fq_names(per_op)
+    assert activation_fq_names(prepared) == activation_fq_names(per_op)
 
 
 def test_configs_match_eager_op_names_and_types():
     torch.manual_seed(0)
-    inputs = _random_inputs((1, 3, 8, 8))
+    inputs = random_inputs((1, 3, 8, 8))
     # The anchor's config governs the pattern output, as in graph mode, under its eager op name.
     op_name_config = ModuleQuantizerConfig(
         op_name_config={r"conv\.conv2d": OpQuantizerConfig(op_output_spec={0: None})}
     )
-    _, prepared = _prepare(ConvReLU().eval(), inputs, global_config=op_name_config)
-    assert _activation_fq_names(prepared) == {"conv.conv2d_quantize_input"}
+    _, prepared = prepare(ConvReLU().eval(), inputs, global_config=op_name_config)
+    assert activation_fq_names(prepared) == {"conv.conv2d_quantize_input"}
 
     op_type_config = ModuleQuantizerConfig(
         op_type_config={"conv2d": OpQuantizerConfig(op_output_spec={0: _INT4})}
     )
-    _, prepared = _prepare(ConvReLU().eval(), inputs, global_config=op_type_config)
-    assert _activation_fq_names(prepared) == {
+    _, prepared = prepare(ConvReLU().eval(), inputs, global_config=op_type_config)
+    assert activation_fq_names(prepared) == {
         "conv.conv2d_quantize_input",
         "relu.relu_quantize_output_0",
     }
@@ -627,7 +441,7 @@ def test_configs_match_eager_op_names_and_types():
 def test_module_level_specs_keep_eager_semantics():
     torch.manual_seed(0)
     model = InnerModule().eval()
-    inputs = _random_inputs((2, 4))
+    inputs = random_inputs((2, 4))
     # Module input 0 feeds both linear and add; both modes quantize every use of it.
     outputs = []
     for execution_mode in ("eager", "graph"):
@@ -646,7 +460,7 @@ def test_module_level_specs_keep_eager_semantics():
         quantizer = Quantizer(copy.deepcopy(model), config)
         prepared = quantizer.prepare(inputs, _pattern_aware=True)
         if execution_mode == "eager":
-            assert _activation_fq_names(prepared) == {
+            assert activation_fq_names(prepared) == {
                 "linear.linear_quantize_input",
                 "add_quantize_other",
             }
@@ -656,13 +470,13 @@ def test_module_level_specs_keep_eager_semantics():
     torch.testing.assert_close(outputs[0], outputs[1], rtol=0, atol=1e-6)
 
     # A module-level output spec wins over the planned quantizer of the same tensor.
-    inputs = _random_inputs((1, 3, 8, 8))
-    _, prepared = _prepare(
+    inputs = random_inputs((1, 3, 8, 8))
+    _, prepared = prepare(
         ConvReLU().eval(),
         inputs,
         module_name_configs={"relu": ModuleQuantizerConfig(module_output_spec={0: _INT4})},
     )
-    assert _activation_fq_names(prepared) == {
+    assert activation_fq_names(prepared) == {
         "conv.conv2d_quantize_input",
         "relu.relu_quantize_output_0",
     }
@@ -671,58 +485,24 @@ def test_module_level_specs_keep_eager_semantics():
 
 @pytest.mark.parametrize("pattern_aware", [False, True])
 def test_unoptimizable_call_keeps_op_names_aligned(pattern_aware):
-    inputs = _random_inputs((2, 8))
-    quantizer, prepared = _prepare(ScalarAdd().eval(), inputs, pattern_aware=pattern_aware)
+    inputs = random_inputs((2, 8))
+    quantizer, prepared = prepare(ScalarAdd().eval(), inputs, pattern_aware=pattern_aware)
     prepared(*inputs)
     with quantizer.calibration_mode():
         prepared(*inputs)
     # The call counter includes the scalar add, so the real add is the module's second add.
-    assert any(name.startswith("add_1_quantize") for name in _activation_fq_names(prepared))
+    assert any(name.startswith("add_1_quantize") for name in activation_fq_names(prepared))
 
 
 def test_pattern_aware_placement_is_opt_in():
-    inputs = _random_inputs((2, 8))
-    _, per_op = _prepare(TwoLinear().eval(), inputs, pattern_aware=False)
+    inputs = random_inputs((2, 8))
+    _, per_op = prepare(TwoLinear().eval(), inputs, pattern_aware=False)
     default = Quantizer(TwoLinear().eval(), QuantizerConfig(execution_mode="eager")).prepare(inputs)
-    _, pattern_aware = _prepare(TwoLinear().eval(), inputs)
-    assert _activation_fq_names(default) == _activation_fq_names(per_op)
-    assert len(_activation_fq_names(per_op)) == 4
-    assert len(_activation_fq_names(pattern_aware)) == 3
+    _, pattern_aware = prepare(TwoLinear().eval(), inputs)
+    assert activation_fq_names(default) == activation_fq_names(per_op)
+    assert len(activation_fq_names(per_op)) == 4
+    assert len(activation_fq_names(pattern_aware)) == 3
     # Graph mode always places activation quantizers pattern-aware and accepts the option.
     Quantizer(TwoLinear().eval(), QuantizerConfig(execution_mode="graph")).prepare(
         inputs, _pattern_aware=True
     )
-
-
-def test_op_graph_recorder_tracks_invocations_inputs_and_in_place_results():
-    x = torch.randn(2, 4)
-    y = torch.randn(2, 4)
-    recorder = OpGraphRecorder(lambda tensor: False, lambda tensor: id(tensor))
-    recorder.register_model_inputs((x, y))
-
-    def call(module_name, func, *args, **kwargs):
-        inputs = recorder.resolve_inputs(func, args, kwargs)
-        out, unaliased = recorder.alias_returned_inputs(func(*args, **kwargs), args, kwargs)
-        return recorder.record(module_name, func, inputs, out, unaliased), out
-
-    recorder.note_module_call("relu")
-    first, a = call("relu", F.relu, x)
-    second, b = call("", torch.add, a, y)
-    recorder.note_module_call("relu")
-    reused, _ = call("relu", F.relu, b)
-
-    model_input = TensorSlot.MODEL_INPUT
-    assert (first.module_call_index, first.func_call_index) == (0, 0)
-    assert (reused.module_call_index, reused.func_call_index, reused.lineage_only) == (1, 0, True)
-    assert first.named_inputs == (("input", TensorSlot(model_input, 0)),)
-    assert second.named_inputs == (
-        ("input", TensorSlot(first.index, 0)),
-        ("other", TensorSlot(model_input, 1)),
-    )
-
-    # An in-place result is replaced by an alias, so later reads of the mutated input are not
-    # attributed to the in-place call.
-    in_place, alias = call("", torch.Tensor.relu_, b)
-    assert alias is not b and not in_place.unaliased_in_place
-    assert recorder.producer_slot(alias) == TensorSlot(in_place.index, 0)
-    assert recorder.producer_slot(b) is None

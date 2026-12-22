@@ -13,20 +13,32 @@ from pydantic import ValidationError
 from torch.nn.utils.fusion import fuse_conv_bn_eval
 
 from coreai_opt import ExportBackend
-from coreai_opt.config.spec import CompressionTargetTensor
 from coreai_opt.quantization import Quantizer
 from coreai_opt.quantization.config import (
     KVCacheQuantConfig,
     ModuleQuantizerConfig,
     OpQuantizerConfig,
-    QuantizerConfig,
 )
 from coreai_opt.quantization.spec import (
     PerTensorGranularity,
     QuantizationSpec,
     default_activation_quantization_spec,
 )
-from coreai_opt.quantization.spec.fake_quantize import FakeQuantizeImplBase
+from tests.models.eager_pattern_aware import (
+    LinearFanOutMul,
+    LinearGELU,
+    NarrowConvBNReLUConv,
+    ScaledAliasedLinear,
+    ScaledReusedReLU,
+    TwoLinear,
+)
+from tests.quantization.eager_pattern_aware_utils import (
+    activation_fqs,
+    assert_matches_graph_mode,
+    distinct_activation_fqs,
+    prepare,
+    random_inputs,
+)
 
 # torch.library registrations are process-global and cannot be removed, so this namespace is
 # reserved for this file.
@@ -76,18 +88,6 @@ def _(x, update, begin, end, layer_idx, seq_len):
     return torch.empty((1, x.shape[2], seq_len, x.shape[4]), dtype=x.dtype)
 
 
-class ConvBNReLUConv(nn.Module):
-    def __init__(self):
-        super().__init__()
-        self.conv = nn.Conv2d(3, 4, 3)
-        self.bn = nn.BatchNorm2d(4)
-        self.relu = nn.ReLU()
-        self.conv2 = nn.Conv2d(4, 4, 3)
-
-    def forward(self, x):
-        return self.conv2(self.relu(self.bn(self.conv(x))))
-
-
 class LinearReLU(nn.Module):
     def __init__(self):
         super().__init__()
@@ -99,17 +99,6 @@ class LinearReLU(nn.Module):
         return self.out(self.relu(self.linear(x)))
 
 
-class LinearGELU(nn.Module):
-    def __init__(self):
-        super().__init__()
-        self.linear = nn.Linear(8, 8)
-        self.gelu = nn.GELU()
-        self.out = nn.Linear(8, 4)
-
-    def forward(self, x):
-        return self.out(self.gelu(self.linear(x)))
-
-
 class AddReLU(nn.Module):
     def __init__(self):
         super().__init__()
@@ -118,28 +107,6 @@ class AddReLU(nn.Module):
 
     def forward(self, x, y):
         return F.relu(self.a(x) + self.b(y))
-
-
-class TwoLinear(nn.Module):
-    def __init__(self):
-        super().__init__()
-        self.l1 = nn.Linear(8, 8)
-        self.l2 = nn.Linear(8, 8)
-
-    def forward(self, x):
-        return self.l2(self.l1(x))
-
-
-class LinearFanOut(nn.Module):
-    def __init__(self):
-        super().__init__()
-        self.l1 = nn.Linear(8, 8)
-        self.l2 = nn.Linear(8, 8)
-        self.l3 = nn.Linear(8, 8)
-
-    def forward(self, x):
-        y = self.l1(x)
-        return self.l2(y) * self.l3(y)
 
 
 class ReLUPoolFlattenLinear(nn.Module):
@@ -187,17 +154,6 @@ class CatReLUBranches(nn.Module):
         return self.fc(torch.cat([F.relu(self.a(x)), F.relu(self.b(x))], dim=1))
 
 
-class ReusedReLU(nn.Module):
-    def __init__(self):
-        super().__init__()
-        self.a = nn.Linear(8, 8)
-        self.b = nn.Linear(8, 8)
-        self.relu = nn.ReLU()
-
-    def forward(self, x):
-        return self.relu(self.b(self.relu(self.a(x))) * 4)
-
-
 class LinearTwice(nn.Module):
     def __init__(self):
         super().__init__()
@@ -205,18 +161,6 @@ class LinearTwice(nn.Module):
 
     def forward(self, x):
         return self.l(self.l(x) * 4)
-
-
-class AliasedLinear(nn.Module):
-    def __init__(self):
-        super().__init__()
-        self.p1 = nn.Linear(8, 4)
-        self.p2 = nn.Linear(8, 4)
-        self.l = nn.Linear(4, 4)
-        self.l1 = self.l
-
-    def forward(self, x):
-        return self.l(self.p1(x)) + self.l1(self.p2(x) * 4)
 
 
 class ConvReLUConv(nn.Module):
@@ -263,47 +207,10 @@ class KVCacheAttention(nn.Module):
         return F.scaled_dot_product_attention(q, k, v)
 
 
-def _random_inputs(*shapes: tuple[int, ...]) -> tuple[torch.Tensor, ...]:
-    return tuple(torch.randn(*shape) for shape in shapes)
-
-
-def _activation_fqs(model: nn.Module) -> dict[str, FakeQuantizeImplBase]:
-    # A quantizer shared by several sites is registered under each of their names.
-    return {
-        name: module
-        for name, module in model.named_modules(remove_duplicate=False)
-        if isinstance(module, FakeQuantizeImplBase)
-        and module.quantization_target == CompressionTargetTensor.ACTIVATION
-    }
-
-
-def _distinct_activation_fqs(model: nn.Module) -> list[FakeQuantizeImplBase]:
-    return list({id(fq): fq for fq in _activation_fqs(model).values()}.values())
-
-
-def _prepare(
-    model: nn.Module, inputs: tuple, execution_mode: str = "eager", **config_kwargs
-) -> tuple[Quantizer, nn.Module]:
-    quantizer = Quantizer(model, QuantizerConfig(execution_mode=execution_mode, **config_kwargs))
-    return quantizer, quantizer.prepare(inputs, _pattern_aware=True)
-
-
 def _calibrate(quantizer: Quantizer, prepared: nn.Module, batches: list[tuple]) -> None:
     with quantizer.calibration_mode():
         for batch in batches:
             prepared(*batch)
-
-
-def _assert_matches_graph_mode(model: nn.Module, batches: list[tuple], **config_kwargs) -> None:
-    outputs = []
-    for execution_mode in ("eager", "graph"):
-        quantizer, prepared = _prepare(
-            copy.deepcopy(model), batches[0], execution_mode, **config_kwargs
-        )
-        _calibrate(quantizer, prepared, batches)
-        with torch.no_grad():
-            outputs.append(prepared(*batches[1]))
-    torch.testing.assert_close(outputs[0], outputs[1], rtol=0, atol=1e-6)
 
 
 def _record_fq_calls(
@@ -312,7 +219,7 @@ def _record_fq_calls(
     calls = []
     handles = [
         fq.register_forward_hook(lambda m, args, out: calls.append((m, args[0], out)))
-        for fq in _distinct_activation_fqs(model)
+        for fq in distinct_activation_fqs(model)
     ]
     try:
         with torch.no_grad():
@@ -338,7 +245,7 @@ def _fold_conv_bn(model: nn.Module) -> nn.Module:
     "model_cls, shapes, expected",
     [
         pytest.param(
-            ConvBNReLUConv,
+            NarrowConvBNReLUConv,
             [(1, 3, 8, 8)],
             {
                 "conv.conv2d_quantize_input",
@@ -384,21 +291,21 @@ def _fold_conv_bn(model: nn.Module) -> nn.Module:
 def test_quantizers_only_at_fused_group_boundaries(model_cls, shapes, expected):
     torch.manual_seed(0)
     model = model_cls().eval()
-    batches = [_random_inputs(*shapes) for _ in range(4)]
-    _, prepared = _prepare(copy.deepcopy(model), batches[0])
-    assert set(_activation_fqs(prepared)) == expected
-    _assert_matches_graph_mode(_fold_conv_bn(model), batches)
+    batches = [random_inputs(*shapes) for _ in range(4)]
+    _, prepared = prepare(copy.deepcopy(model), batches[0])
+    assert set(activation_fqs(prepared)) == expected
+    assert_matches_graph_mode(_fold_conv_bn(model), batches)
 
 
 @pytest.mark.parametrize(
     "model_cls",
-    [pytest.param(TwoLinear, id="two_linear"), pytest.param(LinearFanOut, id="fan_out")],
+    [pytest.param(TwoLinear, id="two_linear"), pytest.param(LinearFanOutMul, id="fan_out")],
 )
 def test_back_to_back_quantizers_are_deduplicated(model_cls):
     torch.manual_seed(0)
     model = model_cls().eval()
-    batches = [_random_inputs((2, 8)) for _ in range(4)]
-    quantizer, prepared = _prepare(copy.deepcopy(model), batches[0])
+    batches = [random_inputs((2, 8)) for _ in range(4)]
+    quantizer, prepared = prepare(copy.deepcopy(model), batches[0])
     _calibrate(quantizer, prepared, batches)
 
     # The recorded tensors stay alive, so (data_ptr, version) identifies each tensor.
@@ -411,8 +318,8 @@ def test_back_to_back_quantizers_are_deduplicated(model_cls):
     assert len(quantized) == len(set(quantized)), "a tensor is fake-quantized more than once"
     assert not fq_outputs & set(quantized), "a fake-quantized tensor is fake-quantized again"
 
-    _, graph_prepared = _prepare(copy.deepcopy(model), batches[0], "graph")
-    assert len(_distinct_activation_fqs(prepared)) == len(_distinct_activation_fqs(graph_prepared))
+    _, graph_prepared = prepare(copy.deepcopy(model), batches[0], "graph")
+    assert len(distinct_activation_fqs(prepared)) == len(distinct_activation_fqs(graph_prepared))
 
 
 @pytest.mark.parametrize(
@@ -472,25 +379,25 @@ def test_back_to_back_quantizers_are_deduplicated(model_cls):
 def test_value_preserving_and_multi_input_ops_share_qparams(model_cls, shapes, shared):
     torch.manual_seed(0)
     model = model_cls().eval()
-    batches = [_random_inputs(*shapes) for _ in range(4)]
-    quantizer, prepared = _prepare(copy.deepcopy(model), batches[0])
+    batches = [random_inputs(*shapes) for _ in range(4)]
+    quantizer, prepared = prepare(copy.deepcopy(model), batches[0])
     _calibrate(quantizer, prepared, batches)
 
-    fqs = _activation_fqs(prepared)
+    fqs = activation_fqs(prepared)
     for group in shared:
         assert len({id(fqs[name]) for name in group}) == 1
         qparams = [fqs[name].calculate_qparams() for name in group]
         for scale, zero_point, _ in qparams[1:]:
             assert torch.equal(scale, qparams[0][0])
             assert torch.equal(zero_point, qparams[0][1])
-    _assert_matches_graph_mode(model, batches)
+    assert_matches_graph_mode(model, batches)
 
 
 @pytest.mark.parametrize(
     "model_cls, reused",
     [
         pytest.param(
-            ReusedReLU,
+            ScaledReusedReLU,
             ("relu.relu_quantize_output_0", "relu.relu_quantize_output_0_call1"),
             id="reused_relu",
         ),
@@ -500,7 +407,7 @@ def test_value_preserving_and_multi_input_ops_share_qparams(model_cls, shapes, s
             id="linear_twice",
         ),
         pytest.param(
-            AliasedLinear,
+            ScaledAliasedLinear,
             ("l.linear_quantize_output_0", "l.linear_quantize_output_0_call1"),
             id="aliased_linear",
         ),
@@ -509,18 +416,18 @@ def test_value_preserving_and_multi_input_ops_share_qparams(model_cls, shapes, s
 def test_reused_module_gets_quantizer_per_call(model_cls, reused):
     torch.manual_seed(0)
     model = model_cls().eval()
-    batches = [_random_inputs((2, 8)) for _ in range(4)]
-    quantizer, prepared = _prepare(copy.deepcopy(model), batches[0])
+    batches = [random_inputs((2, 8)) for _ in range(4)]
+    quantizer, prepared = prepare(copy.deepcopy(model), batches[0])
     _calibrate(quantizer, prepared, batches)
 
-    fqs = _activation_fqs(prepared)
+    fqs = activation_fqs(prepared)
     first, second = (fqs[name] for name in reused)
     assert first is not second
     calls = [fq for fq, _, _ in _record_fq_calls(prepared, batches[1])]
-    assert sorted(map(id, calls)) == sorted(map(id, _distinct_activation_fqs(prepared)))
+    assert sorted(map(id, calls)) == sorted(map(id, distinct_activation_fqs(prepared)))
     # The second call sees a range scaled by the intermediate multiplication.
     assert not torch.equal(first.calculate_qparams()[0], second.calculate_qparams()[0])
-    _assert_matches_graph_mode(model, batches)
+    assert_matches_graph_mode(model, batches)
 
 
 _COMPILE_XFAIL = pytest.mark.xfail(
@@ -542,8 +449,8 @@ _COMPILE_XFAIL = pytest.mark.xfail(
 def test_torch_compile_of_prepared_model(execution_mode, submodule, backend):
     torch.manual_seed(0)
     torch._dynamo.reset()
-    batches = [_random_inputs((1, 3, 8, 8)) for _ in range(2)]
-    quantizer, prepared = _prepare(ConvReLUConv().eval(), batches[0], execution_mode)
+    batches = [random_inputs((1, 3, 8, 8)) for _ in range(2)]
+    quantizer, prepared = prepare(ConvReLUConv().eval(), batches[0], execution_mode)
     _calibrate(quantizer, prepared, batches)
     with torch.no_grad():
         expected = prepared(*batches[1])
@@ -606,7 +513,7 @@ def test_kv_cache_quantization_via_cache_update_ops(execution_mode):
         )
         for op, (dtype, qscheme) in specs.items()
     }
-    quantizer, prepared = _prepare(
+    quantizer, prepared = prepare(
         copy.deepcopy(model),
         inputs,
         execution_mode,
@@ -672,8 +579,8 @@ def test_kv_cache_quantization_via_cache_update_ops(execution_mode):
 def test_custom_op(config_kwargs):
     torch.manual_seed(0)
     model = CustomOpModel().eval()
-    batches = [_random_inputs((2, 8), (2, 8)) for _ in range(4)]
-    _, prepared = _prepare(copy.deepcopy(model), batches[0], **config_kwargs)
-    _, graph_prepared = _prepare(copy.deepcopy(model), batches[0], "graph", **config_kwargs)
-    assert len(_distinct_activation_fqs(prepared)) == len(_distinct_activation_fqs(graph_prepared))
-    _assert_matches_graph_mode(model, batches, **config_kwargs)
+    batches = [random_inputs((2, 8), (2, 8)) for _ in range(4)]
+    _, prepared = prepare(copy.deepcopy(model), batches[0], **config_kwargs)
+    _, graph_prepared = prepare(copy.deepcopy(model), batches[0], "graph", **config_kwargs)
+    assert len(distinct_activation_fqs(prepared)) == len(distinct_activation_fqs(graph_prepared))
+    assert_matches_graph_mode(model, batches, **config_kwargs)
