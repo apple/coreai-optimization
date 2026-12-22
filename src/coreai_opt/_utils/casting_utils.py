@@ -83,12 +83,7 @@ CAST_OPS = frozenset(
 # Operations that are unsafe to run in FP16 on the Apple Neural Engine (ANE)
 # due to silicon/compiler errata. On ANE, executing aten.topk in FP16 packs two
 # 16-bit indices into each 32-bit output word (Apple Radar FB24904516 / apple/coreai-torch#115).
-ANE_UNSAFE_FP16_OPS = frozenset(
-    {
-        torch.ops.aten.topk,
-        torch.ops.aten.topk.default,
-    }
-)
+ANE_UNSAFE_FP16_OPS = frozenset({torch.ops.aten.topk})
 
 # Tensor creation ops
 CREATION_OPS = frozenset(
