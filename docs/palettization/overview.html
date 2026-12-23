@@ -233,6 +233,7 @@ data-aria-dark="Switch to auto color mode">
 <li class="toctree-l2"><a class="reference internal" href="../api/generated/coreai_opt.quantization.config.QATSchedule.html">coreai_opt.quantization.config.QATSchedule</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../api/generated/coreai_opt.quantization.spec.DynamicQParamsCalculator.html">coreai_opt.quantization.spec.DynamicQParamsCalculator</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../api/generated/coreai_opt.quantization.spec.GlobalMinMaxQParamsCalculator.html">coreai_opt.quantization.spec.GlobalMinMaxQParamsCalculator</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../api/generated/coreai_opt.quantization.spec.MSEQParamsCalculator.html">coreai_opt.quantization.spec.MSEQParamsCalculator</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../api/generated/coreai_opt.quantization.spec.MinMaxRangeCalculator.html">coreai_opt.quantization.spec.MinMaxRangeCalculator</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../api/generated/coreai_opt.quantization.spec.MovingAverageQParamsCalculator.html">coreai_opt.quantization.spec.MovingAverageQParamsCalculator</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../api/generated/coreai_opt.quantization.spec.PerBlockGranularity.html">coreai_opt.quantization.spec.PerBlockGranularity</a></li>
@@ -278,7 +279,10 @@ data-aria-dark="Switch to auto color mode">
 <li><a class="reference internal" href="#using-patschedule">Using PATSchedule</a></li>
 </ul>
 </li>
-<li><a class="reference internal" href="#differentiable-k-means-dkm-api">Differentiable K-Means (DKM) API</a></li>
+<li><a class="reference internal" href="#differentiable-k-means-dkm-api">Differentiable K-Means (DKM) API</a><ul>
+<li><a class="reference internal" href="#tuning-tau">Tuning <code class="docutils literal notranslate"><span class="pre">tau</span></code></a></li>
+</ul>
+</li>
 </ul>
 </div><div id="ethical-ad-placement" data-ea-publisher="readthedocs"></div></div>
   </aside>
@@ -560,6 +564,36 @@ scores (based on the <a class="reference external" href="https://arxiv.org/pdf/2
 </div>
 <p>DKM works with <code class="docutils literal notranslate"><span class="pre">PATSchedule</span></code> as well. A schedule decides when a module’s palettizer becomes active, while the training strategy decides what that palettizer’s forward pass does once it is. For example, you can leave DKM modules unpalettized for the first few hundred steps and then turn on soft-assignment training. To do this, set <code class="docutils literal notranslate"><span class="pre">pat_schedule</span></code> on the module config and call <code class="docutils literal notranslate"><span class="pre">palettizer.step()</span></code> in the training loop as described in <a class="reference internal" href="#using-patschedule"><span class="std std-ref">Using PATSchedule</span></a>. Unlike with the default strategy, a DKM weight keeps updating after its palettizer is enabled, because gradients flow through the soft assignment.</p>
 <p>As <code class="docutils literal notranslate"><span class="pre">training_strategy_spec</span></code> is part of <code class="docutils literal notranslate"><span class="pre">PalettizationSpec</span></code>, which in turn can be configured on a per-op or module basis in <code class="docutils literal notranslate"><span class="pre">KMeansPalettizerConfig</span></code>, users may choose to enable DKM for a subset of palettized weights in the model while leaving another portion of palettized weights using non-DKM <code class="docutils literal notranslate"><span class="pre">Vanilla</span> <span class="pre">K-means</span></code>.</p>
+<section id="tuning-tau">
+<h3>Tuning <code class="docutils literal notranslate"><span class="pre">tau</span></code><a class="headerlink" href="#tuning-tau" title="Link to this heading">¶</a></h3>
+<p><code class="docutils literal notranslate"><span class="pre">tau</span></code> (the softmax temperature on <code class="docutils literal notranslate"><span class="pre">DKMTrainingSpec</span></code>) controls how “soft” or “hard” weight-to-centroid assignments are during DKM training. Its sweet spot depends on the model, weight scale, and palettization config (such as bit-width and scalar vs. vector clustering), and the default (<code class="docutils literal notranslate"><span class="pre">1e-4</span></code>) is often too large for LLMs — especially with scalar palettization.</p>
+<figure class="align-center" id="id1">
+<a class="imgnoborder reference internal image-reference" href="../_images/dkm_tau_assignment.svg"><img alt="Illustration of how small, medium, and large tau distribute softmax assignment weightage across four centroids for a weight near c2" class="imgnoborder" src="../_images/dkm_tau_assignment.svg" style="width: 100%;" />
+</a>
+<figcaption>
+<p><span class="caption-text">How <code class="docutils literal notranslate"><span class="pre">tau</span></code> controls the soft assignment weightage across centroids and the resulting soft-assigned weight <code class="docutils literal notranslate"><span class="pre">w̃</span></code>.</span><a class="headerlink" href="#id1" title="Link to this image">¶</a></p>
+</figcaption>
+</figure>
+<p>The core tradeoff is <strong>learnability vs. fidelity to hard palettization</strong>: a larger <code class="docutils literal notranslate"><span class="pre">tau</span></code> gives weights stronger, smoother gradients so they can adjust during training, but pulls the soft-assigned weights further away from the one-hot, hard-assigned weights used at evaluation and deployment. Conversely, a smaller <code class="docutils literal notranslate"><span class="pre">tau</span></code> stays close to hard palettization, but leaves most weights with little gradient signal to move.</p>
+<ul class="simple">
+<li><p><strong>If <code class="docutils literal notranslate"><span class="pre">tau</span></code> is too large:</strong> Training blends weights across multiple centroids, so the model being trained looks very different from the hard-assigned model used at evaluation and deployment. Training can also pull the centroids away from a good hard-assignment codebook, causing evaluation loss and accuracy to degrade even while the training loss looks healthy.</p></li>
+<li><p><strong>If <code class="docutils literal notranslate"><span class="pre">tau</span></code> is too small:</strong> DKM behaves almost like hard-assigned palettization. Training and evaluation losses match closely, but gradients vanish for almost all weights, so the model barely improves over training.</p></li>
+</ul>
+<figure class="align-center" id="id2">
+<a class="imgnoborder reference internal image-reference" href="../_images/dkm_tau_regimes.svg"><img alt="Conceptual comparison of DKM soft training-mode vs. hard evaluation loss and task accuracy when tau is too small, just right, or too large" class="imgnoborder" src="../_images/dkm_tau_regimes.svg" style="width: 100%;" />
+</a>
+<figcaption>
+<p><span class="caption-text">Typical DKM training dynamics across the three <code class="docutils literal notranslate"><span class="pre">tau</span></code> regimes.</span><a class="headerlink" href="#id2" title="Link to this image">¶</a></p>
+</figcaption>
+</figure>
+<p><strong>How to choose <code class="docutils literal notranslate"><span class="pre">tau</span></code>:</strong> Aim for the <strong>largest <code class="docutils literal notranslate"><span class="pre">tau</span></code> where the soft training loss and hard evaluation loss stay roughly aligned</strong> as training progresses.</p>
+<p>In practice, log periodic hard-mode evaluations (outside <code class="docutils literal notranslate"><span class="pre">palettizer.training_mode()</span></code>, or with the model in <code class="docutils literal notranslate"><span class="pre">eval()</span></code> mode) alongside your soft training loss (e.g., KL divergence in knowledge distillation):</p>
+<ol class="arabic simple">
+<li><p>Start with <code class="docutils literal notranslate"><span class="pre">1e-4</span></code> (or <code class="docutils literal notranslate"><span class="pre">1e-5</span></code> for LLMs).</p></li>
+<li><p>If the soft training loss is noticeably lower than the hard evaluation loss — or if the hard loss rises while the soft loss drops — <code class="docutils literal notranslate"><span class="pre">tau</span></code> is too large. Reduce it (e.g., by 3x–10x) until the two losses track each other in magnitude.</p></li>
+<li><p>Once the two losses track each other, prefer the largest <code class="docutils literal notranslate"><span class="pre">tau</span></code> in that range. If accuracy barely improves over training, <code class="docutils literal notranslate"><span class="pre">tau</span></code> may be too small — try increasing it while keeping the losses aligned.</p></li>
+</ol>
+</section>
 </section>
 </section>
 

@@ -233,6 +233,7 @@ data-aria-dark="Switch to auto color mode">
 <li class="toctree-l2"><a class="reference internal" href="../../../../api/generated/coreai_opt.quantization.config.QATSchedule.html">coreai_opt.quantization.config.QATSchedule</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../../../api/generated/coreai_opt.quantization.spec.DynamicQParamsCalculator.html">coreai_opt.quantization.spec.DynamicQParamsCalculator</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../../../api/generated/coreai_opt.quantization.spec.GlobalMinMaxQParamsCalculator.html">coreai_opt.quantization.spec.GlobalMinMaxQParamsCalculator</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../../../api/generated/coreai_opt.quantization.spec.MSEQParamsCalculator.html">coreai_opt.quantization.spec.MSEQParamsCalculator</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../../../api/generated/coreai_opt.quantization.spec.MinMaxRangeCalculator.html">coreai_opt.quantization.spec.MinMaxRangeCalculator</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../../../api/generated/coreai_opt.quantization.spec.MovingAverageQParamsCalculator.html">coreai_opt.quantization.spec.MovingAverageQParamsCalculator</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../../../api/generated/coreai_opt.quantization.spec.PerBlockGranularity.html">coreai_opt.quantization.spec.PerBlockGranularity</a></li>
@@ -575,557 +576,562 @@ data-aria-dark="Switch to auto color mode">
 </span><span data-line="236"><span class="sd">            registered class in qparam_calculator_cls.</span>
 </span><span data-line="237"><span class="sd">            If float_range is provided, the "default", "static", and</span>
 </span><span data-line="238"><span class="sd">            "moving_average" qparam calculators will take it into account when</span>
-</span><span data-line="239"><span class="sd">            computing scale and zero point.</span>
-</span><span data-line="240"><span class="sd">            Valid inputs:</span>
-</span><span data-line="241">
-</span><span data-line="242"><span class="sd">            - "default": Context-aware default:</span>
-</span><span data-line="243">
-</span><span data-line="244"><span class="sd">              * For weights → StaticQParamsCalculator</span>
-</span><span data-line="245"><span class="sd">              * For activations → MovingAverageQParamsCalculator</span>
-</span><span data-line="246">
-</span><span data-line="247"><span class="sd">            - "static": Direct min/max quantization parameter calculation based on</span>
-</span><span data-line="248"><span class="sd">              most recent calibration sample only</span>
-</span><span data-line="249"><span class="sd">            - "moving_average": Uses exponential moving average for stability</span>
-</span><span data-line="250"><span class="sd">            - "global_minmax": Tracks running min/max across all calibration samples</span>
-</span><span data-line="251"><span class="sd">            - "dynamic": Computes scale/zero/minval point on each forward pass from the</span>
-</span><span data-line="252"><span class="sd">              current tensor — no calibration. Only valid for activation quantization</span>
-</span><span data-line="253"><span class="sd">              (rejected by the factory for weights/LUT). Not supported with</span>
-</span><span data-line="254"><span class="sd">              qscheme="symmetric_with_clipping"; use "symmetric" or "asymmetric".</span>
-</span><span data-line="255"><span class="sd">            - Custom registered class string name</span>
-</span><span data-line="256"><span class="sd">            - coreai_opt.quantization.qparams_calculator.QParamsCalculatorBase</span>
-</span><span data-line="257"><span class="sd">              class type: StaticQParamsCalculator,</span>
-</span><span data-line="258"><span class="sd">              MovingAverageQParamsCalculator, or custom registered class type</span>
-</span><span data-line="259">
-</span><span data-line="260"><span class="sd">            Default: "default"</span>
-</span><span data-line="261">
-</span><span data-line="262"><span class="sd">        range_calculator_cls</span>
-</span><span data-line="263"><span class="sd">            (str | type[RangeCalculatorBase]):</span>
-</span><span data-line="264"><span class="sd">            Algorithm for calculating the min/max range of values to quantize.</span>
-</span><span data-line="265"><span class="sd">            Users may define their own range_calculator_cls by inheriting from</span>
-</span><span data-line="266"><span class="sd">            coreai_opt.quantization.range_calculator.RangeCalculatorBase and</span>
-</span><span data-line="267"><span class="sd">            register the class using the decorator</span>
-</span><span data-line="268"><span class="sd">            @RangeCalculatorBase.register("identifier"), where &lt;identifier&gt;</span>
-</span><span data-line="269"><span class="sd">            is a string which can be used to refer to the registered class in</span>
-</span><span data-line="270"><span class="sd">            range_calculator_cls.</span>
-</span><span data-line="271"><span class="sd">            Valid inputs:</span>
-</span><span data-line="272">
-</span><span data-line="273"><span class="sd">            - "minmax": Uses actual min/max values from the tensor</span>
-</span><span data-line="274"><span class="sd">            - Custom registered class string name</span>
-</span><span data-line="275"><span class="sd">            - coreai_opt.quantization.range_calculator.RangeCalculatorBase</span>
-</span><span data-line="276"><span class="sd">              class type: MinMaxRangeCalculator or custom registered class type</span>
+</span><span data-line="239"><span class="sd">            computing scale and zero point. The "mse" calculator requires the</span>
+</span><span data-line="240"><span class="sd">            default float_range.</span>
+</span><span data-line="241"><span class="sd">            Valid inputs:</span>
+</span><span data-line="242">
+</span><span data-line="243"><span class="sd">            - "default": Context-aware default:</span>
+</span><span data-line="244">
+</span><span data-line="245"><span class="sd">              * For weights → StaticQParamsCalculator</span>
+</span><span data-line="246"><span class="sd">              * For activations → MovingAverageQParamsCalculator</span>
+</span><span data-line="247">
+</span><span data-line="248"><span class="sd">            - "static": Direct min/max quantization parameter calculation based on</span>
+</span><span data-line="249"><span class="sd">              most recent calibration sample only</span>
+</span><span data-line="250"><span class="sd">            - "moving_average": Uses exponential moving average for stability</span>
+</span><span data-line="251"><span class="sd">            - "global_minmax": Tracks running min/max across all calibration samples</span>
+</span><span data-line="252"><span class="sd">            - "mse": Fits the scale and offset of each block to minimize quantization</span>
+</span><span data-line="253"><span class="sd">              error instead of using the block's min/max. Weight quantization only, for</span>
+</span><span data-line="254"><span class="sd">              integer dtypes with scale_dtype=None. It does not always outperform "static",</span>
+</span><span data-line="255"><span class="sd">              so treat it as another option to try when tuning a config.</span>
+</span><span data-line="256"><span class="sd">            - "dynamic": Computes scale/zero/minval point on each forward pass from the</span>
+</span><span data-line="257"><span class="sd">              current tensor — no calibration. Only valid for activation quantization</span>
+</span><span data-line="258"><span class="sd">              (rejected by the factory for weights/LUT). Not supported with</span>
+</span><span data-line="259"><span class="sd">              qscheme="symmetric_with_clipping"; use "symmetric" or "asymmetric".</span>
+</span><span data-line="260"><span class="sd">            - Custom registered class string name</span>
+</span><span data-line="261"><span class="sd">            - coreai_opt.quantization.qparams_calculator.QParamsCalculatorBase</span>
+</span><span data-line="262"><span class="sd">              class type: StaticQParamsCalculator,</span>
+</span><span data-line="263"><span class="sd">              MovingAverageQParamsCalculator, or custom registered class type</span>
+</span><span data-line="264">
+</span><span data-line="265"><span class="sd">            Default: "default"</span>
+</span><span data-line="266">
+</span><span data-line="267"><span class="sd">        range_calculator_cls</span>
+</span><span data-line="268"><span class="sd">            (str | type[RangeCalculatorBase]):</span>
+</span><span data-line="269"><span class="sd">            Algorithm for calculating the min/max range of values to quantize.</span>
+</span><span data-line="270"><span class="sd">            Users may define their own range_calculator_cls by inheriting from</span>
+</span><span data-line="271"><span class="sd">            coreai_opt.quantization.range_calculator.RangeCalculatorBase and</span>
+</span><span data-line="272"><span class="sd">            register the class using the decorator</span>
+</span><span data-line="273"><span class="sd">            @RangeCalculatorBase.register("identifier"), where &lt;identifier&gt;</span>
+</span><span data-line="274"><span class="sd">            is a string which can be used to refer to the registered class in</span>
+</span><span data-line="275"><span class="sd">            range_calculator_cls.</span>
+</span><span data-line="276"><span class="sd">            Valid inputs:</span>
 </span><span data-line="277">
-</span><span data-line="278"><span class="sd">            Default: "minmax"</span>
-</span><span data-line="279">
-</span><span data-line="280"><span class="sd">        float_range (list[float | int | None]): Custom floating-point</span>
-</span><span data-line="281"><span class="sd">            range [min, max] to set for quantization.</span>
-</span><span data-line="282"><span class="sd">            This can be used to set ranges for functions with known bounds (ReLU, Tanh,</span>
-</span><span data-line="283"><span class="sd">            Sigmoid, Softmax, etc.) as well as constraining certain tensors in the model</span>
-</span><span data-line="284"><span class="sd">            to be within a specified range if users want to exclude outliers.</span>
-</span><span data-line="285"><span class="sd">            float_range is used by qparams_calculator_cls. Predefined qparam classes</span>
-</span><span data-line="286"><span class="sd">            "default", "static", and "moving_average" handle float_range. If the</span>
-</span><span data-line="287"><span class="sd">            user defines a custom qparam_calculator_cls, float_range would need to be</span>
-</span><span data-line="288"><span class="sd">            handled properly within the implementation.</span>
-</span><span data-line="289"><span class="sd">            Default: [None, None] (no constraints, allow qparam_calculator_cls</span>
-</span><span data-line="290"><span class="sd">            to determine range)</span>
-</span><span data-line="291"><span class="sd">            Valid inputs:</span>
-</span><span data-line="292">
-</span><span data-line="293"><span class="sd">            - [None, None]: No range constraints (default)</span>
-</span><span data-line="294"><span class="sd">            - [None, float_max]: Fix float max while allowing float min to be</span>
-</span><span data-line="295"><span class="sd">              determined</span>
-</span><span data-line="296"><span class="sd">            - [float_min, None]: Fix float min while allowing float max to be</span>
-</span><span data-line="297"><span class="sd">              determined</span>
-</span><span data-line="298"><span class="sd">            - [float_min, float_max]: Fix both float min and max to a specific</span>
-</span><span data-line="299"><span class="sd">              range</span>
-</span><span data-line="300">
-</span><span data-line="301"><span class="sd">            Constraints:</span>
-</span><span data-line="302">
-</span><span data-line="303"><span class="sd">            - Must be a list or tuple of length 2</span>
-</span><span data-line="304"><span class="sd">            - float_min must be &lt;= 0</span>
-</span><span data-line="305"><span class="sd">            - float_max must be &gt;= 0</span>
-</span><span data-line="306"><span class="sd">            - float_min &lt; float_max</span>
+</span><span data-line="278"><span class="sd">            - "minmax": Uses actual min/max values from the tensor</span>
+</span><span data-line="279"><span class="sd">            - Custom registered class string name</span>
+</span><span data-line="280"><span class="sd">            - coreai_opt.quantization.range_calculator.RangeCalculatorBase</span>
+</span><span data-line="281"><span class="sd">              class type: MinMaxRangeCalculator or custom registered class type</span>
+</span><span data-line="282">
+</span><span data-line="283"><span class="sd">            Default: "minmax"</span>
+</span><span data-line="284">
+</span><span data-line="285"><span class="sd">        float_range (list[float | int | None]): Custom floating-point</span>
+</span><span data-line="286"><span class="sd">            range [min, max] to set for quantization.</span>
+</span><span data-line="287"><span class="sd">            This can be used to set ranges for functions with known bounds (ReLU, Tanh,</span>
+</span><span data-line="288"><span class="sd">            Sigmoid, Softmax, etc.) as well as constraining certain tensors in the model</span>
+</span><span data-line="289"><span class="sd">            to be within a specified range if users want to exclude outliers.</span>
+</span><span data-line="290"><span class="sd">            float_range is used by qparams_calculator_cls. Predefined qparam classes</span>
+</span><span data-line="291"><span class="sd">            "default", "static", and "moving_average" handle float_range. If the</span>
+</span><span data-line="292"><span class="sd">            user defines a custom qparam_calculator_cls, float_range would need to be</span>
+</span><span data-line="293"><span class="sd">            handled properly within the implementation.</span>
+</span><span data-line="294"><span class="sd">            Default: [None, None] (no constraints, allow qparam_calculator_cls</span>
+</span><span data-line="295"><span class="sd">            to determine range)</span>
+</span><span data-line="296"><span class="sd">            Valid inputs:</span>
+</span><span data-line="297">
+</span><span data-line="298"><span class="sd">            - [None, None]: No range constraints (default)</span>
+</span><span data-line="299"><span class="sd">            - [None, float_max]: Fix float max while allowing float min to be</span>
+</span><span data-line="300"><span class="sd">              determined</span>
+</span><span data-line="301"><span class="sd">            - [float_min, None]: Fix float min while allowing float max to be</span>
+</span><span data-line="302"><span class="sd">              determined</span>
+</span><span data-line="303"><span class="sd">            - [float_min, float_max]: Fix both float min and max to a specific</span>
+</span><span data-line="304"><span class="sd">              range</span>
+</span><span data-line="305">
+</span><span data-line="306"><span class="sd">            Constraints:</span>
 </span><span data-line="307">
-</span><span data-line="308"><span class="sd">        scale_dtype (torch.dtype | None): Data type for quantization scale factors.</span>
-</span><span data-line="309"><span class="sd">            Controls whether scales are constrained to power-of-2 values (e8m0 format)</span>
-</span><span data-line="310"><span class="sd">            or allowed to be arbitrary floating-point values.</span>
-</span><span data-line="311"><span class="sd">            Valid inputs:</span>
+</span><span data-line="308"><span class="sd">            - Must be a list or tuple of length 2</span>
+</span><span data-line="309"><span class="sd">            - float_min must be &lt;= 0</span>
+</span><span data-line="310"><span class="sd">            - float_max must be &gt;= 0</span>
+</span><span data-line="311"><span class="sd">            - float_min &lt; float_max</span>
 </span><span data-line="312">
-</span><span data-line="313"><span class="sd">            - None: Use default scale computation via torchao's</span>
-</span><span data-line="314"><span class="sd">              choose_qparams_affine_with_min_max (integer and FP8 dtypes).</span>
-</span><span data-line="315"><span class="sd">              For FP4, None is resolved to torch.float8_e8m0fnu automatically.</span>
-</span><span data-line="316"><span class="sd">            - torch.float8_e8m0fnu: Power-of-2 scales following OCP Microscaling (MX)</span>
-</span><span data-line="317"><span class="sd">              spec. Required for FP4 quantization, optional for FP8 and int8.</span>
-</span><span data-line="318">
-</span><span data-line="319"><span class="sd">            Constraints:</span>
-</span><span data-line="320">
-</span><span data-line="321"><span class="sd">            - FP4 (float4_e2m1fn_x2): scale_dtype must be torch.float8_e8m0fnu or None</span>
-</span><span data-line="322"><span class="sd">              (defaults to e8m0)</span>
-</span><span data-line="323"><span class="sd">            - FP8 (float8_e4m3fn, float8_e5m2) and int8: scale_dtype must be</span>
-</span><span data-line="324"><span class="sd">              torch.float8_e8m0fnu or None (defaults to None)</span>
-</span><span data-line="325"><span class="sd">            - Other integer dtypes: scale_dtype must be None (defaults to None)</span>
-</span><span data-line="326"><span class="sd">            - torch.float8_e8m0fnu requires qscheme="symmetric" and qformulation="zp"</span>
-</span><span data-line="327">
-</span><span data-line="328"><span class="sd">            Default: None</span>
-</span><span data-line="329">
-</span><span data-line="330"><span class="sd">    Example:</span>
-</span><span data-line="331"><span class="sd">        &gt;&gt;&gt; # Minimal config using defaults (int8, symmetric, per-tensor)</span>
-</span><span data-line="332"><span class="sd">        &gt;&gt;&gt; spec = QuantizationSpec()</span>
-</span><span data-line="333"><span class="sd">        &gt;&gt;&gt;</span>
-</span><span data-line="334"><span class="sd">        &gt;&gt;&gt; # Quantization with per-channel granularity</span>
-</span><span data-line="335"><span class="sd">        &gt;&gt;&gt; spec = QuantizationSpec(</span>
-</span><span data-line="336"><span class="sd">        ...     dtype=torch.int8,</span>
-</span><span data-line="337"><span class="sd">        ...     qscheme="symmetric",</span>
-</span><span data-line="338"><span class="sd">        ...     granularity={"type": "per_channel", "axis": 1},</span>
-</span><span data-line="339"><span class="sd">        ...     fake_quantize_cls="default",</span>
-</span><span data-line="340"><span class="sd">        ...     qparam_calculator_cls="default",</span>
-</span><span data-line="341"><span class="sd">        ...     range_calculator_cls="minmax",</span>
-</span><span data-line="342"><span class="sd">        ... )</span>
-</span><span data-line="343"><span class="sd">        &gt;&gt;&gt;</span>
-</span><span data-line="344"><span class="sd">        &gt;&gt;&gt; # Quantization with per-tensor granularity and specific float range</span>
-</span><span data-line="345"><span class="sd">        &gt;&gt;&gt; spec = QuantizationSpec(</span>
-</span><span data-line="346"><span class="sd">        ...     dtype="int8",</span>
-</span><span data-line="347"><span class="sd">        ...     qscheme="symmetric",</span>
-</span><span data-line="348"><span class="sd">        ...     granularity={"type": "per_tensor"},</span>
-</span><span data-line="349"><span class="sd">        ...     fake_quantize_cls="default",</span>
-</span><span data-line="350"><span class="sd">        ...     qparam_calculator_cls="moving_average",</span>
-</span><span data-line="351"><span class="sd">        ...     range_calculator_cls="minmax",</span>
-</span><span data-line="352"><span class="sd">        ...     float_range=[-1.0, 1.0]</span>
-</span><span data-line="353"><span class="sd">        ... )</span>
-</span><span data-line="354">
-</span><span data-line="355"><span class="sd">    Notes:</span>
-</span><span data-line="356"><span class="sd">        - All fields have defaults and are optional</span>
-</span><span data-line="357"><span class="sd">        - The qparam_calculator_cls "default" is context-aware and resolved by the</span>
-</span><span data-line="358"><span class="sd">          factory based on whether it's used for weight or activation quantization</span>
-</span><span data-line="359"><span class="sd">        - String inputs are automatically converted to their corresponding types if</span>
-</span><span data-line="360"><span class="sd">          present in corresponding registries.</span>
-</span><span data-line="361"><span class="sd">        - The spec is immutable (frozen=True) once created</span>
-</span><span data-line="362"><span class="sd">        - Custom implementations can be registered and used via string keys</span>
-</span><span data-line="363"><span class="sd">    """</span>
-</span><span data-line="364">
-</span><span data-line="365">    <span class="n">dtype</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">dtype</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">int8</span>
-</span><span data-line="366">    <span class="n">qscheme</span><span class="p">:</span> <span class="n">QuantizationScheme</span> <span class="o">=</span> <span class="n">QuantizationScheme</span><span class="o">.</span><span class="n">SYMMETRIC</span>
-</span><span data-line="367">    <span class="n">qformulation</span><span class="p">:</span> <span class="n">QuantizationFormulation</span> <span class="o">=</span> <span class="n">QuantizationFormulation</span><span class="o">.</span><span class="n">ZP</span>
-</span><span data-line="368">    <span class="n">granularity</span><span class="p">:</span> <span class="n">Annotated</span><span class="p">[</span>
-</span><span data-line="369">        <span class="n">QuantizationGranularity</span><span class="p">,</span>
-</span><span data-line="370">        <span class="n">BeforeValidator</span><span class="p">(</span><span class="n">QuantizationGranularity</span><span class="o">.</span><span class="n">maybe_build_from_dict</span><span class="p">),</span>
-</span><span data-line="371">    <span class="p">]</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span><span class="n">default_factory</span><span class="o">=</span><span class="n">PerTensorGranularity</span><span class="p">)</span>
-</span><span data-line="372">    <span class="n">fake_quantize_cls</span><span class="p">:</span> <span class="nb">type</span><span class="p">[</span><span class="n">FakeQuantizeImplBase</span><span class="p">]</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span><span class="n">default</span><span class="o">=</span><span class="s2">"default"</span><span class="p">,</span> <span class="n">validate_default</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
-</span><span data-line="373">    <span class="n">qparam_calculator_cls</span><span class="p">:</span> <span class="nb">type</span><span class="p">[</span><span class="n">QParamsCalculatorBase</span><span class="p">]</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
-</span><span data-line="374">        <span class="n">default</span><span class="o">=</span><span class="s2">"default"</span><span class="p">,</span> <span class="n">validate_default</span><span class="o">=</span><span class="kc">True</span>
-</span><span data-line="375">    <span class="p">)</span>
-</span><span data-line="376">    <span class="n">range_calculator_cls</span><span class="p">:</span> <span class="nb">type</span><span class="p">[</span><span class="n">RangeCalculatorBase</span><span class="p">]</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span><span class="n">default</span><span class="o">=</span><span class="s2">"minmax"</span><span class="p">,</span> <span class="n">validate_default</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
-</span><span data-line="377">    <span class="n">float_range</span><span class="p">:</span> <span class="nb">list</span><span class="p">[</span><span class="nb">float</span> <span class="o">|</span> <span class="nb">int</span> <span class="o">|</span> <span class="kc">None</span><span class="p">]</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span><span class="n">default_factory</span><span class="o">=</span><span class="k">lambda</span><span class="p">:</span> <span class="p">[</span><span class="kc">None</span><span class="p">,</span> <span class="kc">None</span><span class="p">])</span>
-</span><span data-line="378">    <span class="n">scale_dtype</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">dtype</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span>
-</span><span data-line="379">
-</span><span data-line="380">    <span class="c1"># Private attribute for compression type</span>
-</span><span data-line="381">    <span class="n">_compression_type</span><span class="p">:</span> <span class="n">CompressionType</span> <span class="o">=</span> <span class="n">PrivateAttr</span><span class="p">(</span><span class="n">default</span><span class="o">=</span><span class="n">CompressionType</span><span class="o">.</span><span class="n">QUANTIZATION</span><span class="p">)</span>
-</span><span data-line="382">
-</span><span data-line="383">    <span class="c1"># Supported dtypes for quantization (class attribute for testing extensibility)</span>
-</span><span data-line="384">    <span class="n">SUPPORTED_DTYPES</span><span class="p">:</span> <span class="n">ClassVar</span><span class="p">[</span><span class="nb">set</span><span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">dtype</span><span class="p">]]</span> <span class="o">=</span> <span class="p">{</span>
-</span><span data-line="385">        <span class="c1"># Signed integer types</span>
-</span><span data-line="386">        <span class="n">torch</span><span class="o">.</span><span class="n">int8</span><span class="p">,</span>
-</span><span data-line="387">        <span class="n">torch</span><span class="o">.</span><span class="n">int6</span><span class="p">,</span>
-</span><span data-line="388">        <span class="n">torch</span><span class="o">.</span><span class="n">int4</span><span class="p">,</span>
-</span><span data-line="389">        <span class="n">torch</span><span class="o">.</span><span class="n">int2</span><span class="p">,</span>
-</span><span data-line="390">        <span class="c1"># Unsigned integer types</span>
-</span><span data-line="391">        <span class="n">torch</span><span class="o">.</span><span class="n">uint8</span><span class="p">,</span>
-</span><span data-line="392">        <span class="n">torch</span><span class="o">.</span><span class="n">uint6</span><span class="p">,</span>
-</span><span data-line="393">        <span class="n">torch</span><span class="o">.</span><span class="n">uint4</span><span class="p">,</span>
-</span><span data-line="394">        <span class="n">torch</span><span class="o">.</span><span class="n">uint2</span><span class="p">,</span>
-</span><span data-line="395">        <span class="c1"># FP8 types (standard formats)</span>
-</span><span data-line="396">        <span class="n">torch</span><span class="o">.</span><span class="n">float8_e4m3fn</span><span class="p">,</span>
-</span><span data-line="397">        <span class="n">torch</span><span class="o">.</span><span class="n">float8_e5m2</span><span class="p">,</span>
-</span><span data-line="398">        <span class="c1"># FP4 types</span>
-</span><span data-line="399">        <span class="n">torch</span><span class="o">.</span><span class="n">float4_e2m1fn_x2</span><span class="p">,</span>
-</span><span data-line="400">    <span class="p">}</span>
-</span><span data-line="401">
-</span><span data-line="402">    <span class="c1"># String aliases for convenience (e.g. "float4_e2m1fn" → torch.float4_e2m1fn_x2,</span>
-</span><span data-line="403">    <span class="c1">#                                       "float8_e4m3"   → torch.float8_e4m3fn)</span>
-</span><span data-line="404">    <span class="n">_DTYPE_ALIASES</span><span class="p">:</span> <span class="n">ClassVar</span><span class="p">[</span><span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">dtype</span><span class="p">]]</span> <span class="o">=</span> <span class="p">{</span>
-</span><span data-line="405">        <span class="s2">"float4_e2m1fn"</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">float4_e2m1fn_x2</span><span class="p">,</span>
-</span><span data-line="406">        <span class="s2">"float8_e4m3"</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">float8_e4m3fn</span><span class="p">,</span>
-</span><span data-line="407">        <span class="s2">"float8_e8m0"</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">float8_e8m0fnu</span><span class="p">,</span>
-</span><span data-line="408">    <span class="p">}</span>
-</span><span data-line="409">
-</span><span data-line="410">    <span class="c1"># Field Validators</span>
-</span><span data-line="411">    <span class="nd">@classmethod</span>
-</span><span data-line="412">    <span class="k">def</span><span class="w"> </span><span class="nf">_resolve_str_dtype</span><span class="p">(</span><span class="bp">cls</span><span class="p">,</span> <span class="n">name</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">torch</span><span class="o">.</span><span class="n">dtype</span><span class="p">:</span>
-</span><span data-line="413"><span class="w">        </span><span class="sd">"""Resolve a string to a torch.dtype via aliases or ``torch.&lt;name&gt;``."""</span>
-</span><span data-line="414">        <span class="n">dtype</span> <span class="o">=</span> <span class="bp">cls</span><span class="o">.</span><span class="n">_DTYPE_ALIASES</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="n">name</span><span class="p">)</span> <span class="ow">or</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">torch</span><span class="p">,</span> <span class="n">name</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
-</span><span data-line="415">        <span class="k">if</span> <span class="n">dtype</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
-</span><span data-line="416">            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"Unsupported dtype: </span><span class="si">{</span><span class="n">name</span><span class="si">!r}</span><span class="s2">"</span><span class="p">)</span>
-</span><span data-line="417">        <span class="k">return</span> <span class="n">dtype</span>
-</span><span data-line="418">
-</span><span data-line="419">    <span class="nd">@field_validator</span><span class="p">(</span><span class="s2">"dtype"</span><span class="p">,</span> <span class="n">mode</span><span class="o">=</span><span class="s2">"before"</span><span class="p">)</span>
-</span><span data-line="420">    <span class="nd">@classmethod</span>
-</span><span data-line="421">    <span class="k">def</span><span class="w"> </span><span class="nf">convert_dtype</span><span class="p">(</span><span class="bp">cls</span><span class="p">,</span> <span class="n">data</span><span class="p">:</span> <span class="n">Any</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">torch</span><span class="o">.</span><span class="n">dtype</span><span class="p">:</span>
-</span><span data-line="422">        <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">data</span><span class="p">,</span> <span class="nb">str</span><span class="p">):</span>
-</span><span data-line="423">            <span class="k">return</span> <span class="bp">cls</span><span class="o">.</span><span class="n">_resolve_str_dtype</span><span class="p">(</span><span class="n">data</span><span class="p">)</span>
-</span><span data-line="424">        <span class="k">return</span> <span class="n">data</span>
-</span><span data-line="425">
-</span><span data-line="426">    <span class="nd">@field_validator</span><span class="p">(</span><span class="s2">"dtype"</span><span class="p">,</span> <span class="n">mode</span><span class="o">=</span><span class="s2">"after"</span><span class="p">)</span>
-</span><span data-line="427">    <span class="nd">@classmethod</span>
-</span><span data-line="428">    <span class="k">def</span><span class="w"> </span><span class="nf">validate_dtype</span><span class="p">(</span><span class="bp">cls</span><span class="p">,</span> <span class="n">dtype</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">dtype</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">torch</span><span class="o">.</span><span class="n">dtype</span><span class="p">:</span>
-</span><span data-line="429"><span class="w">        </span><span class="sd">"""Validate that dtype is supported for quantization."""</span>
-</span><span data-line="430">        <span class="k">if</span> <span class="n">dtype</span> <span class="ow">not</span> <span class="ow">in</span> <span class="bp">cls</span><span class="o">.</span><span class="n">SUPPORTED_DTYPES</span><span class="p">:</span>
-</span><span data-line="431">            <span class="n">allowed_names</span> <span class="o">=</span> <span class="nb">sorted</span><span class="p">([</span><span class="nb">str</span><span class="p">(</span><span class="n">dt</span><span class="p">)</span> <span class="k">for</span> <span class="n">dt</span> <span class="ow">in</span> <span class="bp">cls</span><span class="o">.</span><span class="n">SUPPORTED_DTYPES</span><span class="p">])</span>
-</span><span data-line="432">            <span class="n">error_msg</span> <span class="o">=</span> <span class="sa">f</span><span class="s2">"Unsupported dtype: </span><span class="si">{</span><span class="n">dtype</span><span class="si">}</span><span class="s2">. Allowed dtypes: </span><span class="si">{</span><span class="s1">', '</span><span class="o">.</span><span class="n">join</span><span class="p">(</span><span class="n">allowed_names</span><span class="p">)</span><span class="si">}</span><span class="s2">"</span>
-</span><span data-line="433">            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="n">error_msg</span><span class="p">)</span>
-</span><span data-line="434">        <span class="k">return</span> <span class="n">dtype</span>
-</span><span data-line="435">
-</span><span data-line="436">    <span class="nd">@field_validator</span><span class="p">(</span><span class="s2">"range_calculator_cls"</span><span class="p">,</span> <span class="n">mode</span><span class="o">=</span><span class="s2">"before"</span><span class="p">)</span>
-</span><span data-line="437">    <span class="nd">@classmethod</span>
-</span><span data-line="438">    <span class="k">def</span><span class="w"> </span><span class="nf">convert_range_calculator</span><span class="p">(</span><span class="bp">cls</span><span class="p">,</span> <span class="n">data</span><span class="p">:</span> <span class="n">Any</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">type</span><span class="p">[</span><span class="n">RangeCalculatorBase</span><span class="p">]:</span>
-</span><span data-line="439">        <span class="k">return</span> <span class="n">RangeCalculatorBase</span><span class="o">.</span><span class="n">resolve</span><span class="p">(</span><span class="n">data</span><span class="p">)</span>
+</span><span data-line="313"><span class="sd">        scale_dtype (torch.dtype | None): Data type for quantization scale factors.</span>
+</span><span data-line="314"><span class="sd">            Controls whether scales are constrained to power-of-2 values (e8m0 format)</span>
+</span><span data-line="315"><span class="sd">            or allowed to be arbitrary floating-point values.</span>
+</span><span data-line="316"><span class="sd">            Valid inputs:</span>
+</span><span data-line="317">
+</span><span data-line="318"><span class="sd">            - None: Use default scale computation via torchao's</span>
+</span><span data-line="319"><span class="sd">              choose_qparams_affine_with_min_max (integer and FP8 dtypes).</span>
+</span><span data-line="320"><span class="sd">              For FP4, None is resolved to torch.float8_e8m0fnu automatically.</span>
+</span><span data-line="321"><span class="sd">            - torch.float8_e8m0fnu: Power-of-2 scales following OCP Microscaling (MX)</span>
+</span><span data-line="322"><span class="sd">              spec. Required for FP4 quantization, optional for FP8 and int8.</span>
+</span><span data-line="323">
+</span><span data-line="324"><span class="sd">            Constraints:</span>
+</span><span data-line="325">
+</span><span data-line="326"><span class="sd">            - FP4 (float4_e2m1fn_x2): scale_dtype must be torch.float8_e8m0fnu or None</span>
+</span><span data-line="327"><span class="sd">              (defaults to e8m0)</span>
+</span><span data-line="328"><span class="sd">            - FP8 (float8_e4m3fn, float8_e5m2) and int8: scale_dtype must be</span>
+</span><span data-line="329"><span class="sd">              torch.float8_e8m0fnu or None (defaults to None)</span>
+</span><span data-line="330"><span class="sd">            - Other integer dtypes: scale_dtype must be None (defaults to None)</span>
+</span><span data-line="331"><span class="sd">            - torch.float8_e8m0fnu requires qscheme="symmetric" and qformulation="zp"</span>
+</span><span data-line="332">
+</span><span data-line="333"><span class="sd">            Default: None</span>
+</span><span data-line="334">
+</span><span data-line="335"><span class="sd">    Example:</span>
+</span><span data-line="336"><span class="sd">        &gt;&gt;&gt; # Minimal config using defaults (int8, symmetric, per-tensor)</span>
+</span><span data-line="337"><span class="sd">        &gt;&gt;&gt; spec = QuantizationSpec()</span>
+</span><span data-line="338"><span class="sd">        &gt;&gt;&gt;</span>
+</span><span data-line="339"><span class="sd">        &gt;&gt;&gt; # Quantization with per-channel granularity</span>
+</span><span data-line="340"><span class="sd">        &gt;&gt;&gt; spec = QuantizationSpec(</span>
+</span><span data-line="341"><span class="sd">        ...     dtype=torch.int8,</span>
+</span><span data-line="342"><span class="sd">        ...     qscheme="symmetric",</span>
+</span><span data-line="343"><span class="sd">        ...     granularity={"type": "per_channel", "axis": 1},</span>
+</span><span data-line="344"><span class="sd">        ...     fake_quantize_cls="default",</span>
+</span><span data-line="345"><span class="sd">        ...     qparam_calculator_cls="default",</span>
+</span><span data-line="346"><span class="sd">        ...     range_calculator_cls="minmax",</span>
+</span><span data-line="347"><span class="sd">        ... )</span>
+</span><span data-line="348"><span class="sd">        &gt;&gt;&gt;</span>
+</span><span data-line="349"><span class="sd">        &gt;&gt;&gt; # Quantization with per-tensor granularity and specific float range</span>
+</span><span data-line="350"><span class="sd">        &gt;&gt;&gt; spec = QuantizationSpec(</span>
+</span><span data-line="351"><span class="sd">        ...     dtype="int8",</span>
+</span><span data-line="352"><span class="sd">        ...     qscheme="symmetric",</span>
+</span><span data-line="353"><span class="sd">        ...     granularity={"type": "per_tensor"},</span>
+</span><span data-line="354"><span class="sd">        ...     fake_quantize_cls="default",</span>
+</span><span data-line="355"><span class="sd">        ...     qparam_calculator_cls="moving_average",</span>
+</span><span data-line="356"><span class="sd">        ...     range_calculator_cls="minmax",</span>
+</span><span data-line="357"><span class="sd">        ...     float_range=[-1.0, 1.0]</span>
+</span><span data-line="358"><span class="sd">        ... )</span>
+</span><span data-line="359">
+</span><span data-line="360"><span class="sd">    Notes:</span>
+</span><span data-line="361"><span class="sd">        - All fields have defaults and are optional</span>
+</span><span data-line="362"><span class="sd">        - The qparam_calculator_cls "default" is context-aware and resolved by the</span>
+</span><span data-line="363"><span class="sd">          factory based on whether it's used for weight or activation quantization</span>
+</span><span data-line="364"><span class="sd">        - String inputs are automatically converted to their corresponding types if</span>
+</span><span data-line="365"><span class="sd">          present in corresponding registries.</span>
+</span><span data-line="366"><span class="sd">        - The spec is immutable (frozen=True) once created</span>
+</span><span data-line="367"><span class="sd">        - Custom implementations can be registered and used via string keys</span>
+</span><span data-line="368"><span class="sd">    """</span>
+</span><span data-line="369">
+</span><span data-line="370">    <span class="n">dtype</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">dtype</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">int8</span>
+</span><span data-line="371">    <span class="n">qscheme</span><span class="p">:</span> <span class="n">QuantizationScheme</span> <span class="o">=</span> <span class="n">QuantizationScheme</span><span class="o">.</span><span class="n">SYMMETRIC</span>
+</span><span data-line="372">    <span class="n">qformulation</span><span class="p">:</span> <span class="n">QuantizationFormulation</span> <span class="o">=</span> <span class="n">QuantizationFormulation</span><span class="o">.</span><span class="n">ZP</span>
+</span><span data-line="373">    <span class="n">granularity</span><span class="p">:</span> <span class="n">Annotated</span><span class="p">[</span>
+</span><span data-line="374">        <span class="n">QuantizationGranularity</span><span class="p">,</span>
+</span><span data-line="375">        <span class="n">BeforeValidator</span><span class="p">(</span><span class="n">QuantizationGranularity</span><span class="o">.</span><span class="n">maybe_build_from_dict</span><span class="p">),</span>
+</span><span data-line="376">    <span class="p">]</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span><span class="n">default_factory</span><span class="o">=</span><span class="n">PerTensorGranularity</span><span class="p">)</span>
+</span><span data-line="377">    <span class="n">fake_quantize_cls</span><span class="p">:</span> <span class="nb">type</span><span class="p">[</span><span class="n">FakeQuantizeImplBase</span><span class="p">]</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span><span class="n">default</span><span class="o">=</span><span class="s2">"default"</span><span class="p">,</span> <span class="n">validate_default</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
+</span><span data-line="378">    <span class="n">qparam_calculator_cls</span><span class="p">:</span> <span class="nb">type</span><span class="p">[</span><span class="n">QParamsCalculatorBase</span><span class="p">]</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
+</span><span data-line="379">        <span class="n">default</span><span class="o">=</span><span class="s2">"default"</span><span class="p">,</span> <span class="n">validate_default</span><span class="o">=</span><span class="kc">True</span>
+</span><span data-line="380">    <span class="p">)</span>
+</span><span data-line="381">    <span class="n">range_calculator_cls</span><span class="p">:</span> <span class="nb">type</span><span class="p">[</span><span class="n">RangeCalculatorBase</span><span class="p">]</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span><span class="n">default</span><span class="o">=</span><span class="s2">"minmax"</span><span class="p">,</span> <span class="n">validate_default</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
+</span><span data-line="382">    <span class="n">float_range</span><span class="p">:</span> <span class="nb">list</span><span class="p">[</span><span class="nb">float</span> <span class="o">|</span> <span class="nb">int</span> <span class="o">|</span> <span class="kc">None</span><span class="p">]</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span><span class="n">default_factory</span><span class="o">=</span><span class="k">lambda</span><span class="p">:</span> <span class="p">[</span><span class="kc">None</span><span class="p">,</span> <span class="kc">None</span><span class="p">])</span>
+</span><span data-line="383">    <span class="n">scale_dtype</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">dtype</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span>
+</span><span data-line="384">
+</span><span data-line="385">    <span class="c1"># Private attribute for compression type</span>
+</span><span data-line="386">    <span class="n">_compression_type</span><span class="p">:</span> <span class="n">CompressionType</span> <span class="o">=</span> <span class="n">PrivateAttr</span><span class="p">(</span><span class="n">default</span><span class="o">=</span><span class="n">CompressionType</span><span class="o">.</span><span class="n">QUANTIZATION</span><span class="p">)</span>
+</span><span data-line="387">
+</span><span data-line="388">    <span class="c1"># Supported dtypes for quantization (class attribute for testing extensibility)</span>
+</span><span data-line="389">    <span class="n">SUPPORTED_DTYPES</span><span class="p">:</span> <span class="n">ClassVar</span><span class="p">[</span><span class="nb">set</span><span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">dtype</span><span class="p">]]</span> <span class="o">=</span> <span class="p">{</span>
+</span><span data-line="390">        <span class="c1"># Signed integer types</span>
+</span><span data-line="391">        <span class="n">torch</span><span class="o">.</span><span class="n">int8</span><span class="p">,</span>
+</span><span data-line="392">        <span class="n">torch</span><span class="o">.</span><span class="n">int6</span><span class="p">,</span>
+</span><span data-line="393">        <span class="n">torch</span><span class="o">.</span><span class="n">int4</span><span class="p">,</span>
+</span><span data-line="394">        <span class="n">torch</span><span class="o">.</span><span class="n">int2</span><span class="p">,</span>
+</span><span data-line="395">        <span class="c1"># Unsigned integer types</span>
+</span><span data-line="396">        <span class="n">torch</span><span class="o">.</span><span class="n">uint8</span><span class="p">,</span>
+</span><span data-line="397">        <span class="n">torch</span><span class="o">.</span><span class="n">uint6</span><span class="p">,</span>
+</span><span data-line="398">        <span class="n">torch</span><span class="o">.</span><span class="n">uint4</span><span class="p">,</span>
+</span><span data-line="399">        <span class="n">torch</span><span class="o">.</span><span class="n">uint2</span><span class="p">,</span>
+</span><span data-line="400">        <span class="c1"># FP8 types (standard formats)</span>
+</span><span data-line="401">        <span class="n">torch</span><span class="o">.</span><span class="n">float8_e4m3fn</span><span class="p">,</span>
+</span><span data-line="402">        <span class="n">torch</span><span class="o">.</span><span class="n">float8_e5m2</span><span class="p">,</span>
+</span><span data-line="403">        <span class="c1"># FP4 types</span>
+</span><span data-line="404">        <span class="n">torch</span><span class="o">.</span><span class="n">float4_e2m1fn_x2</span><span class="p">,</span>
+</span><span data-line="405">    <span class="p">}</span>
+</span><span data-line="406">
+</span><span data-line="407">    <span class="c1"># String aliases for convenience (e.g. "float4_e2m1fn" → torch.float4_e2m1fn_x2,</span>
+</span><span data-line="408">    <span class="c1">#                                       "float8_e4m3"   → torch.float8_e4m3fn)</span>
+</span><span data-line="409">    <span class="n">_DTYPE_ALIASES</span><span class="p">:</span> <span class="n">ClassVar</span><span class="p">[</span><span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">dtype</span><span class="p">]]</span> <span class="o">=</span> <span class="p">{</span>
+</span><span data-line="410">        <span class="s2">"float4_e2m1fn"</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">float4_e2m1fn_x2</span><span class="p">,</span>
+</span><span data-line="411">        <span class="s2">"float8_e4m3"</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">float8_e4m3fn</span><span class="p">,</span>
+</span><span data-line="412">        <span class="s2">"float8_e8m0"</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">float8_e8m0fnu</span><span class="p">,</span>
+</span><span data-line="413">    <span class="p">}</span>
+</span><span data-line="414">
+</span><span data-line="415">    <span class="c1"># Field Validators</span>
+</span><span data-line="416">    <span class="nd">@classmethod</span>
+</span><span data-line="417">    <span class="k">def</span><span class="w"> </span><span class="nf">_resolve_str_dtype</span><span class="p">(</span><span class="bp">cls</span><span class="p">,</span> <span class="n">name</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">torch</span><span class="o">.</span><span class="n">dtype</span><span class="p">:</span>
+</span><span data-line="418"><span class="w">        </span><span class="sd">"""Resolve a string to a torch.dtype via aliases or ``torch.&lt;name&gt;``."""</span>
+</span><span data-line="419">        <span class="n">dtype</span> <span class="o">=</span> <span class="bp">cls</span><span class="o">.</span><span class="n">_DTYPE_ALIASES</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="n">name</span><span class="p">)</span> <span class="ow">or</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">torch</span><span class="p">,</span> <span class="n">name</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+</span><span data-line="420">        <span class="k">if</span> <span class="n">dtype</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+</span><span data-line="421">            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"Unsupported dtype: </span><span class="si">{</span><span class="n">name</span><span class="si">!r}</span><span class="s2">"</span><span class="p">)</span>
+</span><span data-line="422">        <span class="k">return</span> <span class="n">dtype</span>
+</span><span data-line="423">
+</span><span data-line="424">    <span class="nd">@field_validator</span><span class="p">(</span><span class="s2">"dtype"</span><span class="p">,</span> <span class="n">mode</span><span class="o">=</span><span class="s2">"before"</span><span class="p">)</span>
+</span><span data-line="425">    <span class="nd">@classmethod</span>
+</span><span data-line="426">    <span class="k">def</span><span class="w"> </span><span class="nf">convert_dtype</span><span class="p">(</span><span class="bp">cls</span><span class="p">,</span> <span class="n">data</span><span class="p">:</span> <span class="n">Any</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">torch</span><span class="o">.</span><span class="n">dtype</span><span class="p">:</span>
+</span><span data-line="427">        <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">data</span><span class="p">,</span> <span class="nb">str</span><span class="p">):</span>
+</span><span data-line="428">            <span class="k">return</span> <span class="bp">cls</span><span class="o">.</span><span class="n">_resolve_str_dtype</span><span class="p">(</span><span class="n">data</span><span class="p">)</span>
+</span><span data-line="429">        <span class="k">return</span> <span class="n">data</span>
+</span><span data-line="430">
+</span><span data-line="431">    <span class="nd">@field_validator</span><span class="p">(</span><span class="s2">"dtype"</span><span class="p">,</span> <span class="n">mode</span><span class="o">=</span><span class="s2">"after"</span><span class="p">)</span>
+</span><span data-line="432">    <span class="nd">@classmethod</span>
+</span><span data-line="433">    <span class="k">def</span><span class="w"> </span><span class="nf">validate_dtype</span><span class="p">(</span><span class="bp">cls</span><span class="p">,</span> <span class="n">dtype</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">dtype</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">torch</span><span class="o">.</span><span class="n">dtype</span><span class="p">:</span>
+</span><span data-line="434"><span class="w">        </span><span class="sd">"""Validate that dtype is supported for quantization."""</span>
+</span><span data-line="435">        <span class="k">if</span> <span class="n">dtype</span> <span class="ow">not</span> <span class="ow">in</span> <span class="bp">cls</span><span class="o">.</span><span class="n">SUPPORTED_DTYPES</span><span class="p">:</span>
+</span><span data-line="436">            <span class="n">allowed_names</span> <span class="o">=</span> <span class="nb">sorted</span><span class="p">([</span><span class="nb">str</span><span class="p">(</span><span class="n">dt</span><span class="p">)</span> <span class="k">for</span> <span class="n">dt</span> <span class="ow">in</span> <span class="bp">cls</span><span class="o">.</span><span class="n">SUPPORTED_DTYPES</span><span class="p">])</span>
+</span><span data-line="437">            <span class="n">error_msg</span> <span class="o">=</span> <span class="sa">f</span><span class="s2">"Unsupported dtype: </span><span class="si">{</span><span class="n">dtype</span><span class="si">}</span><span class="s2">. Allowed dtypes: </span><span class="si">{</span><span class="s1">', '</span><span class="o">.</span><span class="n">join</span><span class="p">(</span><span class="n">allowed_names</span><span class="p">)</span><span class="si">}</span><span class="s2">"</span>
+</span><span data-line="438">            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="n">error_msg</span><span class="p">)</span>
+</span><span data-line="439">        <span class="k">return</span> <span class="n">dtype</span>
 </span><span data-line="440">
-</span><span data-line="441">    <span class="nd">@field_validator</span><span class="p">(</span><span class="s2">"float_range"</span><span class="p">,</span> <span class="n">mode</span><span class="o">=</span><span class="s2">"before"</span><span class="p">)</span>
+</span><span data-line="441">    <span class="nd">@field_validator</span><span class="p">(</span><span class="s2">"range_calculator_cls"</span><span class="p">,</span> <span class="n">mode</span><span class="o">=</span><span class="s2">"before"</span><span class="p">)</span>
 </span><span data-line="442">    <span class="nd">@classmethod</span>
-</span><span data-line="443">    <span class="k">def</span><span class="w"> </span><span class="nf">validate_float_range</span><span class="p">(</span>
-</span><span data-line="444">        <span class="bp">cls</span><span class="p">,</span> <span class="n">data</span><span class="p">:</span> <span class="nb">list</span><span class="p">[</span><span class="nb">float</span> <span class="o">|</span> <span class="nb">int</span> <span class="o">|</span> <span class="kc">None</span><span class="p">]</span> <span class="o">|</span> <span class="nb">tuple</span><span class="p">[</span><span class="nb">float</span> <span class="o">|</span> <span class="nb">int</span> <span class="o">|</span> <span class="kc">None</span><span class="p">]</span>
-</span><span data-line="445">    <span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">list</span><span class="p">[</span><span class="nb">float</span> <span class="o">|</span> <span class="kc">None</span><span class="p">]:</span>
-</span><span data-line="446">        <span class="k">if</span> <span class="ow">not</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">data</span><span class="p">,</span> <span class="p">(</span><span class="nb">tuple</span> <span class="o">|</span> <span class="nb">list</span><span class="p">)):</span>
-</span><span data-line="447">            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="s2">"Float range must be a list or tuple."</span><span class="p">)</span>
-</span><span data-line="448">        <span class="k">if</span> <span class="nb">len</span><span class="p">(</span><span class="n">data</span><span class="p">)</span> <span class="o">!=</span> <span class="mi">2</span><span class="p">:</span>
-</span><span data-line="449">            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="s2">"Float range must have length 2."</span><span class="p">)</span>
-</span><span data-line="450">        <span class="k">if</span> <span class="ow">not</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">data</span><span class="p">[</span><span class="mi">0</span><span class="p">],</span> <span class="p">(</span><span class="nb">type</span><span class="p">(</span><span class="kc">None</span><span class="p">)</span> <span class="o">|</span> <span class="nb">int</span> <span class="o">|</span> <span class="nb">float</span><span class="p">))</span> <span class="ow">or</span> <span class="ow">not</span> <span class="nb">isinstance</span><span class="p">(</span>
-</span><span data-line="451">            <span class="n">data</span><span class="p">[</span><span class="mi">1</span><span class="p">],</span> <span class="p">(</span><span class="nb">type</span><span class="p">(</span><span class="kc">None</span><span class="p">)</span> <span class="o">|</span> <span class="nb">int</span> <span class="o">|</span> <span class="nb">float</span><span class="p">)</span>
-</span><span data-line="452">        <span class="p">):</span>
-</span><span data-line="453">            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="s2">"Float range entries must be ints, floats or None."</span><span class="p">)</span>
-</span><span data-line="454">        <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">data</span><span class="p">[</span><span class="mi">0</span><span class="p">],</span> <span class="nb">bool</span><span class="p">)</span> <span class="ow">or</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">data</span><span class="p">[</span><span class="mi">1</span><span class="p">],</span> <span class="nb">bool</span><span class="p">):</span>
-</span><span data-line="455">            <span class="c1"># This is needed since bool is a subclass of int and will pass the previous</span>
-</span><span data-line="456">            <span class="c1"># check.</span>
-</span><span data-line="457">            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="s2">"Float range entries must be ints, floats or None."</span><span class="p">)</span>
-</span><span data-line="458">        <span class="k">if</span> <span class="n">data</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">data</span><span class="p">[</span><span class="mi">1</span><span class="p">]</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">data</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span> <span class="o">&gt;=</span> <span class="n">data</span><span class="p">[</span><span class="mi">1</span><span class="p">]:</span>
-</span><span data-line="459">            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="s2">"Float range [float_min, float_max] expects float_min &lt; float_max."</span><span class="p">)</span>
-</span><span data-line="460">        <span class="k">if</span> <span class="n">data</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">data</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span> <span class="o">&gt;</span> <span class="mf">0.0</span><span class="p">:</span>
-</span><span data-line="461">            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="s2">"Float range min value must be less than or equal to 0."</span><span class="p">)</span>
-</span><span data-line="462">        <span class="k">if</span> <span class="n">data</span><span class="p">[</span><span class="mi">1</span><span class="p">]</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">data</span><span class="p">[</span><span class="mi">1</span><span class="p">]</span> <span class="o">&lt;</span> <span class="mf">0.0</span><span class="p">:</span>
-</span><span data-line="463">            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="s2">"Float range max value must be greater than or equal to 0."</span><span class="p">)</span>
-</span><span data-line="464">        <span class="c1"># Standardize tuples to lists and ints to floats</span>
-</span><span data-line="465">        <span class="k">return</span> <span class="p">[</span>
-</span><span data-line="466">            <span class="kc">None</span> <span class="k">if</span> <span class="n">data</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span> <span class="ow">is</span> <span class="kc">None</span> <span class="k">else</span> <span class="nb">float</span><span class="p">(</span><span class="n">data</span><span class="p">[</span><span class="mi">0</span><span class="p">]),</span>
-</span><span data-line="467">            <span class="kc">None</span> <span class="k">if</span> <span class="n">data</span><span class="p">[</span><span class="mi">1</span><span class="p">]</span> <span class="ow">is</span> <span class="kc">None</span> <span class="k">else</span> <span class="nb">float</span><span class="p">(</span><span class="n">data</span><span class="p">[</span><span class="mi">1</span><span class="p">]),</span>
-</span><span data-line="468">        <span class="p">]</span>
-</span><span data-line="469">
-</span><span data-line="470">    <span class="nd">@field_validator</span><span class="p">(</span><span class="s2">"qparam_calculator_cls"</span><span class="p">,</span> <span class="n">mode</span><span class="o">=</span><span class="s2">"before"</span><span class="p">)</span>
-</span><span data-line="471">    <span class="nd">@classmethod</span>
-</span><span data-line="472">    <span class="k">def</span><span class="w"> </span><span class="nf">convert_qparam_calculator</span><span class="p">(</span><span class="bp">cls</span><span class="p">,</span> <span class="n">data</span><span class="p">:</span> <span class="n">Any</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">type</span><span class="p">[</span><span class="n">QParamsCalculatorBase</span><span class="p">]:</span>
-</span><span data-line="473">        <span class="k">return</span> <span class="n">QParamsCalculatorBase</span><span class="o">.</span><span class="n">resolve</span><span class="p">(</span><span class="n">data</span><span class="p">)</span>
+</span><span data-line="443">    <span class="k">def</span><span class="w"> </span><span class="nf">convert_range_calculator</span><span class="p">(</span><span class="bp">cls</span><span class="p">,</span> <span class="n">data</span><span class="p">:</span> <span class="n">Any</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">type</span><span class="p">[</span><span class="n">RangeCalculatorBase</span><span class="p">]:</span>
+</span><span data-line="444">        <span class="k">return</span> <span class="n">RangeCalculatorBase</span><span class="o">.</span><span class="n">resolve</span><span class="p">(</span><span class="n">data</span><span class="p">)</span>
+</span><span data-line="445">
+</span><span data-line="446">    <span class="nd">@field_validator</span><span class="p">(</span><span class="s2">"float_range"</span><span class="p">,</span> <span class="n">mode</span><span class="o">=</span><span class="s2">"before"</span><span class="p">)</span>
+</span><span data-line="447">    <span class="nd">@classmethod</span>
+</span><span data-line="448">    <span class="k">def</span><span class="w"> </span><span class="nf">validate_float_range</span><span class="p">(</span>
+</span><span data-line="449">        <span class="bp">cls</span><span class="p">,</span> <span class="n">data</span><span class="p">:</span> <span class="nb">list</span><span class="p">[</span><span class="nb">float</span> <span class="o">|</span> <span class="nb">int</span> <span class="o">|</span> <span class="kc">None</span><span class="p">]</span> <span class="o">|</span> <span class="nb">tuple</span><span class="p">[</span><span class="nb">float</span> <span class="o">|</span> <span class="nb">int</span> <span class="o">|</span> <span class="kc">None</span><span class="p">]</span>
+</span><span data-line="450">    <span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">list</span><span class="p">[</span><span class="nb">float</span> <span class="o">|</span> <span class="kc">None</span><span class="p">]:</span>
+</span><span data-line="451">        <span class="k">if</span> <span class="ow">not</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">data</span><span class="p">,</span> <span class="p">(</span><span class="nb">tuple</span> <span class="o">|</span> <span class="nb">list</span><span class="p">)):</span>
+</span><span data-line="452">            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="s2">"Float range must be a list or tuple."</span><span class="p">)</span>
+</span><span data-line="453">        <span class="k">if</span> <span class="nb">len</span><span class="p">(</span><span class="n">data</span><span class="p">)</span> <span class="o">!=</span> <span class="mi">2</span><span class="p">:</span>
+</span><span data-line="454">            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="s2">"Float range must have length 2."</span><span class="p">)</span>
+</span><span data-line="455">        <span class="k">if</span> <span class="ow">not</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">data</span><span class="p">[</span><span class="mi">0</span><span class="p">],</span> <span class="p">(</span><span class="nb">type</span><span class="p">(</span><span class="kc">None</span><span class="p">)</span> <span class="o">|</span> <span class="nb">int</span> <span class="o">|</span> <span class="nb">float</span><span class="p">))</span> <span class="ow">or</span> <span class="ow">not</span> <span class="nb">isinstance</span><span class="p">(</span>
+</span><span data-line="456">            <span class="n">data</span><span class="p">[</span><span class="mi">1</span><span class="p">],</span> <span class="p">(</span><span class="nb">type</span><span class="p">(</span><span class="kc">None</span><span class="p">)</span> <span class="o">|</span> <span class="nb">int</span> <span class="o">|</span> <span class="nb">float</span><span class="p">)</span>
+</span><span data-line="457">        <span class="p">):</span>
+</span><span data-line="458">            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="s2">"Float range entries must be ints, floats or None."</span><span class="p">)</span>
+</span><span data-line="459">        <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">data</span><span class="p">[</span><span class="mi">0</span><span class="p">],</span> <span class="nb">bool</span><span class="p">)</span> <span class="ow">or</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">data</span><span class="p">[</span><span class="mi">1</span><span class="p">],</span> <span class="nb">bool</span><span class="p">):</span>
+</span><span data-line="460">            <span class="c1"># This is needed since bool is a subclass of int and will pass the previous</span>
+</span><span data-line="461">            <span class="c1"># check.</span>
+</span><span data-line="462">            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="s2">"Float range entries must be ints, floats or None."</span><span class="p">)</span>
+</span><span data-line="463">        <span class="k">if</span> <span class="n">data</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">data</span><span class="p">[</span><span class="mi">1</span><span class="p">]</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">data</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span> <span class="o">&gt;=</span> <span class="n">data</span><span class="p">[</span><span class="mi">1</span><span class="p">]:</span>
+</span><span data-line="464">            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="s2">"Float range [float_min, float_max] expects float_min &lt; float_max."</span><span class="p">)</span>
+</span><span data-line="465">        <span class="k">if</span> <span class="n">data</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">data</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span> <span class="o">&gt;</span> <span class="mf">0.0</span><span class="p">:</span>
+</span><span data-line="466">            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="s2">"Float range min value must be less than or equal to 0."</span><span class="p">)</span>
+</span><span data-line="467">        <span class="k">if</span> <span class="n">data</span><span class="p">[</span><span class="mi">1</span><span class="p">]</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">data</span><span class="p">[</span><span class="mi">1</span><span class="p">]</span> <span class="o">&lt;</span> <span class="mf">0.0</span><span class="p">:</span>
+</span><span data-line="468">            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="s2">"Float range max value must be greater than or equal to 0."</span><span class="p">)</span>
+</span><span data-line="469">        <span class="c1"># Standardize tuples to lists and ints to floats</span>
+</span><span data-line="470">        <span class="k">return</span> <span class="p">[</span>
+</span><span data-line="471">            <span class="kc">None</span> <span class="k">if</span> <span class="n">data</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span> <span class="ow">is</span> <span class="kc">None</span> <span class="k">else</span> <span class="nb">float</span><span class="p">(</span><span class="n">data</span><span class="p">[</span><span class="mi">0</span><span class="p">]),</span>
+</span><span data-line="472">            <span class="kc">None</span> <span class="k">if</span> <span class="n">data</span><span class="p">[</span><span class="mi">1</span><span class="p">]</span> <span class="ow">is</span> <span class="kc">None</span> <span class="k">else</span> <span class="nb">float</span><span class="p">(</span><span class="n">data</span><span class="p">[</span><span class="mi">1</span><span class="p">]),</span>
+</span><span data-line="473">        <span class="p">]</span>
 </span><span data-line="474">
-</span><span data-line="475">    <span class="nd">@field_validator</span><span class="p">(</span><span class="s2">"fake_quantize_cls"</span><span class="p">,</span> <span class="n">mode</span><span class="o">=</span><span class="s2">"before"</span><span class="p">)</span>
+</span><span data-line="475">    <span class="nd">@field_validator</span><span class="p">(</span><span class="s2">"qparam_calculator_cls"</span><span class="p">,</span> <span class="n">mode</span><span class="o">=</span><span class="s2">"before"</span><span class="p">)</span>
 </span><span data-line="476">    <span class="nd">@classmethod</span>
-</span><span data-line="477">    <span class="k">def</span><span class="w"> </span><span class="nf">convert_fake_quantize</span><span class="p">(</span><span class="bp">cls</span><span class="p">,</span> <span class="n">data</span><span class="p">:</span> <span class="n">Any</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">type</span><span class="p">[</span><span class="n">FakeQuantizeImplBase</span><span class="p">]:</span>
-</span><span data-line="478">        <span class="k">return</span> <span class="n">FakeQuantizeImplBase</span><span class="o">.</span><span class="n">resolve</span><span class="p">(</span><span class="n">data</span><span class="p">)</span>
+</span><span data-line="477">    <span class="k">def</span><span class="w"> </span><span class="nf">convert_qparam_calculator</span><span class="p">(</span><span class="bp">cls</span><span class="p">,</span> <span class="n">data</span><span class="p">:</span> <span class="n">Any</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">type</span><span class="p">[</span><span class="n">QParamsCalculatorBase</span><span class="p">]:</span>
+</span><span data-line="478">        <span class="k">return</span> <span class="n">QParamsCalculatorBase</span><span class="o">.</span><span class="n">resolve</span><span class="p">(</span><span class="n">data</span><span class="p">)</span>
 </span><span data-line="479">
-</span><span data-line="480">    <span class="nd">@model_validator</span><span class="p">(</span><span class="n">mode</span><span class="o">=</span><span class="s2">"before"</span><span class="p">)</span>
+</span><span data-line="480">    <span class="nd">@field_validator</span><span class="p">(</span><span class="s2">"fake_quantize_cls"</span><span class="p">,</span> <span class="n">mode</span><span class="o">=</span><span class="s2">"before"</span><span class="p">)</span>
 </span><span data-line="481">    <span class="nd">@classmethod</span>
-</span><span data-line="482">    <span class="k">def</span><span class="w"> </span><span class="nf">_strip_computed_fields</span><span class="p">(</span><span class="bp">cls</span><span class="p">,</span> <span class="n">data</span><span class="p">:</span> <span class="n">Any</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Any</span><span class="p">:</span>
-</span><span data-line="483"><span class="w">        </span><span class="sd">"""Strip computed fields when deserializing from dict.</span>
+</span><span data-line="482">    <span class="k">def</span><span class="w"> </span><span class="nf">convert_fake_quantize</span><span class="p">(</span><span class="bp">cls</span><span class="p">,</span> <span class="n">data</span><span class="p">:</span> <span class="n">Any</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">type</span><span class="p">[</span><span class="n">FakeQuantizeImplBase</span><span class="p">]:</span>
+</span><span data-line="483">        <span class="k">return</span> <span class="n">FakeQuantizeImplBase</span><span class="o">.</span><span class="n">resolve</span><span class="p">(</span><span class="n">data</span><span class="p">)</span>
 </span><span data-line="484">
-</span><span data-line="485"><span class="sd">        Computed fields (n_bits, target_dtype, _quant_range, quant_min,</span>
-</span><span data-line="486"><span class="sd">        quant_max) are included in model_dump() output but rejected on</span>
-</span><span data-line="487"><span class="sd">        construction since the model uses extra="forbid". We dynamically</span>
-</span><span data-line="488"><span class="sd">        strip any keys that are not declared model fields so round-tripping</span>
-</span><span data-line="489"><span class="sd">        via model_dump works.</span>
-</span><span data-line="490"><span class="sd">        """</span>
-</span><span data-line="491">        <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">data</span><span class="p">,</span> <span class="nb">dict</span><span class="p">):</span>
-</span><span data-line="492">            <span class="n">declared</span> <span class="o">=</span> <span class="nb">set</span><span class="p">(</span><span class="bp">cls</span><span class="o">.</span><span class="n">model_fields</span><span class="o">.</span><span class="n">keys</span><span class="p">())</span>
-</span><span data-line="493">            <span class="k">return</span> <span class="p">{</span><span class="n">k</span><span class="p">:</span> <span class="n">v</span> <span class="k">for</span> <span class="n">k</span><span class="p">,</span> <span class="n">v</span> <span class="ow">in</span> <span class="n">data</span><span class="o">.</span><span class="n">items</span><span class="p">()</span> <span class="k">if</span> <span class="n">k</span> <span class="ow">in</span> <span class="n">declared</span><span class="p">}</span>
-</span><span data-line="494">        <span class="k">return</span> <span class="n">data</span>
-</span><span data-line="495">
-</span><span data-line="496">    <span class="nd">@model_validator</span><span class="p">(</span><span class="n">mode</span><span class="o">=</span><span class="s2">"before"</span><span class="p">)</span>
-</span><span data-line="497">    <span class="nd">@classmethod</span>
-</span><span data-line="498">    <span class="k">def</span><span class="w"> </span><span class="nf">resolve_scale_dtype</span><span class="p">(</span><span class="bp">cls</span><span class="p">,</span> <span class="n">data</span><span class="p">:</span> <span class="n">Any</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Any</span><span class="p">:</span>
-</span><span data-line="499"><span class="w">        </span><span class="sd">"""Resolve scale_dtype: convert string to torch.dtype and default to e8m0 for FP4."""</span>
-</span><span data-line="500">        <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">data</span><span class="p">,</span> <span class="nb">dict</span><span class="p">):</span>
-</span><span data-line="501">            <span class="n">dtype</span> <span class="o">=</span> <span class="n">data</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"dtype"</span><span class="p">)</span>
-</span><span data-line="502">            <span class="n">scale_dtype</span> <span class="o">=</span> <span class="n">data</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"scale_dtype"</span><span class="p">)</span>
-</span><span data-line="503">            <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">dtype</span><span class="p">,</span> <span class="nb">str</span><span class="p">):</span>
-</span><span data-line="504">                <span class="n">dtype</span> <span class="o">=</span> <span class="bp">cls</span><span class="o">.</span><span class="n">_resolve_str_dtype</span><span class="p">(</span><span class="n">dtype</span><span class="p">)</span>
-</span><span data-line="505">                <span class="n">data</span><span class="p">[</span><span class="s2">"dtype"</span><span class="p">]</span> <span class="o">=</span> <span class="n">dtype</span>
-</span><span data-line="506">            <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">scale_dtype</span><span class="p">,</span> <span class="nb">str</span><span class="p">):</span>
-</span><span data-line="507">                <span class="n">data</span><span class="p">[</span><span class="s2">"scale_dtype"</span><span class="p">]</span> <span class="o">=</span> <span class="bp">cls</span><span class="o">.</span><span class="n">_resolve_str_dtype</span><span class="p">(</span><span class="n">scale_dtype</span><span class="p">)</span>
-</span><span data-line="508">            <span class="k">if</span> <span class="n">_is_float4_dtype</span><span class="p">(</span><span class="n">dtype</span><span class="p">)</span> <span class="ow">and</span> <span class="n">data</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"scale_dtype"</span><span class="p">)</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
-</span><span data-line="509">                <span class="n">data</span><span class="p">[</span><span class="s2">"scale_dtype"</span><span class="p">]</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">float8_e8m0fnu</span>
-</span><span data-line="510">        <span class="k">return</span> <span class="n">data</span>
-</span><span data-line="511">
-</span><span data-line="512">    <span class="c1"># Defined before the qscheme and qformulation checks so it runs first: pydantic</span>
-</span><span data-line="513">    <span class="c1"># runs after-validators in definition order, and those checks would otherwise</span>
-</span><span data-line="514">    <span class="c1"># ask a user with an unsupported scale_dtype to fix a field that isn't the problem.</span>
-</span><span data-line="515">    <span class="nd">@model_validator</span><span class="p">(</span><span class="n">mode</span><span class="o">=</span><span class="s2">"after"</span><span class="p">)</span>
-</span><span data-line="516">    <span class="k">def</span><span class="w"> </span><span class="nf">validate_scale_dtype</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">QuantizationSpec</span><span class="p">:</span>
-</span><span data-line="517"><span class="w">        </span><span class="sd">"""Validate scale_dtype based on element dtype.</span>
-</span><span data-line="518">
-</span><span data-line="519"><span class="sd">        Rules:</span>
-</span><span data-line="520"><span class="sd">            - Only None or torch.float8_e8m0fnu are supported.</span>
-</span><span data-line="521"><span class="sd">            - When scale_dtype is set, dtype must be a key of ``E8M0_TARGET_MAX_POW2``</span>
-</span><span data-line="522"><span class="sd">              (the dtypes with an e8m0 target exponent); for any other dtype,</span>
-</span><span data-line="523"><span class="sd">              scale_dtype must be None.</span>
-</span><span data-line="524"><span class="sd">            - FP4 dtypes: scale_dtype is resolved to torch.float8_e8m0fnu</span>
-</span><span data-line="525"><span class="sd">              by resolve_scale_dtype (before validator).</span>
-</span><span data-line="526"><span class="sd">        """</span>
-</span><span data-line="527">        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">scale_dtype</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
-</span><span data-line="528">            <span class="k">return</span> <span class="bp">self</span>
-</span><span data-line="529">
-</span><span data-line="530">        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">scale_dtype</span> <span class="o">!=</span> <span class="n">torch</span><span class="o">.</span><span class="n">float8_e8m0fnu</span><span class="p">:</span>
-</span><span data-line="531">            <span class="n">msg</span> <span class="o">=</span> <span class="p">(</span>
-</span><span data-line="532">                <span class="sa">f</span><span class="s2">"Unsupported scale_dtype: </span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">scale_dtype</span><span class="si">}</span><span class="s2">. "</span>
-</span><span data-line="533">                <span class="sa">f</span><span class="s2">"Only None or torch.float8_e8m0fnu are supported."</span>
-</span><span data-line="534">            <span class="p">)</span>
-</span><span data-line="535">            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="n">msg</span><span class="p">)</span>
-</span><span data-line="536">
-</span><span data-line="537">        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">dtype</span> <span class="ow">not</span> <span class="ow">in</span> <span class="n">_E8M0_TARGET_MAX_POW2</span><span class="p">:</span>
-</span><span data-line="538">            <span class="n">msg</span> <span class="o">=</span> <span class="p">(</span>
-</span><span data-line="539">                <span class="sa">f</span><span class="s2">"scale_dtype must be None for dtype=</span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">dtype</span><span class="si">}</span><span class="s2">, got "</span>
-</span><span data-line="540">                <span class="sa">f</span><span class="s2">"scale_dtype=</span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">scale_dtype</span><span class="si">}</span><span class="s2">. No e8m0 target exponent is defined "</span>
-</span><span data-line="541">                <span class="sa">f</span><span class="s2">"for it; supported dtypes are </span><span class="si">{</span><span class="nb">list</span><span class="p">(</span><span class="n">_E8M0_TARGET_MAX_POW2</span><span class="p">)</span><span class="si">}</span><span class="s2">."</span>
-</span><span data-line="542">            <span class="p">)</span>
-</span><span data-line="543">            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="n">msg</span><span class="p">)</span>
-</span><span data-line="544">
-</span><span data-line="545">        <span class="k">return</span> <span class="bp">self</span>
-</span><span data-line="546">
-</span><span data-line="547">    <span class="nd">@model_validator</span><span class="p">(</span><span class="n">mode</span><span class="o">=</span><span class="s2">"after"</span><span class="p">)</span>
-</span><span data-line="548">    <span class="k">def</span><span class="w"> </span><span class="nf">validate_symmetric_qscheme</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">QuantizationSpec</span><span class="p">:</span>
-</span><span data-line="549"><span class="w">        </span><span class="sd">"""</span>
-</span><span data-line="550"><span class="sd">        Validate that FP quantization and e8m0 scales use symmetric quantization scheme.</span>
-</span><span data-line="551"><span class="sd">        """</span>
-</span><span data-line="552">        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">dtype</span><span class="o">.</span><span class="n">is_floating_point</span> <span class="ow">or</span> <span class="bp">self</span><span class="o">.</span><span class="n">scale_dtype</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
-</span><span data-line="553">            <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">qscheme</span> <span class="o">!=</span> <span class="n">QuantizationScheme</span><span class="o">.</span><span class="n">SYMMETRIC</span><span class="p">:</span>
-</span><span data-line="554">                <span class="n">error_msg</span> <span class="o">=</span> <span class="p">(</span>
-</span><span data-line="555">                    <span class="sa">f</span><span class="s2">"FP quantization or an e8m0 scale (dtype=</span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">dtype</span><span class="si">}</span><span class="s2">, "</span>
-</span><span data-line="556">                    <span class="sa">f</span><span class="s2">"scale_dtype=</span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">scale_dtype</span><span class="si">}</span><span class="s2">) requires "</span>
-</span><span data-line="557">                    <span class="sa">f</span><span class="s2">"symmetric quantization scheme, got "</span>
-</span><span data-line="558">                    <span class="sa">f</span><span class="s2">"qscheme=</span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">qscheme</span><span class="si">}</span><span class="s2">. Valid option: 'symmetric'"</span>
-</span><span data-line="559">                <span class="p">)</span>
-</span><span data-line="560">                <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="n">error_msg</span><span class="p">)</span>
-</span><span data-line="561">        <span class="k">return</span> <span class="bp">self</span>
-</span><span data-line="562">
-</span><span data-line="563">    <span class="nd">@model_validator</span><span class="p">(</span><span class="n">mode</span><span class="o">=</span><span class="s2">"after"</span><span class="p">)</span>
-</span><span data-line="564">    <span class="k">def</span><span class="w"> </span><span class="nf">validate_zp_qformulation</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">QuantizationSpec</span><span class="p">:</span>
-</span><span data-line="565"><span class="w">        </span><span class="sd">"""</span>
-</span><span data-line="566"><span class="sd">        Validate that FP quantization and e8m0 scales use zero-point quantization formulation.</span>
-</span><span data-line="567"><span class="sd">        """</span>
-</span><span data-line="568">        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">dtype</span><span class="o">.</span><span class="n">is_floating_point</span> <span class="ow">or</span> <span class="bp">self</span><span class="o">.</span><span class="n">scale_dtype</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
-</span><span data-line="569">            <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">qformulation</span> <span class="o">!=</span> <span class="n">QuantizationFormulation</span><span class="o">.</span><span class="n">ZP</span><span class="p">:</span>
-</span><span data-line="570">                <span class="n">error_msg</span> <span class="o">=</span> <span class="p">(</span>
-</span><span data-line="571">                    <span class="sa">f</span><span class="s2">"FP quantization or an e8m0 scale (dtype=</span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">dtype</span><span class="si">}</span><span class="s2">, "</span>
-</span><span data-line="572">                    <span class="sa">f</span><span class="s2">"scale_dtype=</span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">scale_dtype</span><span class="si">}</span><span class="s2">) requires "</span>
-</span><span data-line="573">                    <span class="sa">f</span><span class="s2">"zero-point quantization formulation, got "</span>
-</span><span data-line="574">                    <span class="sa">f</span><span class="s2">"qformulation=</span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">qformulation</span><span class="si">}</span><span class="s2">. Valid option: 'zp'"</span>
-</span><span data-line="575">                <span class="p">)</span>
-</span><span data-line="576">                <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="n">error_msg</span><span class="p">)</span>
-</span><span data-line="577">        <span class="k">return</span> <span class="bp">self</span>
-</span><span data-line="578">
-</span><span data-line="579">    <span class="nd">@model_validator</span><span class="p">(</span><span class="n">mode</span><span class="o">=</span><span class="s2">"after"</span><span class="p">)</span>
-</span><span data-line="580">    <span class="k">def</span><span class="w"> </span><span class="nf">validate_qscheme_for_dynamic_quant</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">QuantizationSpec</span><span class="p">:</span>
-</span><span data-line="581"><span class="w">        </span><span class="sd">"""Reject ``SYMMETRIC_WITH_CLIPPING`` with a dynamic (stateless) calculator."""</span>
-</span><span data-line="582">        <span class="k">if</span> <span class="p">(</span>
-</span><span data-line="583">            <span class="nb">isinstance</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">qparam_calculator_cls</span><span class="p">,</span> <span class="nb">type</span><span class="p">)</span>
-</span><span data-line="584">            <span class="ow">and</span> <span class="nb">issubclass</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">qparam_calculator_cls</span><span class="p">,</span> <span class="n">StatelessQParamsCalculatorBase</span><span class="p">)</span>
-</span><span data-line="585">            <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">qscheme</span> <span class="o">==</span> <span class="n">QuantizationScheme</span><span class="o">.</span><span class="n">SYMMETRIC_WITH_CLIPPING</span>
-</span><span data-line="586">        <span class="p">):</span>
-</span><span data-line="587">            <span class="n">error_msg</span> <span class="o">=</span> <span class="p">(</span>
-</span><span data-line="588">                <span class="s2">"SYMMETRIC_WITH_CLIPPING is not supported with a dynamic "</span>
-</span><span data-line="589">                <span class="s2">"qparam_calculator_cls. Use qscheme=SYMMETRIC or ASYMMETRIC."</span>
-</span><span data-line="590">            <span class="p">)</span>
-</span><span data-line="591">            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="n">error_msg</span><span class="p">)</span>
-</span><span data-line="592">        <span class="k">return</span> <span class="bp">self</span>
-</span><span data-line="593">
+</span><span data-line="485">    <span class="nd">@model_validator</span><span class="p">(</span><span class="n">mode</span><span class="o">=</span><span class="s2">"before"</span><span class="p">)</span>
+</span><span data-line="486">    <span class="nd">@classmethod</span>
+</span><span data-line="487">    <span class="k">def</span><span class="w"> </span><span class="nf">_strip_computed_fields</span><span class="p">(</span><span class="bp">cls</span><span class="p">,</span> <span class="n">data</span><span class="p">:</span> <span class="n">Any</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Any</span><span class="p">:</span>
+</span><span data-line="488"><span class="w">        </span><span class="sd">"""Strip computed fields when deserializing from dict.</span>
+</span><span data-line="489">
+</span><span data-line="490"><span class="sd">        Computed fields (n_bits, target_dtype, _quant_range, quant_min,</span>
+</span><span data-line="491"><span class="sd">        quant_max) are included in model_dump() output but rejected on</span>
+</span><span data-line="492"><span class="sd">        construction since the model uses extra="forbid". We dynamically</span>
+</span><span data-line="493"><span class="sd">        strip any keys that are not declared model fields so round-tripping</span>
+</span><span data-line="494"><span class="sd">        via model_dump works.</span>
+</span><span data-line="495"><span class="sd">        """</span>
+</span><span data-line="496">        <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">data</span><span class="p">,</span> <span class="nb">dict</span><span class="p">):</span>
+</span><span data-line="497">            <span class="n">declared</span> <span class="o">=</span> <span class="nb">set</span><span class="p">(</span><span class="bp">cls</span><span class="o">.</span><span class="n">model_fields</span><span class="o">.</span><span class="n">keys</span><span class="p">())</span>
+</span><span data-line="498">            <span class="k">return</span> <span class="p">{</span><span class="n">k</span><span class="p">:</span> <span class="n">v</span> <span class="k">for</span> <span class="n">k</span><span class="p">,</span> <span class="n">v</span> <span class="ow">in</span> <span class="n">data</span><span class="o">.</span><span class="n">items</span><span class="p">()</span> <span class="k">if</span> <span class="n">k</span> <span class="ow">in</span> <span class="n">declared</span><span class="p">}</span>
+</span><span data-line="499">        <span class="k">return</span> <span class="n">data</span>
+</span><span data-line="500">
+</span><span data-line="501">    <span class="nd">@model_validator</span><span class="p">(</span><span class="n">mode</span><span class="o">=</span><span class="s2">"before"</span><span class="p">)</span>
+</span><span data-line="502">    <span class="nd">@classmethod</span>
+</span><span data-line="503">    <span class="k">def</span><span class="w"> </span><span class="nf">resolve_scale_dtype</span><span class="p">(</span><span class="bp">cls</span><span class="p">,</span> <span class="n">data</span><span class="p">:</span> <span class="n">Any</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Any</span><span class="p">:</span>
+</span><span data-line="504"><span class="w">        </span><span class="sd">"""Resolve scale_dtype: convert string to torch.dtype and default to e8m0 for FP4."""</span>
+</span><span data-line="505">        <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">data</span><span class="p">,</span> <span class="nb">dict</span><span class="p">):</span>
+</span><span data-line="506">            <span class="n">dtype</span> <span class="o">=</span> <span class="n">data</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"dtype"</span><span class="p">)</span>
+</span><span data-line="507">            <span class="n">scale_dtype</span> <span class="o">=</span> <span class="n">data</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"scale_dtype"</span><span class="p">)</span>
+</span><span data-line="508">            <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">dtype</span><span class="p">,</span> <span class="nb">str</span><span class="p">):</span>
+</span><span data-line="509">                <span class="n">dtype</span> <span class="o">=</span> <span class="bp">cls</span><span class="o">.</span><span class="n">_resolve_str_dtype</span><span class="p">(</span><span class="n">dtype</span><span class="p">)</span>
+</span><span data-line="510">                <span class="n">data</span><span class="p">[</span><span class="s2">"dtype"</span><span class="p">]</span> <span class="o">=</span> <span class="n">dtype</span>
+</span><span data-line="511">            <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">scale_dtype</span><span class="p">,</span> <span class="nb">str</span><span class="p">):</span>
+</span><span data-line="512">                <span class="n">data</span><span class="p">[</span><span class="s2">"scale_dtype"</span><span class="p">]</span> <span class="o">=</span> <span class="bp">cls</span><span class="o">.</span><span class="n">_resolve_str_dtype</span><span class="p">(</span><span class="n">scale_dtype</span><span class="p">)</span>
+</span><span data-line="513">            <span class="k">if</span> <span class="n">_is_float4_dtype</span><span class="p">(</span><span class="n">dtype</span><span class="p">)</span> <span class="ow">and</span> <span class="n">data</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"scale_dtype"</span><span class="p">)</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+</span><span data-line="514">                <span class="n">data</span><span class="p">[</span><span class="s2">"scale_dtype"</span><span class="p">]</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">float8_e8m0fnu</span>
+</span><span data-line="515">        <span class="k">return</span> <span class="n">data</span>
+</span><span data-line="516">
+</span><span data-line="517">    <span class="c1"># Defined before the qscheme and qformulation checks so it runs first: pydantic</span>
+</span><span data-line="518">    <span class="c1"># runs after-validators in definition order, and those checks would otherwise</span>
+</span><span data-line="519">    <span class="c1"># ask a user with an unsupported scale_dtype to fix a field that isn't the problem.</span>
+</span><span data-line="520">    <span class="nd">@model_validator</span><span class="p">(</span><span class="n">mode</span><span class="o">=</span><span class="s2">"after"</span><span class="p">)</span>
+</span><span data-line="521">    <span class="k">def</span><span class="w"> </span><span class="nf">validate_scale_dtype</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">QuantizationSpec</span><span class="p">:</span>
+</span><span data-line="522"><span class="w">        </span><span class="sd">"""Validate scale_dtype based on element dtype.</span>
+</span><span data-line="523">
+</span><span data-line="524"><span class="sd">        Rules:</span>
+</span><span data-line="525"><span class="sd">            - Only None or torch.float8_e8m0fnu are supported.</span>
+</span><span data-line="526"><span class="sd">            - When scale_dtype is set, dtype must be a key of ``E8M0_TARGET_MAX_POW2``</span>
+</span><span data-line="527"><span class="sd">              (the dtypes with an e8m0 target exponent); for any other dtype,</span>
+</span><span data-line="528"><span class="sd">              scale_dtype must be None.</span>
+</span><span data-line="529"><span class="sd">            - FP4 dtypes: scale_dtype is resolved to torch.float8_e8m0fnu</span>
+</span><span data-line="530"><span class="sd">              by resolve_scale_dtype (before validator).</span>
+</span><span data-line="531"><span class="sd">        """</span>
+</span><span data-line="532">        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">scale_dtype</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+</span><span data-line="533">            <span class="k">return</span> <span class="bp">self</span>
+</span><span data-line="534">
+</span><span data-line="535">        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">scale_dtype</span> <span class="o">!=</span> <span class="n">torch</span><span class="o">.</span><span class="n">float8_e8m0fnu</span><span class="p">:</span>
+</span><span data-line="536">            <span class="n">msg</span> <span class="o">=</span> <span class="p">(</span>
+</span><span data-line="537">                <span class="sa">f</span><span class="s2">"Unsupported scale_dtype: </span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">scale_dtype</span><span class="si">}</span><span class="s2">. "</span>
+</span><span data-line="538">                <span class="sa">f</span><span class="s2">"Only None or torch.float8_e8m0fnu are supported."</span>
+</span><span data-line="539">            <span class="p">)</span>
+</span><span data-line="540">            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="n">msg</span><span class="p">)</span>
+</span><span data-line="541">
+</span><span data-line="542">        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">dtype</span> <span class="ow">not</span> <span class="ow">in</span> <span class="n">_E8M0_TARGET_MAX_POW2</span><span class="p">:</span>
+</span><span data-line="543">            <span class="n">msg</span> <span class="o">=</span> <span class="p">(</span>
+</span><span data-line="544">                <span class="sa">f</span><span class="s2">"scale_dtype must be None for dtype=</span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">dtype</span><span class="si">}</span><span class="s2">, got "</span>
+</span><span data-line="545">                <span class="sa">f</span><span class="s2">"scale_dtype=</span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">scale_dtype</span><span class="si">}</span><span class="s2">. No e8m0 target exponent is defined "</span>
+</span><span data-line="546">                <span class="sa">f</span><span class="s2">"for it; supported dtypes are </span><span class="si">{</span><span class="nb">list</span><span class="p">(</span><span class="n">_E8M0_TARGET_MAX_POW2</span><span class="p">)</span><span class="si">}</span><span class="s2">."</span>
+</span><span data-line="547">            <span class="p">)</span>
+</span><span data-line="548">            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="n">msg</span><span class="p">)</span>
+</span><span data-line="549">
+</span><span data-line="550">        <span class="k">return</span> <span class="bp">self</span>
+</span><span data-line="551">
+</span><span data-line="552">    <span class="nd">@model_validator</span><span class="p">(</span><span class="n">mode</span><span class="o">=</span><span class="s2">"after"</span><span class="p">)</span>
+</span><span data-line="553">    <span class="k">def</span><span class="w"> </span><span class="nf">validate_symmetric_qscheme</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">QuantizationSpec</span><span class="p">:</span>
+</span><span data-line="554"><span class="w">        </span><span class="sd">"""</span>
+</span><span data-line="555"><span class="sd">        Validate that FP quantization and e8m0 scales use symmetric quantization scheme.</span>
+</span><span data-line="556"><span class="sd">        """</span>
+</span><span data-line="557">        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">dtype</span><span class="o">.</span><span class="n">is_floating_point</span> <span class="ow">or</span> <span class="bp">self</span><span class="o">.</span><span class="n">scale_dtype</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+</span><span data-line="558">            <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">qscheme</span> <span class="o">!=</span> <span class="n">QuantizationScheme</span><span class="o">.</span><span class="n">SYMMETRIC</span><span class="p">:</span>
+</span><span data-line="559">                <span class="n">error_msg</span> <span class="o">=</span> <span class="p">(</span>
+</span><span data-line="560">                    <span class="sa">f</span><span class="s2">"FP quantization or an e8m0 scale (dtype=</span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">dtype</span><span class="si">}</span><span class="s2">, "</span>
+</span><span data-line="561">                    <span class="sa">f</span><span class="s2">"scale_dtype=</span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">scale_dtype</span><span class="si">}</span><span class="s2">) requires "</span>
+</span><span data-line="562">                    <span class="sa">f</span><span class="s2">"symmetric quantization scheme, got "</span>
+</span><span data-line="563">                    <span class="sa">f</span><span class="s2">"qscheme=</span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">qscheme</span><span class="si">}</span><span class="s2">. Valid option: 'symmetric'"</span>
+</span><span data-line="564">                <span class="p">)</span>
+</span><span data-line="565">                <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="n">error_msg</span><span class="p">)</span>
+</span><span data-line="566">        <span class="k">return</span> <span class="bp">self</span>
+</span><span data-line="567">
+</span><span data-line="568">    <span class="nd">@model_validator</span><span class="p">(</span><span class="n">mode</span><span class="o">=</span><span class="s2">"after"</span><span class="p">)</span>
+</span><span data-line="569">    <span class="k">def</span><span class="w"> </span><span class="nf">validate_zp_qformulation</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">QuantizationSpec</span><span class="p">:</span>
+</span><span data-line="570"><span class="w">        </span><span class="sd">"""</span>
+</span><span data-line="571"><span class="sd">        Validate that FP quantization and e8m0 scales use zero-point quantization formulation.</span>
+</span><span data-line="572"><span class="sd">        """</span>
+</span><span data-line="573">        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">dtype</span><span class="o">.</span><span class="n">is_floating_point</span> <span class="ow">or</span> <span class="bp">self</span><span class="o">.</span><span class="n">scale_dtype</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+</span><span data-line="574">            <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">qformulation</span> <span class="o">!=</span> <span class="n">QuantizationFormulation</span><span class="o">.</span><span class="n">ZP</span><span class="p">:</span>
+</span><span data-line="575">                <span class="n">error_msg</span> <span class="o">=</span> <span class="p">(</span>
+</span><span data-line="576">                    <span class="sa">f</span><span class="s2">"FP quantization or an e8m0 scale (dtype=</span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">dtype</span><span class="si">}</span><span class="s2">, "</span>
+</span><span data-line="577">                    <span class="sa">f</span><span class="s2">"scale_dtype=</span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">scale_dtype</span><span class="si">}</span><span class="s2">) requires "</span>
+</span><span data-line="578">                    <span class="sa">f</span><span class="s2">"zero-point quantization formulation, got "</span>
+</span><span data-line="579">                    <span class="sa">f</span><span class="s2">"qformulation=</span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">qformulation</span><span class="si">}</span><span class="s2">. Valid option: 'zp'"</span>
+</span><span data-line="580">                <span class="p">)</span>
+</span><span data-line="581">                <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="n">error_msg</span><span class="p">)</span>
+</span><span data-line="582">        <span class="k">return</span> <span class="bp">self</span>
+</span><span data-line="583">
+</span><span data-line="584">    <span class="nd">@model_validator</span><span class="p">(</span><span class="n">mode</span><span class="o">=</span><span class="s2">"after"</span><span class="p">)</span>
+</span><span data-line="585">    <span class="k">def</span><span class="w"> </span><span class="nf">validate_qscheme_for_dynamic_quant</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">QuantizationSpec</span><span class="p">:</span>
+</span><span data-line="586"><span class="w">        </span><span class="sd">"""Reject ``SYMMETRIC_WITH_CLIPPING`` with a dynamic (stateless) calculator."""</span>
+</span><span data-line="587">        <span class="k">if</span> <span class="p">(</span>
+</span><span data-line="588">            <span class="nb">isinstance</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">qparam_calculator_cls</span><span class="p">,</span> <span class="nb">type</span><span class="p">)</span>
+</span><span data-line="589">            <span class="ow">and</span> <span class="nb">issubclass</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">qparam_calculator_cls</span><span class="p">,</span> <span class="n">StatelessQParamsCalculatorBase</span><span class="p">)</span>
+</span><span data-line="590">            <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">qscheme</span> <span class="o">==</span> <span class="n">QuantizationScheme</span><span class="o">.</span><span class="n">SYMMETRIC_WITH_CLIPPING</span>
+</span><span data-line="591">        <span class="p">):</span>
+</span><span data-line="592">            <span class="n">error_msg</span> <span class="o">=</span> <span class="p">(</span>
+</span><span data-line="593">                <span class="s2">"SYMMETRIC_WITH_CLIPPING is not supported with a dynamic "</span>
+</span><span data-line="594">                <span class="s2">"qparam_calculator_cls. Use qscheme=SYMMETRIC or ASYMMETRIC."</span>
+</span><span data-line="595">            <span class="p">)</span>
+</span><span data-line="596">            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="n">error_msg</span><span class="p">)</span>
+</span><span data-line="597">        <span class="k">return</span> <span class="bp">self</span>
+</span><span data-line="598">
 <div class="viewcode-block" id="QuantizationSpec.get_extra_args">
 <a class="viewcode-back" href="../../../../api/generated/coreai_opt.quantization.QuantizationSpec.html#coreai_opt.quantization.QuantizationSpec.get_extra_args">[docs]</a>
-</span><span data-line="594">    <span class="k">def</span><span class="w"> </span><span class="nf">get_extra_args</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">Any</span><span class="p">]:</span>
-</span><span data-line="595"><span class="w">        </span><span class="sd">"""</span>
-</span><span data-line="596"><span class="sd">        Automatically detect and return fields beyond base QuantizationSpec.</span>
-</span><span data-line="597">
-</span><span data-line="598"><span class="sd">        This method introspects the current instance to find any additional fields</span>
-</span><span data-line="599"><span class="sd">        that have been added in subclasses, allowing the factory to automatically</span>
-</span><span data-line="600"><span class="sd">        pass them to component constructors.</span>
-</span><span data-line="601">
-</span><span data-line="602"><span class="sd">        Returns:</span>
-</span><span data-line="603"><span class="sd">            Dict[str, Any]: Dictionary of extra field names and their values</span>
-</span><span data-line="604">
-</span><span data-line="605"><span class="sd">        Example:</span>
-</span><span data-line="606"><span class="sd">            &gt;&gt;&gt; class ExtraArgQuantizationSpec(QuantizationSpec):</span>
-</span><span data-line="607"><span class="sd">            ...     eps: float</span>
-</span><span data-line="608"><span class="sd">            ...     temperature: float = 1.0</span>
-</span><span data-line="609"><span class="sd">            &gt;&gt;&gt;</span>
-</span><span data-line="610"><span class="sd">            &gt;&gt;&gt; spec = ExtraArgQuantizationSpec(eps=0.1, ...)</span>
-</span><span data-line="611"><span class="sd">            &gt;&gt;&gt; extra_args = spec.get_extra_args()</span>
-</span><span data-line="612"><span class="sd">            &gt;&gt;&gt; # Returns: {'eps': 0.1, 'temperature': 1.0}</span>
-</span><span data-line="613"><span class="sd">        """</span>
-</span><span data-line="614">        <span class="c1"># Get base class field names</span>
-</span><span data-line="615">        <span class="n">base_field_names</span> <span class="o">=</span> <span class="nb">set</span><span class="p">(</span><span class="n">QuantizationSpec</span><span class="o">.</span><span class="n">model_fields</span><span class="o">.</span><span class="n">keys</span><span class="p">())</span>
-</span><span data-line="616">
-</span><span data-line="617">        <span class="c1"># Get current instance's field values, excluding base fields</span>
-</span><span data-line="618">        <span class="n">extra_args</span> <span class="o">=</span> <span class="p">{}</span>
-</span><span data-line="619">        <span class="k">for</span> <span class="n">field_name</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="vm">__class__</span><span class="o">.</span><span class="n">model_fields</span><span class="p">:</span>
-</span><span data-line="620">            <span class="k">if</span> <span class="n">field_name</span> <span class="ow">not</span> <span class="ow">in</span> <span class="n">base_field_names</span><span class="p">:</span>
-</span><span data-line="621">                <span class="n">extra_args</span><span class="p">[</span><span class="n">field_name</span><span class="p">]</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">field_name</span><span class="p">)</span>
-</span><span data-line="622">
-</span><span data-line="623">        <span class="k">return</span> <span class="n">extra_args</span></div>
+</span><span data-line="599">    <span class="k">def</span><span class="w"> </span><span class="nf">get_extra_args</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">Any</span><span class="p">]:</span>
+</span><span data-line="600"><span class="w">        </span><span class="sd">"""</span>
+</span><span data-line="601"><span class="sd">        Automatically detect and return fields beyond base QuantizationSpec.</span>
+</span><span data-line="602">
+</span><span data-line="603"><span class="sd">        This method introspects the current instance to find any additional fields</span>
+</span><span data-line="604"><span class="sd">        that have been added in subclasses, allowing the factory to automatically</span>
+</span><span data-line="605"><span class="sd">        pass them to component constructors.</span>
+</span><span data-line="606">
+</span><span data-line="607"><span class="sd">        Returns:</span>
+</span><span data-line="608"><span class="sd">            Dict[str, Any]: Dictionary of extra field names and their values</span>
+</span><span data-line="609">
+</span><span data-line="610"><span class="sd">        Example:</span>
+</span><span data-line="611"><span class="sd">            &gt;&gt;&gt; class ExtraArgQuantizationSpec(QuantizationSpec):</span>
+</span><span data-line="612"><span class="sd">            ...     eps: float</span>
+</span><span data-line="613"><span class="sd">            ...     temperature: float = 1.0</span>
+</span><span data-line="614"><span class="sd">            &gt;&gt;&gt;</span>
+</span><span data-line="615"><span class="sd">            &gt;&gt;&gt; spec = ExtraArgQuantizationSpec(eps=0.1, ...)</span>
+</span><span data-line="616"><span class="sd">            &gt;&gt;&gt; extra_args = spec.get_extra_args()</span>
+</span><span data-line="617"><span class="sd">            &gt;&gt;&gt; # Returns: {'eps': 0.1, 'temperature': 1.0}</span>
+</span><span data-line="618"><span class="sd">        """</span>
+</span><span data-line="619">        <span class="c1"># Get base class field names</span>
+</span><span data-line="620">        <span class="n">base_field_names</span> <span class="o">=</span> <span class="nb">set</span><span class="p">(</span><span class="n">QuantizationSpec</span><span class="o">.</span><span class="n">model_fields</span><span class="o">.</span><span class="n">keys</span><span class="p">())</span>
+</span><span data-line="621">
+</span><span data-line="622">        <span class="c1"># Get current instance's field values, excluding base fields</span>
+</span><span data-line="623">        <span class="n">extra_args</span> <span class="o">=</span> <span class="p">{}</span>
+</span><span data-line="624">        <span class="k">for</span> <span class="n">field_name</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="vm">__class__</span><span class="o">.</span><span class="n">model_fields</span><span class="p">:</span>
+</span><span data-line="625">            <span class="k">if</span> <span class="n">field_name</span> <span class="ow">not</span> <span class="ow">in</span> <span class="n">base_field_names</span><span class="p">:</span>
+</span><span data-line="626">                <span class="n">extra_args</span><span class="p">[</span><span class="n">field_name</span><span class="p">]</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">field_name</span><span class="p">)</span>
+</span><span data-line="627">
+</span><span data-line="628">        <span class="k">return</span> <span class="n">extra_args</span></div>
 
-</span><span data-line="624">
-</span><span data-line="625">    <span class="c1"># Factory Methods</span>
+</span><span data-line="629">
+</span><span data-line="630">    <span class="c1"># Factory Methods</span>
 <div class="viewcode-block" id="QuantizationSpec.get_n_bits_from_dtype">
 <a class="viewcode-back" href="../../../../api/generated/coreai_opt.quantization.QuantizationSpec.html#coreai_opt.quantization.QuantizationSpec.get_n_bits_from_dtype">[docs]</a>
-</span><span data-line="626">    <span class="nd">@classmethod</span>
-</span><span data-line="627">    <span class="k">def</span><span class="w"> </span><span class="nf">get_n_bits_from_dtype</span><span class="p">(</span><span class="bp">cls</span><span class="p">,</span> <span class="n">dtype</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">dtype</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">int</span><span class="p">:</span>
-</span><span data-line="628"><span class="w">        </span><span class="sd">"""</span>
-</span><span data-line="629"><span class="sd">        Extract the number of bits from a torch dtype.</span>
-</span><span data-line="630">
-</span><span data-line="631"><span class="sd">        Args:</span>
-</span><span data-line="632"><span class="sd">            dtype: The torch dtype to extract bits from</span>
-</span><span data-line="633">
-</span><span data-line="634"><span class="sd">        Returns:</span>
-</span><span data-line="635"><span class="sd">            Number of bits for the dtype</span>
-</span><span data-line="636">
-</span><span data-line="637"><span class="sd">        Raises:</span>
-</span><span data-line="638"><span class="sd">            RuntimeError: If unable to extract bits from the dtype</span>
-</span><span data-line="639"><span class="sd">        """</span>
-</span><span data-line="640">        <span class="k">return</span> <span class="n">_get_n_bits_from_dtype</span><span class="p">(</span><span class="n">dtype</span><span class="p">)</span></div>
-
+</span><span data-line="631">    <span class="nd">@classmethod</span>
+</span><span data-line="632">    <span class="k">def</span><span class="w"> </span><span class="nf">get_n_bits_from_dtype</span><span class="p">(</span><span class="bp">cls</span><span class="p">,</span> <span class="n">dtype</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">dtype</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">int</span><span class="p">:</span>
+</span><span data-line="633"><span class="w">        </span><span class="sd">"""</span>
+</span><span data-line="634"><span class="sd">        Extract the number of bits from a torch dtype.</span>
+</span><span data-line="635">
+</span><span data-line="636"><span class="sd">        Args:</span>
+</span><span data-line="637"><span class="sd">            dtype: The torch dtype to extract bits from</span>
+</span><span data-line="638">
+</span><span data-line="639"><span class="sd">        Returns:</span>
+</span><span data-line="640"><span class="sd">            Number of bits for the dtype</span>
 </span><span data-line="641">
+</span><span data-line="642"><span class="sd">        Raises:</span>
+</span><span data-line="643"><span class="sd">            RuntimeError: If unable to extract bits from the dtype</span>
+</span><span data-line="644"><span class="sd">        """</span>
+</span><span data-line="645">        <span class="k">return</span> <span class="n">_get_n_bits_from_dtype</span><span class="p">(</span><span class="n">dtype</span><span class="p">)</span></div>
+
+</span><span data-line="646">
 <div class="viewcode-block" id="QuantizationSpec.get_target_dtype">
 <a class="viewcode-back" href="../../../../api/generated/coreai_opt.quantization.QuantizationSpec.html#coreai_opt.quantization.QuantizationSpec.get_target_dtype">[docs]</a>
-</span><span data-line="642">    <span class="nd">@classmethod</span>
-</span><span data-line="643">    <span class="k">def</span><span class="w"> </span><span class="nf">get_target_dtype</span><span class="p">(</span><span class="bp">cls</span><span class="p">,</span> <span class="n">dtype</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">dtype</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">torch</span><span class="o">.</span><span class="n">dtype</span><span class="p">:</span>
-</span><span data-line="644"><span class="w">        </span><span class="sd">"""</span>
-</span><span data-line="645"><span class="sd">        Returns the target dtype for quantization, mapping custom dtypes</span>
-</span><span data-line="646"><span class="sd">        to concrete ones.</span>
-</span><span data-line="647">
-</span><span data-line="648"><span class="sd">        Custom integer dtypes (int1-int7, uint1-uint7) are mapped to their 8-bit</span>
-</span><span data-line="649"><span class="sd">        equivalents, since PyTorch doesn't have native support for</span>
-</span><span data-line="650"><span class="sd">        sub-byte integer types.</span>
-</span><span data-line="651">
-</span><span data-line="652"><span class="sd">        FP4 (float4_e2m1fn_x2) is mapped to float8_e4m3fn, since</span>
-</span><span data-line="653"><span class="sd">        PyTorch support is minimal for float4_e2m1fn_x2. All FP4</span>
-</span><span data-line="654"><span class="sd">        representable values are exactly representable in FP8.</span>
-</span><span data-line="655">
-</span><span data-line="656"><span class="sd">        Args:</span>
-</span><span data-line="657"><span class="sd">            dtype: The source dtype</span>
-</span><span data-line="658">
-</span><span data-line="659"><span class="sd">        Returns:</span>
-</span><span data-line="660"><span class="sd">            The target dtype for quantization:</span>
-</span><span data-line="661"><span class="sd">            - int1, int2, ..., int7 → int8</span>
-</span><span data-line="662"><span class="sd">            - uint1, uint2, ..., uint7 → uint8</span>
-</span><span data-line="663"><span class="sd">            - float4_e2m1fn_x2 → float8_e4m3fn</span>
-</span><span data-line="664"><span class="sd">            - int8, uint8, float16, float32, etc. → unchanged</span>
-</span><span data-line="665"><span class="sd">        """</span>
-</span><span data-line="666">        <span class="n">n_bits</span> <span class="o">=</span> <span class="bp">cls</span><span class="o">.</span><span class="n">get_n_bits_from_dtype</span><span class="p">(</span><span class="n">dtype</span><span class="p">)</span>
-</span><span data-line="667">        <span class="k">if</span> <span class="ow">not</span> <span class="n">dtype</span><span class="o">.</span><span class="n">is_floating_point</span> <span class="ow">and</span> <span class="n">n_bits</span> <span class="o">&lt;=</span> <span class="mi">8</span><span class="p">:</span>
-</span><span data-line="668">            <span class="k">return</span> <span class="n">torch</span><span class="o">.</span><span class="n">int8</span> <span class="k">if</span> <span class="n">dtype</span><span class="o">.</span><span class="n">is_signed</span> <span class="k">else</span> <span class="n">torch</span><span class="o">.</span><span class="n">uint8</span>
-</span><span data-line="669">        <span class="k">if</span> <span class="n">dtype</span> <span class="o">==</span> <span class="n">torch</span><span class="o">.</span><span class="n">float4_e2m1fn_x2</span><span class="p">:</span>
-</span><span data-line="670">            <span class="k">return</span> <span class="n">torch</span><span class="o">.</span><span class="n">float8_e4m3fn</span>
-</span><span data-line="671">        <span class="k">return</span> <span class="n">dtype</span></div>
+</span><span data-line="647">    <span class="nd">@classmethod</span>
+</span><span data-line="648">    <span class="k">def</span><span class="w"> </span><span class="nf">get_target_dtype</span><span class="p">(</span><span class="bp">cls</span><span class="p">,</span> <span class="n">dtype</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">dtype</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">torch</span><span class="o">.</span><span class="n">dtype</span><span class="p">:</span>
+</span><span data-line="649"><span class="w">        </span><span class="sd">"""</span>
+</span><span data-line="650"><span class="sd">        Returns the target dtype for quantization, mapping custom dtypes</span>
+</span><span data-line="651"><span class="sd">        to concrete ones.</span>
+</span><span data-line="652">
+</span><span data-line="653"><span class="sd">        Custom integer dtypes (int1-int7, uint1-uint7) are mapped to their 8-bit</span>
+</span><span data-line="654"><span class="sd">        equivalents, since PyTorch doesn't have native support for</span>
+</span><span data-line="655"><span class="sd">        sub-byte integer types.</span>
+</span><span data-line="656">
+</span><span data-line="657"><span class="sd">        FP4 (float4_e2m1fn_x2) is mapped to float8_e4m3fn, since</span>
+</span><span data-line="658"><span class="sd">        PyTorch support is minimal for float4_e2m1fn_x2. All FP4</span>
+</span><span data-line="659"><span class="sd">        representable values are exactly representable in FP8.</span>
+</span><span data-line="660">
+</span><span data-line="661"><span class="sd">        Args:</span>
+</span><span data-line="662"><span class="sd">            dtype: The source dtype</span>
+</span><span data-line="663">
+</span><span data-line="664"><span class="sd">        Returns:</span>
+</span><span data-line="665"><span class="sd">            The target dtype for quantization:</span>
+</span><span data-line="666"><span class="sd">            - int1, int2, ..., int7 → int8</span>
+</span><span data-line="667"><span class="sd">            - uint1, uint2, ..., uint7 → uint8</span>
+</span><span data-line="668"><span class="sd">            - float4_e2m1fn_x2 → float8_e4m3fn</span>
+</span><span data-line="669"><span class="sd">            - int8, uint8, float16, float32, etc. → unchanged</span>
+</span><span data-line="670"><span class="sd">        """</span>
+</span><span data-line="671">        <span class="n">n_bits</span> <span class="o">=</span> <span class="bp">cls</span><span class="o">.</span><span class="n">get_n_bits_from_dtype</span><span class="p">(</span><span class="n">dtype</span><span class="p">)</span>
+</span><span data-line="672">        <span class="k">if</span> <span class="ow">not</span> <span class="n">dtype</span><span class="o">.</span><span class="n">is_floating_point</span> <span class="ow">and</span> <span class="n">n_bits</span> <span class="o">&lt;=</span> <span class="mi">8</span><span class="p">:</span>
+</span><span data-line="673">            <span class="k">return</span> <span class="n">torch</span><span class="o">.</span><span class="n">int8</span> <span class="k">if</span> <span class="n">dtype</span><span class="o">.</span><span class="n">is_signed</span> <span class="k">else</span> <span class="n">torch</span><span class="o">.</span><span class="n">uint8</span>
+</span><span data-line="674">        <span class="k">if</span> <span class="n">dtype</span> <span class="o">==</span> <span class="n">torch</span><span class="o">.</span><span class="n">float4_e2m1fn_x2</span><span class="p">:</span>
+</span><span data-line="675">            <span class="k">return</span> <span class="n">torch</span><span class="o">.</span><span class="n">float8_e4m3fn</span>
+</span><span data-line="676">        <span class="k">return</span> <span class="n">dtype</span></div>
 
-</span><span data-line="672">
+</span><span data-line="677">
 <div class="viewcode-block" id="QuantizationSpec.get_quant_range">
 <a class="viewcode-back" href="../../../../api/generated/coreai_opt.quantization.QuantizationSpec.html#coreai_opt.quantization.QuantizationSpec.get_quant_range">[docs]</a>
-</span><span data-line="673">    <span class="nd">@classmethod</span>
-</span><span data-line="674">    <span class="k">def</span><span class="w"> </span><span class="nf">get_quant_range</span><span class="p">(</span>
-</span><span data-line="675">        <span class="bp">cls</span><span class="p">,</span> <span class="n">dtype</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">dtype</span><span class="p">,</span> <span class="n">qscheme</span><span class="p">:</span> <span class="n">QuantizationScheme</span>
-</span><span data-line="676">    <span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">tuple</span><span class="p">[</span><span class="nb">int</span> <span class="o">|</span> <span class="nb">float</span><span class="p">,</span> <span class="nb">int</span> <span class="o">|</span> <span class="nb">float</span><span class="p">]:</span>
-</span><span data-line="677"><span class="w">        </span><span class="sd">"""</span>
-</span><span data-line="678"><span class="sd">        Calculate quantization range (quant_min, quant_max) for the given</span>
-</span><span data-line="679"><span class="sd">        dtype and scheme.</span>
-</span><span data-line="680">
-</span><span data-line="681"><span class="sd">        Args:</span>
-</span><span data-line="682"><span class="sd">            dtype: The quantization dtype</span>
-</span><span data-line="683"><span class="sd">            qscheme: The quantization scheme (symmetric, asymmetric, etc.)</span>
-</span><span data-line="684">
-</span><span data-line="685"><span class="sd">        Returns:</span>
-</span><span data-line="686"><span class="sd">            Tuple of (quant_min, quant_max) values. Returns floats for</span>
-</span><span data-line="687"><span class="sd">            floating-point dtypes and ints for integer dtypes.</span>
-</span><span data-line="688">
-</span><span data-line="689"><span class="sd">        Examples:</span>
-</span><span data-line="690"><span class="sd">            - int8 symmetric: (-128, 127)</span>
-</span><span data-line="691"><span class="sd">            - int8 symmetric_with_clipping: (-127, 127)</span>
-</span><span data-line="692"><span class="sd">            - int4 symmetric: (-8, 7)</span>
-</span><span data-line="693"><span class="sd">            - int4 symmetric_with_clipping: (-7, 7)</span>
-</span><span data-line="694"><span class="sd">            - uint8: (0, 255)</span>
-</span><span data-line="695"><span class="sd">            - uint8 symmetric_with_clipping: (0, 255) (same as symmetric)</span>
-</span><span data-line="696"><span class="sd">            - float4_e2m1fn_x2: (-6.0, 6.0)</span>
-</span><span data-line="697"><span class="sd">            - float8_e4m3fn: (-448.0, 448.0)</span>
-</span><span data-line="698"><span class="sd">            - float8_e5m2: (-57344.0, 57344.0)</span>
-</span><span data-line="699"><span class="sd">        """</span>
-</span><span data-line="700">        <span class="c1"># Handle FP4, FP8 and other floating-point dtypes</span>
-</span><span data-line="701">        <span class="k">if</span> <span class="n">dtype</span><span class="o">.</span><span class="n">is_floating_point</span><span class="p">:</span>
-</span><span data-line="702">            <span class="c1"># Special handling for FP4 as torch.finfo() is not implemented yet</span>
-</span><span data-line="703">            <span class="k">if</span> <span class="n">dtype</span> <span class="o">==</span> <span class="n">torch</span><span class="o">.</span><span class="n">float4_e2m1fn_x2</span><span class="p">:</span>
-</span><span data-line="704">                <span class="c1"># FP4 E2M1 format: 1 sign + 2 exp + 1 mantissa</span>
-</span><span data-line="705">                <span class="c1"># Max value: 2^(3-1) * (1 + 1/2) = 4 * 1.5 = 6.0</span>
-</span><span data-line="706">                <span class="c1"># Range is symmetric: [-6.0, 6.0]</span>
-</span><span data-line="707">                <span class="k">return</span> <span class="o">-</span><span class="mf">6.0</span><span class="p">,</span> <span class="mf">6.0</span>
-</span><span data-line="708">
-</span><span data-line="709">            <span class="n">finfo</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">finfo</span><span class="p">(</span><span class="n">dtype</span><span class="p">)</span>
-</span><span data-line="710">            <span class="k">return</span> <span class="n">finfo</span><span class="o">.</span><span class="n">min</span><span class="p">,</span> <span class="n">finfo</span><span class="o">.</span><span class="n">max</span>
-</span><span data-line="711">
-</span><span data-line="712">        <span class="c1"># Integer quantization logic</span>
-</span><span data-line="713">        <span class="n">n_bits</span> <span class="o">=</span> <span class="bp">cls</span><span class="o">.</span><span class="n">get_n_bits_from_dtype</span><span class="p">(</span><span class="n">dtype</span><span class="p">)</span>
-</span><span data-line="714">        <span class="n">max_q</span> <span class="o">=</span> <span class="mi">2</span><span class="o">**</span><span class="n">n_bits</span>
-</span><span data-line="715">        <span class="k">if</span> <span class="ow">not</span> <span class="n">dtype</span><span class="o">.</span><span class="n">is_signed</span><span class="p">:</span>
-</span><span data-line="716">            <span class="n">quant_min</span> <span class="o">=</span> <span class="mi">0</span>
-</span><span data-line="717">            <span class="n">quant_max</span> <span class="o">=</span> <span class="n">max_q</span> <span class="o">-</span> <span class="mi">1</span>
-</span><span data-line="718">        <span class="k">else</span><span class="p">:</span>
-</span><span data-line="719">            <span class="n">quant_min</span> <span class="o">=</span> <span class="o">-</span><span class="n">max_q</span> <span class="o">/</span> <span class="mi">2</span>
-</span><span data-line="720">            <span class="n">quant_max</span> <span class="o">=</span> <span class="n">max_q</span> <span class="o">/</span> <span class="mi">2</span> <span class="o">-</span> <span class="mi">1</span>
-</span><span data-line="721">
-</span><span data-line="722">        <span class="c1"># Apply clipping for SYMMETRIC_WITH_CLIPPING</span>
-</span><span data-line="723">        <span class="k">return</span> <span class="n">QuantizationScheme</span><span class="o">.</span><span class="n">_maybe_clip_bounds</span><span class="p">(</span><span class="n">qscheme</span><span class="p">,</span> <span class="n">dtype</span><span class="p">,</span> <span class="nb">int</span><span class="p">(</span><span class="n">quant_min</span><span class="p">),</span> <span class="nb">int</span><span class="p">(</span><span class="n">quant_max</span><span class="p">))</span></div>
+</span><span data-line="678">    <span class="nd">@classmethod</span>
+</span><span data-line="679">    <span class="k">def</span><span class="w"> </span><span class="nf">get_quant_range</span><span class="p">(</span>
+</span><span data-line="680">        <span class="bp">cls</span><span class="p">,</span> <span class="n">dtype</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">dtype</span><span class="p">,</span> <span class="n">qscheme</span><span class="p">:</span> <span class="n">QuantizationScheme</span>
+</span><span data-line="681">    <span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">tuple</span><span class="p">[</span><span class="nb">int</span> <span class="o">|</span> <span class="nb">float</span><span class="p">,</span> <span class="nb">int</span> <span class="o">|</span> <span class="nb">float</span><span class="p">]:</span>
+</span><span data-line="682"><span class="w">        </span><span class="sd">"""</span>
+</span><span data-line="683"><span class="sd">        Calculate quantization range (quant_min, quant_max) for the given</span>
+</span><span data-line="684"><span class="sd">        dtype and scheme.</span>
+</span><span data-line="685">
+</span><span data-line="686"><span class="sd">        Args:</span>
+</span><span data-line="687"><span class="sd">            dtype: The quantization dtype</span>
+</span><span data-line="688"><span class="sd">            qscheme: The quantization scheme (symmetric, asymmetric, etc.)</span>
+</span><span data-line="689">
+</span><span data-line="690"><span class="sd">        Returns:</span>
+</span><span data-line="691"><span class="sd">            Tuple of (quant_min, quant_max) values. Returns floats for</span>
+</span><span data-line="692"><span class="sd">            floating-point dtypes and ints for integer dtypes.</span>
+</span><span data-line="693">
+</span><span data-line="694"><span class="sd">        Examples:</span>
+</span><span data-line="695"><span class="sd">            - int8 symmetric: (-128, 127)</span>
+</span><span data-line="696"><span class="sd">            - int8 symmetric_with_clipping: (-127, 127)</span>
+</span><span data-line="697"><span class="sd">            - int4 symmetric: (-8, 7)</span>
+</span><span data-line="698"><span class="sd">            - int4 symmetric_with_clipping: (-7, 7)</span>
+</span><span data-line="699"><span class="sd">            - uint8: (0, 255)</span>
+</span><span data-line="700"><span class="sd">            - uint8 symmetric_with_clipping: (0, 255) (same as symmetric)</span>
+</span><span data-line="701"><span class="sd">            - float4_e2m1fn_x2: (-6.0, 6.0)</span>
+</span><span data-line="702"><span class="sd">            - float8_e4m3fn: (-448.0, 448.0)</span>
+</span><span data-line="703"><span class="sd">            - float8_e5m2: (-57344.0, 57344.0)</span>
+</span><span data-line="704"><span class="sd">        """</span>
+</span><span data-line="705">        <span class="c1"># Handle FP4, FP8 and other floating-point dtypes</span>
+</span><span data-line="706">        <span class="k">if</span> <span class="n">dtype</span><span class="o">.</span><span class="n">is_floating_point</span><span class="p">:</span>
+</span><span data-line="707">            <span class="c1"># Special handling for FP4 as torch.finfo() is not implemented yet</span>
+</span><span data-line="708">            <span class="k">if</span> <span class="n">dtype</span> <span class="o">==</span> <span class="n">torch</span><span class="o">.</span><span class="n">float4_e2m1fn_x2</span><span class="p">:</span>
+</span><span data-line="709">                <span class="c1"># FP4 E2M1 format: 1 sign + 2 exp + 1 mantissa</span>
+</span><span data-line="710">                <span class="c1"># Max value: 2^(3-1) * (1 + 1/2) = 4 * 1.5 = 6.0</span>
+</span><span data-line="711">                <span class="c1"># Range is symmetric: [-6.0, 6.0]</span>
+</span><span data-line="712">                <span class="k">return</span> <span class="o">-</span><span class="mf">6.0</span><span class="p">,</span> <span class="mf">6.0</span>
+</span><span data-line="713">
+</span><span data-line="714">            <span class="n">finfo</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">finfo</span><span class="p">(</span><span class="n">dtype</span><span class="p">)</span>
+</span><span data-line="715">            <span class="k">return</span> <span class="n">finfo</span><span class="o">.</span><span class="n">min</span><span class="p">,</span> <span class="n">finfo</span><span class="o">.</span><span class="n">max</span>
+</span><span data-line="716">
+</span><span data-line="717">        <span class="c1"># Integer quantization logic</span>
+</span><span data-line="718">        <span class="n">n_bits</span> <span class="o">=</span> <span class="bp">cls</span><span class="o">.</span><span class="n">get_n_bits_from_dtype</span><span class="p">(</span><span class="n">dtype</span><span class="p">)</span>
+</span><span data-line="719">        <span class="n">max_q</span> <span class="o">=</span> <span class="mi">2</span><span class="o">**</span><span class="n">n_bits</span>
+</span><span data-line="720">        <span class="k">if</span> <span class="ow">not</span> <span class="n">dtype</span><span class="o">.</span><span class="n">is_signed</span><span class="p">:</span>
+</span><span data-line="721">            <span class="n">quant_min</span> <span class="o">=</span> <span class="mi">0</span>
+</span><span data-line="722">            <span class="n">quant_max</span> <span class="o">=</span> <span class="n">max_q</span> <span class="o">-</span> <span class="mi">1</span>
+</span><span data-line="723">        <span class="k">else</span><span class="p">:</span>
+</span><span data-line="724">            <span class="n">quant_min</span> <span class="o">=</span> <span class="o">-</span><span class="n">max_q</span> <span class="o">/</span> <span class="mi">2</span>
+</span><span data-line="725">            <span class="n">quant_max</span> <span class="o">=</span> <span class="n">max_q</span> <span class="o">/</span> <span class="mi">2</span> <span class="o">-</span> <span class="mi">1</span>
+</span><span data-line="726">
+</span><span data-line="727">        <span class="c1"># Apply clipping for SYMMETRIC_WITH_CLIPPING</span>
+</span><span data-line="728">        <span class="k">return</span> <span class="n">QuantizationScheme</span><span class="o">.</span><span class="n">_maybe_clip_bounds</span><span class="p">(</span><span class="n">qscheme</span><span class="p">,</span> <span class="n">dtype</span><span class="p">,</span> <span class="nb">int</span><span class="p">(</span><span class="n">quant_min</span><span class="p">),</span> <span class="nb">int</span><span class="p">(</span><span class="n">quant_max</span><span class="p">))</span></div>
 
-</span><span data-line="724">
-</span><span data-line="725">    <span class="c1"># Computed Properties</span>
-</span><span data-line="726">    <span class="nd">@computed_field</span><span class="p">(</span><span class="nb">repr</span><span class="o">=</span><span class="kc">False</span><span class="p">)</span>  <span class="c1"># type: ignore[misc]</span>
-</span><span data-line="727">    <span class="nd">@cached_property</span>
-</span><span data-line="728">    <span class="k">def</span><span class="w"> </span><span class="nf">n_bits</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">int</span><span class="p">:</span>
-</span><span data-line="729">        <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">get_n_bits_from_dtype</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">dtype</span><span class="p">)</span>
-</span><span data-line="730">
+</span><span data-line="729">
+</span><span data-line="730">    <span class="c1"># Computed Properties</span>
 </span><span data-line="731">    <span class="nd">@computed_field</span><span class="p">(</span><span class="nb">repr</span><span class="o">=</span><span class="kc">False</span><span class="p">)</span>  <span class="c1"># type: ignore[misc]</span>
 </span><span data-line="732">    <span class="nd">@cached_property</span>
-</span><span data-line="733">    <span class="k">def</span><span class="w"> </span><span class="nf">target_dtype</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">torch</span><span class="o">.</span><span class="n">dtype</span><span class="p">:</span>
-</span><span data-line="734">        <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">get_target_dtype</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">dtype</span><span class="p">)</span>
+</span><span data-line="733">    <span class="k">def</span><span class="w"> </span><span class="nf">n_bits</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">int</span><span class="p">:</span>
+</span><span data-line="734">        <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">get_n_bits_from_dtype</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">dtype</span><span class="p">)</span>
 </span><span data-line="735">
-</span><span data-line="736">    <span class="nd">@computed_field</span><span class="p">(</span><span class="nb">repr</span><span class="o">=</span><span class="kc">False</span><span class="p">)</span>
+</span><span data-line="736">    <span class="nd">@computed_field</span><span class="p">(</span><span class="nb">repr</span><span class="o">=</span><span class="kc">False</span><span class="p">)</span>  <span class="c1"># type: ignore[misc]</span>
 </span><span data-line="737">    <span class="nd">@cached_property</span>
-</span><span data-line="738">    <span class="k">def</span><span class="w"> </span><span class="nf">_quant_range</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">tuple</span><span class="p">[</span><span class="nb">int</span> <span class="o">|</span> <span class="nb">float</span><span class="p">,</span> <span class="nb">int</span> <span class="o">|</span> <span class="nb">float</span><span class="p">]:</span>
-</span><span data-line="739">        <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">get_quant_range</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">dtype</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">qscheme</span><span class="p">)</span>
+</span><span data-line="738">    <span class="k">def</span><span class="w"> </span><span class="nf">target_dtype</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">torch</span><span class="o">.</span><span class="n">dtype</span><span class="p">:</span>
+</span><span data-line="739">        <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">get_target_dtype</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">dtype</span><span class="p">)</span>
 </span><span data-line="740">
 </span><span data-line="741">    <span class="nd">@computed_field</span><span class="p">(</span><span class="nb">repr</span><span class="o">=</span><span class="kc">False</span><span class="p">)</span>
 </span><span data-line="742">    <span class="nd">@cached_property</span>
-</span><span data-line="743">    <span class="k">def</span><span class="w"> </span><span class="nf">quant_min</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">int</span> <span class="o">|</span> <span class="nb">float</span><span class="p">:</span>
-</span><span data-line="744">        <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">_quant_range</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span>
+</span><span data-line="743">    <span class="k">def</span><span class="w"> </span><span class="nf">_quant_range</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">tuple</span><span class="p">[</span><span class="nb">int</span> <span class="o">|</span> <span class="nb">float</span><span class="p">,</span> <span class="nb">int</span> <span class="o">|</span> <span class="nb">float</span><span class="p">]:</span>
+</span><span data-line="744">        <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">get_quant_range</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">dtype</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">qscheme</span><span class="p">)</span>
 </span><span data-line="745">
 </span><span data-line="746">    <span class="nd">@computed_field</span><span class="p">(</span><span class="nb">repr</span><span class="o">=</span><span class="kc">False</span><span class="p">)</span>
 </span><span data-line="747">    <span class="nd">@cached_property</span>
-</span><span data-line="748">    <span class="k">def</span><span class="w"> </span><span class="nf">quant_max</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">int</span> <span class="o">|</span> <span class="nb">float</span><span class="p">:</span>
-</span><span data-line="749">        <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">_quant_range</span><span class="p">[</span><span class="mi">1</span><span class="p">]</span></div>
-
+</span><span data-line="748">    <span class="k">def</span><span class="w"> </span><span class="nf">quant_min</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">int</span> <span class="o">|</span> <span class="nb">float</span><span class="p">:</span>
+</span><span data-line="749">        <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">_quant_range</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span>
 </span><span data-line="750">
-</span><span data-line="751">
+</span><span data-line="751">    <span class="nd">@computed_field</span><span class="p">(</span><span class="nb">repr</span><span class="o">=</span><span class="kc">False</span><span class="p">)</span>
+</span><span data-line="752">    <span class="nd">@cached_property</span>
+</span><span data-line="753">    <span class="k">def</span><span class="w"> </span><span class="nf">quant_max</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">int</span> <span class="o">|</span> <span class="nb">float</span><span class="p">:</span>
+</span><span data-line="754">        <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">_quant_range</span><span class="p">[</span><span class="mi">1</span><span class="p">]</span></div>
+
+</span><span data-line="755">
+</span><span data-line="756">
 <div class="viewcode-block" id="default_weight_quantization_spec">
 <a class="viewcode-back" href="../../../../api/generated/coreai_opt.quantization.spec.default_weight_quantization_spec.html#coreai_opt.quantization.default_weight_quantization_spec">[docs]</a>
-</span><span data-line="752"><span class="k">def</span><span class="w"> </span><span class="nf">default_weight_quantization_spec</span><span class="p">()</span> <span class="o">-&gt;</span> <span class="n">QuantizationSpec</span><span class="p">:</span>
-</span><span data-line="753">    <span class="k">return</span> <span class="n">QuantizationSpec</span><span class="p">(</span>
-</span><span data-line="754">        <span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">int8</span><span class="p">,</span>
-</span><span data-line="755">        <span class="n">qscheme</span><span class="o">=</span><span class="s2">"symmetric"</span><span class="p">,</span>
-</span><span data-line="756">        <span class="n">granularity</span><span class="o">=</span><span class="n">PerChannelGranularity</span><span class="p">(</span><span class="n">axis</span><span class="o">=</span><span class="mi">0</span><span class="p">),</span>
-</span><span data-line="757">        <span class="n">fake_quantize_cls</span><span class="o">=</span><span class="s2">"default"</span><span class="p">,</span>
-</span><span data-line="758">        <span class="n">qparam_calculator_cls</span><span class="o">=</span><span class="s2">"static"</span><span class="p">,</span>
-</span><span data-line="759">        <span class="n">range_calculator_cls</span><span class="o">=</span><span class="s2">"minmax"</span><span class="p">,</span>
-</span><span data-line="760">    <span class="p">)</span></div>
+</span><span data-line="757"><span class="k">def</span><span class="w"> </span><span class="nf">default_weight_quantization_spec</span><span class="p">()</span> <span class="o">-&gt;</span> <span class="n">QuantizationSpec</span><span class="p">:</span>
+</span><span data-line="758">    <span class="k">return</span> <span class="n">QuantizationSpec</span><span class="p">(</span>
+</span><span data-line="759">        <span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">int8</span><span class="p">,</span>
+</span><span data-line="760">        <span class="n">qscheme</span><span class="o">=</span><span class="s2">"symmetric"</span><span class="p">,</span>
+</span><span data-line="761">        <span class="n">granularity</span><span class="o">=</span><span class="n">PerChannelGranularity</span><span class="p">(</span><span class="n">axis</span><span class="o">=</span><span class="mi">0</span><span class="p">),</span>
+</span><span data-line="762">        <span class="n">fake_quantize_cls</span><span class="o">=</span><span class="s2">"default"</span><span class="p">,</span>
+</span><span data-line="763">        <span class="n">qparam_calculator_cls</span><span class="o">=</span><span class="s2">"static"</span><span class="p">,</span>
+</span><span data-line="764">        <span class="n">range_calculator_cls</span><span class="o">=</span><span class="s2">"minmax"</span><span class="p">,</span>
+</span><span data-line="765">    <span class="p">)</span></div>
 
-</span><span data-line="761">
-</span><span data-line="762">
+</span><span data-line="766">
+</span><span data-line="767">
 <div class="viewcode-block" id="default_activation_quantization_spec">
 <a class="viewcode-back" href="../../../../api/generated/coreai_opt.quantization.spec.default_activation_quantization_spec.html#coreai_opt.quantization.default_activation_quantization_spec">[docs]</a>
-</span><span data-line="763"><span class="k">def</span><span class="w"> </span><span class="nf">default_activation_quantization_spec</span><span class="p">()</span> <span class="o">-&gt;</span> <span class="n">QuantizationSpec</span><span class="p">:</span>
-</span><span data-line="764">    <span class="k">return</span> <span class="n">QuantizationSpec</span><span class="p">(</span>
-</span><span data-line="765">        <span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">int8</span><span class="p">,</span>
-</span><span data-line="766">        <span class="n">qscheme</span><span class="o">=</span><span class="s2">"symmetric"</span><span class="p">,</span>
-</span><span data-line="767">        <span class="n">granularity</span><span class="o">=</span><span class="n">PerTensorGranularity</span><span class="p">(),</span>
-</span><span data-line="768">        <span class="n">fake_quantize_cls</span><span class="o">=</span><span class="s2">"default"</span><span class="p">,</span>
-</span><span data-line="769">        <span class="n">qparam_calculator_cls</span><span class="o">=</span><span class="s2">"moving_average"</span><span class="p">,</span>
-</span><span data-line="770">        <span class="n">range_calculator_cls</span><span class="o">=</span><span class="s2">"minmax"</span><span class="p">,</span>
-</span><span data-line="771">    <span class="p">)</span></div>
+</span><span data-line="768"><span class="k">def</span><span class="w"> </span><span class="nf">default_activation_quantization_spec</span><span class="p">()</span> <span class="o">-&gt;</span> <span class="n">QuantizationSpec</span><span class="p">:</span>
+</span><span data-line="769">    <span class="k">return</span> <span class="n">QuantizationSpec</span><span class="p">(</span>
+</span><span data-line="770">        <span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">int8</span><span class="p">,</span>
+</span><span data-line="771">        <span class="n">qscheme</span><span class="o">=</span><span class="s2">"symmetric"</span><span class="p">,</span>
+</span><span data-line="772">        <span class="n">granularity</span><span class="o">=</span><span class="n">PerTensorGranularity</span><span class="p">(),</span>
+</span><span data-line="773">        <span class="n">fake_quantize_cls</span><span class="o">=</span><span class="s2">"default"</span><span class="p">,</span>
+</span><span data-line="774">        <span class="n">qparam_calculator_cls</span><span class="o">=</span><span class="s2">"moving_average"</span><span class="p">,</span>
+</span><span data-line="775">        <span class="n">range_calculator_cls</span><span class="o">=</span><span class="s2">"minmax"</span><span class="p">,</span>
+</span><span data-line="776">    <span class="p">)</span></div>
 
 </span></pre></div>
         </article><button class="back-to-top" type="button">

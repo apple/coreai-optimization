@@ -272,28 +272,29 @@ Quantization configuration classes and execution mode.
 
 Quantization specs, schemes, granularity classes, and parameter calculators.
 
-| [`coreai_opt.quantization.spec.DynamicQParamsCalculator`](generated/coreai_opt.quantization.spec.DynamicQParamsCalculator.md#coreai_opt.quantization.spec.DynamicQParamsCalculator)(...)                                  | Dynamically computes scale/zero-point/minval from the current tensor every forward.                 |
-|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|-----------------------------------------------------------------------------------------------------|
-| [`coreai_opt.quantization.spec.GlobalMinMaxQParamsCalculator`](generated/coreai_opt.quantization.spec.GlobalMinMaxQParamsCalculator.md#coreai_opt.quantization.spec.GlobalMinMaxQParamsCalculator)(...)                   | Computes scale and zero point by tracking the running min/max.                                      |
-| [`coreai_opt.quantization.spec.MinMaxRangeCalculator`](generated/coreai_opt.quantization.spec.MinMaxRangeCalculator.md#coreai_opt.quantization.spec.MinMaxRangeCalculator)(...)                                           | Range calculator that computes the range of a given tensor as the min and max values of the tensor. |
-| [`coreai_opt.quantization.spec.MovingAverageQParamsCalculator`](generated/coreai_opt.quantization.spec.MovingAverageQParamsCalculator.md#coreai_opt.quantization.spec.MovingAverageQParamsCalculator)(...)                | Computes the scale and zero point using a moving average of the range.                              |
-| [`coreai_opt.quantization.spec.PerBlockGranularity`](generated/coreai_opt.quantization.spec.PerBlockGranularity.md#coreai_opt.quantization.spec.PerBlockGranularity)                                                      | Per-block quantization granularity.                                                                 |
-| [`coreai_opt.quantization.spec.PerChannelGranularity`](generated/coreai_opt.quantization.spec.PerChannelGranularity.md#coreai_opt.quantization.spec.PerChannelGranularity)                                                | Per-channel quantization granularity.                                                               |
-| [`coreai_opt.quantization.spec.PerTensorGranularity`](generated/coreai_opt.quantization.spec.PerTensorGranularity.md#coreai_opt.quantization.spec.PerTensorGranularity)                                                   | Per-tensor quantization granularity.                                                                |
-| [`coreai_opt.quantization.spec.QParamsCalculatorBase`](generated/coreai_opt.quantization.spec.QParamsCalculatorBase.md#coreai_opt.quantization.spec.QParamsCalculatorBase)(...)                                           | Abstract base for qparams calculators — common configuration and helpers.                           |
-| [`coreai_opt.quantization.spec.QuantizationComponentFactory`](generated/coreai_opt.quantization.spec.QuantizationComponentFactory.md#coreai_opt.quantization.spec.QuantizationComponentFactory)()                         | Factory class for creating quantization components from QuantizationSpec.                           |
-| [`coreai_opt.quantization.spec.QuantizationFormulation`](generated/coreai_opt.quantization.spec.QuantizationFormulation.md#coreai_opt.quantization.spec.QuantizationFormulation)(value)                                   | Formula used to map between quantized integers and dequantized values.                              |
-| [`coreai_opt.quantization.spec.QuantizationGranularity`](generated/coreai_opt.quantization.spec.QuantizationGranularity.md#coreai_opt.quantization.spec.QuantizationGranularity)                                          | Base class for quantization granularity specifications.                                             |
-| [`coreai_opt.quantization.spec.QuantizationScheme`](generated/coreai_opt.quantization.spec.QuantizationScheme.md#coreai_opt.quantization.spec.QuantizationScheme)(value)                                                  |                                                                                                     |
-| [`coreai_opt.quantization.spec.RangeCalculatorBase`](generated/coreai_opt.quantization.spec.RangeCalculatorBase.md#coreai_opt.quantization.spec.RangeCalculatorBase)(...)                                                 | Base class and registry for classes used to compute the range of a given tensor.                    |
-| [`coreai_opt.quantization.spec.RunningRangeMixin`](generated/coreai_opt.quantization.spec.RunningRangeMixin.md#coreai_opt.quantization.spec.RunningRangeMixin)(...)                                                       | Mixin for calculators that maintain running min/max range buffers.                                  |
-| [`coreai_opt.quantization.spec.StatefulQParamsCalculatorBase`](generated/coreai_opt.quantization.spec.StatefulQParamsCalculatorBase.md#coreai_opt.quantization.spec.StatefulQParamsCalculatorBase)(...)                   | Stateful base: maintains scale/zero_point/minval as nn.Module buffers across forwards.              |
-| [`coreai_opt.quantization.spec.StatelessQParamsCalculatorBase`](generated/coreai_opt.quantization.spec.StatelessQParamsCalculatorBase.md#coreai_opt.quantization.spec.StatelessQParamsCalculatorBase)(...)                | Stateless base: no cached qparams; recomputed every forward.                                        |
-| [`coreai_opt.quantization.spec.StaticQParamsCalculator`](generated/coreai_opt.quantization.spec.StaticQParamsCalculator.md#coreai_opt.quantization.spec.StaticQParamsCalculator)(...)                                     | Computes scale/zero-point/minval using min/max values from the current tensor.                      |
-| [`coreai_opt.quantization.spec.default_activation_quantization_spec`](generated/coreai_opt.quantization.spec.default_activation_quantization_spec.md#coreai_opt.quantization.spec.default_activation_quantization_spec)() |                                                                                                     |
-| [`coreai_opt.quantization.spec.default_weight_quantization_spec`](generated/coreai_opt.quantization.spec.default_weight_quantization_spec.md#coreai_opt.quantization.spec.default_weight_quantization_spec)()             |                                                                                                     |
-| [`coreai_opt.quantization.spec.fp4_forward`](generated/coreai_opt.quantization.spec.fp4_forward.md#coreai_opt.quantization.spec.fp4_forward)(tensor)                                                                      | Round to the nearest FP4 E2M1 value, returned in fp32.                                              |
-| [`coreai_opt.quantization.spec.resolve_block_sizes`](generated/coreai_opt.quantization.spec.resolve_block_sizes.md#coreai_opt.quantization.spec.resolve_block_sizes)(...)                                                 | Resolve a per-axis block partition against the shape it applies to.                                 |
+| [`coreai_opt.quantization.spec.DynamicQParamsCalculator`](generated/coreai_opt.quantization.spec.DynamicQParamsCalculator.md#coreai_opt.quantization.spec.DynamicQParamsCalculator)(...)                                  | Dynamically computes scale/zero-point/minval from the current tensor every forward.                                                                        |
+|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| [`coreai_opt.quantization.spec.GlobalMinMaxQParamsCalculator`](generated/coreai_opt.quantization.spec.GlobalMinMaxQParamsCalculator.md#coreai_opt.quantization.spec.GlobalMinMaxQParamsCalculator)(...)                   | Computes scale and zero point by tracking the running min/max.                                                                                             |
+| [`coreai_opt.quantization.spec.MSEQParamsCalculator`](generated/coreai_opt.quantization.spec.MSEQParamsCalculator.md#coreai_opt.quantization.spec.MSEQParamsCalculator)(...)                                              | Computes the scale and offset minimizing the squared quantization error of each quantization block, instead of deriving them from the block's min and max. |
+| [`coreai_opt.quantization.spec.MinMaxRangeCalculator`](generated/coreai_opt.quantization.spec.MinMaxRangeCalculator.md#coreai_opt.quantization.spec.MinMaxRangeCalculator)(...)                                           | Range calculator that computes the range of a given tensor as the min and max values of the tensor.                                                        |
+| [`coreai_opt.quantization.spec.MovingAverageQParamsCalculator`](generated/coreai_opt.quantization.spec.MovingAverageQParamsCalculator.md#coreai_opt.quantization.spec.MovingAverageQParamsCalculator)(...)                | Computes the scale and zero point using a moving average of the range.                                                                                     |
+| [`coreai_opt.quantization.spec.PerBlockGranularity`](generated/coreai_opt.quantization.spec.PerBlockGranularity.md#coreai_opt.quantization.spec.PerBlockGranularity)                                                      | Per-block quantization granularity.                                                                                                                        |
+| [`coreai_opt.quantization.spec.PerChannelGranularity`](generated/coreai_opt.quantization.spec.PerChannelGranularity.md#coreai_opt.quantization.spec.PerChannelGranularity)                                                | Per-channel quantization granularity.                                                                                                                      |
+| [`coreai_opt.quantization.spec.PerTensorGranularity`](generated/coreai_opt.quantization.spec.PerTensorGranularity.md#coreai_opt.quantization.spec.PerTensorGranularity)                                                   | Per-tensor quantization granularity.                                                                                                                       |
+| [`coreai_opt.quantization.spec.QParamsCalculatorBase`](generated/coreai_opt.quantization.spec.QParamsCalculatorBase.md#coreai_opt.quantization.spec.QParamsCalculatorBase)(...)                                           | Abstract base for qparams calculators — common configuration and helpers.                                                                                  |
+| [`coreai_opt.quantization.spec.QuantizationComponentFactory`](generated/coreai_opt.quantization.spec.QuantizationComponentFactory.md#coreai_opt.quantization.spec.QuantizationComponentFactory)()                         | Factory class for creating quantization components from QuantizationSpec.                                                                                  |
+| [`coreai_opt.quantization.spec.QuantizationFormulation`](generated/coreai_opt.quantization.spec.QuantizationFormulation.md#coreai_opt.quantization.spec.QuantizationFormulation)(value)                                   | Formula used to map between quantized integers and dequantized values.                                                                                     |
+| [`coreai_opt.quantization.spec.QuantizationGranularity`](generated/coreai_opt.quantization.spec.QuantizationGranularity.md#coreai_opt.quantization.spec.QuantizationGranularity)                                          | Base class for quantization granularity specifications.                                                                                                    |
+| [`coreai_opt.quantization.spec.QuantizationScheme`](generated/coreai_opt.quantization.spec.QuantizationScheme.md#coreai_opt.quantization.spec.QuantizationScheme)(value)                                                  |                                                                                                                                                            |
+| [`coreai_opt.quantization.spec.RangeCalculatorBase`](generated/coreai_opt.quantization.spec.RangeCalculatorBase.md#coreai_opt.quantization.spec.RangeCalculatorBase)(...)                                                 | Base class and registry for classes used to compute the range of a given tensor.                                                                           |
+| [`coreai_opt.quantization.spec.RunningRangeMixin`](generated/coreai_opt.quantization.spec.RunningRangeMixin.md#coreai_opt.quantization.spec.RunningRangeMixin)(...)                                                       | Mixin for calculators that maintain running min/max range buffers.                                                                                         |
+| [`coreai_opt.quantization.spec.StatefulQParamsCalculatorBase`](generated/coreai_opt.quantization.spec.StatefulQParamsCalculatorBase.md#coreai_opt.quantization.spec.StatefulQParamsCalculatorBase)(...)                   | Stateful base: maintains scale/zero_point/minval as nn.Module buffers across forwards.                                                                     |
+| [`coreai_opt.quantization.spec.StatelessQParamsCalculatorBase`](generated/coreai_opt.quantization.spec.StatelessQParamsCalculatorBase.md#coreai_opt.quantization.spec.StatelessQParamsCalculatorBase)(...)                | Stateless base: no cached qparams; recomputed every forward.                                                                                               |
+| [`coreai_opt.quantization.spec.StaticQParamsCalculator`](generated/coreai_opt.quantization.spec.StaticQParamsCalculator.md#coreai_opt.quantization.spec.StaticQParamsCalculator)(...)                                     | Computes scale/zero-point/minval using min/max values from the current tensor.                                                                             |
+| [`coreai_opt.quantization.spec.default_activation_quantization_spec`](generated/coreai_opt.quantization.spec.default_activation_quantization_spec.md#coreai_opt.quantization.spec.default_activation_quantization_spec)() |                                                                                                                                                            |
+| [`coreai_opt.quantization.spec.default_weight_quantization_spec`](generated/coreai_opt.quantization.spec.default_weight_quantization_spec.md#coreai_opt.quantization.spec.default_weight_quantization_spec)()             |                                                                                                                                                            |
+| [`coreai_opt.quantization.spec.fp4_forward`](generated/coreai_opt.quantization.spec.fp4_forward.md#coreai_opt.quantization.spec.fp4_forward)(tensor)                                                                      | Round to the nearest FP4 E2M1 value, returned in fp32.                                                                                                     |
+| [`coreai_opt.quantization.spec.resolve_block_sizes`](generated/coreai_opt.quantization.spec.resolve_block_sizes.md#coreai_opt.quantization.spec.resolve_block_sizes)(...)                                                 | Resolve a per-axis block partition against the shape it applies to.                                                                                        |
 
 ### coreai_opt.quantization.spec.fake_quantize
 
@@ -1263,6 +1264,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <!-- towncrier release notes start -->
 
+## [0.6.0](https://github.com/apple/coreai-optimization/compare/v0.5.0...v0.6.0/) - 2026-12-22
+
+### Added
+
+- Added graph mode support to `coreai_opt.inspection.bits_per_weight` for quantized models.
+- Added `MSEQParamsCalculator` (`qparam_calculator_cls="mse"`), a weight-only qparams calculator for integer quantization specs in eager and graph mode that fits each quantization block’s scale and offset to minimize quantization error instead of using the block’s min/max.
+- In graph-mode quantization, `kv_cache_quant_configs` may map a cache op to a dict of cache names to `KVCacheQuantConfig`s, so caches written by the same op (such as K and V) can be quantized differently. Each key is a regex fullmatched against the names of the op’s inputs, and `"*"` covers the caches no key matches.
+
+### Fixed
+
+- Fix fp16 and bf16 palettized weights with a quantized LUT failing on the Core AI backend, in the finalized model’s forward and in export of Linear layers with bias, because the LUT scale stayed float32.
+
 ## [0.5.0](https://github.com/apple/coreai-optimization/compare/v0.4.0...v0.5.0/) - 2026-11-19
 
 ### Added
@@ -1710,7 +1723,7 @@ We will first take a look at the `QuantizationSpec` class and then through examp
 - `dtype`: dtype of quantized data, e.g. `int8`, `int6`, `int4`, `uint2`, `uint6`, `float8_e4m3fn`, `float4_e2m1fn_x2` etc (default: torch.int8). `int6` and `uint6` are only supported for the Torch backend for now.
 - `qscheme`: symmetric or asymmetric quantization scheme (default: [`QuantizationScheme`](../api/generated/coreai_opt.quantization.spec.QuantizationScheme.md#coreai_opt.quantization.spec.QuantizationScheme).SYMMETRIC). See [Symmetric vs asymmetric quantization](advanced.md#symmetric-vs-asymmetric-quantization) for how these schemes differ.
 - `granularity`: granularity for quantization scales/zp, per-block, per-channel, per-tensor (default: [`PerTensorGranularity()`](../api/generated/coreai_opt.quantization.spec.PerTensorGranularity.md#coreai_opt.quantization.spec.PerTensorGranularity))
-- `qparam_calculator_cls`: algorithm used for calculating scales/zp, e.g. static, global min/max, moving average min/max etc. (defaults: [`MovingAverageQParamsCalculator`](../api/generated/coreai_opt.quantization.spec.MovingAverageQParamsCalculator.md#coreai_opt.quantization.spec.MovingAverageQParamsCalculator) for activations)
+- `qparam_calculator_cls`: algorithm used for calculating scales/zp, e.g. static, global min/max, moving average min/max, MSE (weights only) etc. (defaults: [`StaticQParamsCalculator`](../api/generated/coreai_opt.quantization.spec.StaticQParamsCalculator.md#coreai_opt.quantization.spec.StaticQParamsCalculator) for weights, [`MovingAverageQParamsCalculator`](../api/generated/coreai_opt.quantization.spec.MovingAverageQParamsCalculator.md#coreai_opt.quantization.spec.MovingAverageQParamsCalculator) for activations)
 - `scale_dtype`: dtype for the quantization scale to be used. (Default: None, picked automatically based on quantization `dtype`)
   Example:
 
@@ -3015,7 +3028,7 @@ Each `PalettizationSpec` carries a `training_strategy_spec` field that selects t
 
 `DKMTrainingSpec` exposes the following settings:
 
-- `tau`: Softmax temperature for the soft centroid assignment (default `1e-4`). Smaller values sharpen toward hard k-means; larger values soften it. The loss-minimizing `tau` is model-dependent — **smaller models and lower bit-widths tend to prefer a larger `tau`**. A good starting point is `1e-5` for LLMs and the default `1e-4` for smaller models.
+- `tau`: Softmax temperature for the soft centroid assignment (default `1e-4`). Smaller values sharpen toward hard k-means; larger values soften it. The right `tau` depends on the model and palettization config — **smaller models and lower bit-widths tend to prefer a larger `tau`**, while LLMs often need `1e-5` (or `1e-6`–`3e-6` for scalar palettization). See [Tuning `tau`](overview.md#tuning-tau) for how to choose it.
 - `kmeans_max_iter`: Number of soft-assignment EM iterations per DKM training forward pass (default `3`).
 - `enforce_zero`: If `True`, pins the centroid nearest the origin to exactly zero (default `False`). Useful for joint pruning and palettization.
 - `zero_threshold`: Numerical-stability floor applied to the softmax assignment weights and per-centroid mass at small `tau` (default `1e-7`).
@@ -5206,25 +5219,25 @@ leading/trailing whitespace.
 
 Compute the average bits-per-weight of a prepared `coreai-opt` model.
 
-Walks the module tree once. For each parametrized weight, the dense original
-tensor is counted at its effective compressed cost (eager mode quantization or
-palettization). Every other directly-owned parameter (biases, norms) and every
-buffer (BatchNorm running stats, RoPE caches, etc.) are counted at their
-full-precision dtype cost, regardless of `persistent=`.
+Walks the module tree once. Each compressed weight is counted at its effective
+compressed cost: eager mode quantization or palettization parametrizations, or
+graph mode weight fake-quantizers. Every other directly-owned parameter (biases,
+norms) and every buffer (BatchNorm running stats, RoPE caches, etc.) are counted
+at their full-precision dtype cost, regardless of `persistent=`.
 
 * **Parameters:**
-  **model** (*torch.nn.Module*) – A full-precision, eager-mode quantized, or
-  palettized prepared model.
+  **model** (*torch.nn.Module*) – A full-precision model, an eager mode quantized or
+  palettized prepared model, or a graph mode quantized prepared model.
 * **Returns:**
   Overall bpw, per-module breakdown, and the total
   number of bits and weights used to derive them.
 * **Return type:**
   [BitsPerWeightResult](coreai_opt.inspection.BitsPerWeightResult.md#coreai_opt.inspection.BitsPerWeightResult)
 * **Raises:**
-  **NotImplementedError** – If `model` is a graph-mode prepared model (a
-      `torch.fx.GraphModule`) or a `torch.export.ExportedProgram`, or if it
-      contains a weight compression whose storage cost this utility cannot
-      compute.
+  **NotImplementedError** – If `model` is a `torch.export.ExportedProgram`, a
+      `torch.fx.GraphModule` not returned by `prepare()` (for example a
+      finalized one), or if it contains a weight compression whose storage
+      cost this utility cannot compute.
 
 
 # coreai_opt.palettization.KMeansPalettizer.html.md
@@ -7275,7 +7288,8 @@ and register the class using the decorator
 registered class in qparam_calculator_cls.
 If float_range is provided, the “default”, “static”, and
 “moving_average” qparam calculators will take it into account when
-computing scale and zero point.
+computing scale and zero point. The “mse” calculator requires the
+default float_range.
 Valid inputs:
 
 - “default”: Context-aware default:
@@ -7285,6 +7299,10 @@ Valid inputs:
   most recent calibration sample only
 - “moving_average”: Uses exponential moving average for stability
 - “global_minmax”: Tracks running min/max across all calibration samples
+- “mse”: Fits the scale and offset of each block to minimize quantization
+  error instead of using the block’s min/max. Weight quantization only, for
+  integer dtypes with scale_dtype=None. It does not always outperform “static”,
+  so treat it as another option to try when tuning a config.
 - “dynamic”: Computes scale/zero/minval point on each forward pass from the
   current tensor — no calibration. Only valid for activation quantization
   (rejected by the factory for weights/LUT). Not supported with
@@ -7815,11 +7833,16 @@ Default: ExecutionMode.GRAPH
 * **Type:**
   [ExecutionMode](coreai_opt.quantization.ExecutionMode.md#coreai_opt.quantization.ExecutionMode) | str
 
-#### kv_cache_quant_configs
+### kv_cache_quant_configs (dict[str, KVCacheQuantConfig | dict[str, KVCacheQuantConfig]]
 
-Optional
-mapping from short op-type name (as returned by `get_node_type`,
-to the cache-update op’s `KVCacheQuantConfig`. Each entry enables
+None):
+<br/>
+
+Optional mapping from short op-type name (as returned by `get_node_type`,
+to the cache-update op’s `KVCacheQuantConfig`, or to a dict mapping cache
+names to configs: each key is a regex fullmatched against the names of the
+op’s inputs, and `"*"` covers the caches no key matches. A lone config is
+stored as `{"*": config}`. Each entry enables
 storing the corresponding KV-cache buffer in a quantized dtype: it
 carries the op’s `OpQuantizerConfig` inline and triggers a finalize-side
 rewrite that relocates the dequantize from the op’s input to its
@@ -7827,9 +7850,6 @@ output. Graph mode only; rejected for eager mode by
 `_validate_kv_cache_quant_configs()`. See
 `KVCacheQuantConfig` for details.
 Default: None (no KV-cache buffer quantization)
-
-* **Type:**
-  dict[str, [KVCacheQuantConfig](coreai_opt.quantization.config.KVCacheQuantConfig.md#coreai_opt.quantization.config.KVCacheQuantConfig)] | None
 
 #### set_execution_mode(mode)
 
@@ -8216,6 +8236,71 @@ values; `compute_qparams` discards those entries in favor of `min_val` / `max_va
   tuple[*Tensor*, *Tensor*]
 
 
+# coreai_opt.quantization.spec.MSEQParamsCalculator.html.md
+
+# coreai_opt.quantization.spec.MSEQParamsCalculator
+
+### *class* coreai_opt.quantization.spec.MSEQParamsCalculator(qformulation, \*\*kwargs)
+
+Bases: [`StatefulQParamsCalculatorBase`](coreai_opt.quantization.spec.StatefulQParamsCalculatorBase.md#coreai_opt.quantization.spec.StatefulQParamsCalculatorBase)
+
+Computes the scale and offset minimizing the squared quantization error of each
+quantization block, instead of deriving them from the block’s min and max.
+
+The grid fitted is the one the spec’s `qscheme` and `qformulation` produce at
+quantization time (see `QuantizationSpec.qformulation`):
+
+- asymmetric + MINVAL: free `scale` and `minval`.
+- asymmetric + ZP: free `scale`, integer `zero_point`.
+- symmetric: `scale` only; the offset follows from the formulation.
+
+Like `StaticQParamsCalculator`, qparams come from the current tensor only, so this
+is intended for weights. Requires an integer dtype, `scale_dtype=None` and
+`float_range=[None, None]`.
+
+Per block, the min/max grid is refined by 20 rounds of alternating least
+squares (assign each weight to its nearest level, refit the grid in closed form).
+
+The fit is skipped and the previous qparams are returned when the tensor’s fingerprint
+matches that of the last fit.
+
+This does not always outperform `StaticQParamsCalculator`; treat it as another option
+to try when tuning a config.
+
+* **Parameters:**
+  **qformulation** ([*QuantizationFormulation*](coreai_opt.quantization.spec.QuantizationFormulation.md#coreai_opt.quantization.spec.QuantizationFormulation)) – Formulation of the spec this calculator serves (selects the fitted grid).
+
+#### \_\_init_\_(qformulation, \*\*kwargs)
+
+* **Parameters:**
+  **qformulation** ([*QuantizationFormulation*](coreai_opt.quantization.spec.QuantizationFormulation.md#coreai_opt.quantization.spec.QuantizationFormulation))
+
+### Methods
+
+| [`compute_qparams`](#coreai_opt.quantization.spec.MSEQParamsCalculator.compute_qparams)(tensor, min_val, max_val)   | Fit the grid to `tensor` block by block; `min_val`/`max_val` are unused.   |
+|---------------------------------------------------------------------------------------------------------------------|----------------------------------------------------------------------------|
+| `extra_repr`()                                                                                                      | Return the extra representation of the module.                             |
+| `forward`(tensor)                                                                                                   | Compute qparams from `tensor`; cache to buffers; return.                   |
+| `get_class`(key)                                                                                                    |                                                                            |
+| `get_qparams`()                                                                                                     | Return the computed scale, zero point and minval.                          |
+| `list_registry_keys`()                                                                                              |                                                                            |
+| `list_registry_values`()                                                                                            |                                                                            |
+| `register`(key)                                                                                                     | Register a virtual subclass of an ABC.                                     |
+| `resolve`(data)                                                                                                     | Resolve a string key or class type against this registry.                  |
+| `set_export_mode`([enabled])                                                                                        |                                                                            |
+
+#### compute_qparams(tensor, min_val, max_val)
+
+Fit the grid to `tensor` block by block; `min_val`/`max_val` are unused.
+
+* **Parameters:**
+  * **tensor** (*Tensor*)
+  * **min_val** (*Tensor*)
+  * **max_val** (*Tensor*)
+* **Return type:**
+  tuple[*Tensor*, *Tensor* | None, *Tensor* | None]
+
+
 # coreai_opt.quantization.spec.MinMaxRangeCalculator.html.md
 
 # coreai_opt.quantization.spec.MinMaxRangeCalculator
@@ -8419,6 +8504,10 @@ Concrete subclasses inherit from either:
   export.
 
 Subclasses must implement `forward(tensor) -> (scale, zero_point, minval)`.
+Range statistics (`min_val`/`max_val`, `running_min`/`running_max`) are
+kept in `torch.float32`. `scale` and `minval` are stored and returned in
+`tensor.dtype` (except `scale_dtype=torch.float8_e8m0fnu`, where `scale`
+stays in `torch.float32` until export), and `zero_point` in `torch.int32`.
 
 * **Parameters:**
   * **dtype** (*torch.dtype*)
@@ -9952,14 +10041,14 @@ The returned [`BitsPerWeightResult`](../api/generated/coreai_opt.inspection.Bits
 
 The utility supports:
 
-- **Eager-mode integer weight quantization**: any spec-supported integer dtype, any quantization scheme (symmetric or asymmetric), at any granularity.
-- **Eager-mode floating-point weight quantization**: FP8 (`e4m3`, `e5m2`) and FP4 (`e2m1`).
+- **Integer weight quantization** in eager and graph mode: any spec-supported integer dtype, any quantization scheme (symmetric or asymmetric), at any granularity.
+- **Floating-point weight quantization** in eager and graph mode: FP8 (`e4m3`, `e5m2`) and FP4 (`e2m1`).
 - **Palettization** at any spec-supported `n_bits`, including a quantized LUT.
 
 Sub-byte payloads and zero-points are packed at `n_bits` with no padding.
 
 #### NOTE
-Sparsity (pruning) and models quantized using graph mode (`ExecutionMode.GRAPH`) are currently not supported.
+Sparsity (pruning) is currently not supported.
 
 #### NOTE
 This is an analytical estimate computed on a *prepared* `coreai-opt` model and as such does not reflect the exported asset size of any [`finalize()` backend](../introduction/integration_coreai.md). Passing a finalized model to the utility is not supported.
@@ -11381,6 +11470,27 @@ finalized_model = palettizer.finalize(...)
 DKM works with `PATSchedule` as well. A schedule decides when a module’s palettizer becomes active, while the training strategy decides what that palettizer’s forward pass does once it is. For example, you can leave DKM modules unpalettized for the first few hundred steps and then turn on soft-assignment training. To do this, set `pat_schedule` on the module config and call `palettizer.step()` in the training loop as described in [Using PATSchedule](#using-patschedule). Unlike with the default strategy, a DKM weight keeps updating after its palettizer is enabled, because gradients flow through the soft assignment.
 
 As `training_strategy_spec` is part of `PalettizationSpec`, which in turn can be configured on a per-op or module basis in `KMeansPalettizerConfig`, users may choose to enable DKM for a subset of palettized weights in the model while leaving another portion of palettized weights using non-DKM `Vanilla K-means`.
+
+### Tuning `tau`
+
+`tau` (the softmax temperature on `DKMTrainingSpec`) controls how “soft” or “hard” weight-to-centroid assignments are during DKM training. Its sweet spot depends on the model, weight scale, and palettization config (such as bit-width and scalar vs. vector clustering), and the default (`1e-4`) is often too large for LLMs — especially with scalar palettization.
+
+![Illustration of how small, medium, and large tau distribute softmax assignment weightage across four centroids for a weight near c2](palettization/images/dkm_tau_assignment.svg)
+
+The core tradeoff is **learnability vs. fidelity to hard palettization**: a larger `tau` gives weights stronger, smoother gradients so they can adjust during training, but pulls the soft-assigned weights further away from the one-hot, hard-assigned weights used at evaluation and deployment. Conversely, a smaller `tau` stays close to hard palettization, but leaves most weights with little gradient signal to move.
+
+- **If `tau` is too large:** Training blends weights across multiple centroids, so the model being trained looks very different from the hard-assigned model used at evaluation and deployment. Training can also pull the centroids away from a good hard-assignment codebook, causing evaluation loss and accuracy to degrade even while the training loss looks healthy.
+- **If `tau` is too small:** DKM behaves almost like hard-assigned palettization. Training and evaluation losses match closely, but gradients vanish for almost all weights, so the model barely improves over training.
+
+![Conceptual comparison of DKM soft training-mode vs. hard evaluation loss and task accuracy when tau is too small, just right, or too large](palettization/images/dkm_tau_regimes.svg)
+
+**How to choose `tau`:** Aim for the **largest `tau` where the soft training loss and hard evaluation loss stay roughly aligned** as training progresses.
+
+In practice, log periodic hard-mode evaluations (outside `palettizer.training_mode()`, or with the model in `eval()` mode) alongside your soft training loss (e.g., KL divergence in knowledge distillation):
+
+1. Start with `1e-4` (or `1e-5` for LLMs).
+2. If the soft training loss is noticeably lower than the hard evaluation loss — or if the hard loss rises while the soft loss drops — `tau` is too large. Reduce it (e.g., by 3x–10x) until the two losses track each other in magnitude.
+3. Once the two losses track each other, prefer the largest `tau` in that range. If accuracy barely improves over training, `tau` may be too small — try increasing it while keeping the losses aligned.
 
 
 # palettization_troubleshooting.html.md

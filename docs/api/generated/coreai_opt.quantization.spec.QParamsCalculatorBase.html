@@ -233,6 +233,7 @@ data-aria-dark="Switch to auto color mode">
 <li class="toctree-l2"><a class="reference internal" href="coreai_opt.quantization.config.QATSchedule.html">coreai_opt.quantization.config.QATSchedule</a></li>
 <li class="toctree-l2"><a class="reference internal" href="coreai_opt.quantization.spec.DynamicQParamsCalculator.html">coreai_opt.quantization.spec.DynamicQParamsCalculator</a></li>
 <li class="toctree-l2"><a class="reference internal" href="coreai_opt.quantization.spec.GlobalMinMaxQParamsCalculator.html">coreai_opt.quantization.spec.GlobalMinMaxQParamsCalculator</a></li>
+<li class="toctree-l2"><a class="reference internal" href="coreai_opt.quantization.spec.MSEQParamsCalculator.html">coreai_opt.quantization.spec.MSEQParamsCalculator</a></li>
 <li class="toctree-l2"><a class="reference internal" href="coreai_opt.quantization.spec.MinMaxRangeCalculator.html">coreai_opt.quantization.spec.MinMaxRangeCalculator</a></li>
 <li class="toctree-l2"><a class="reference internal" href="coreai_opt.quantization.spec.MovingAverageQParamsCalculator.html">coreai_opt.quantization.spec.MovingAverageQParamsCalculator</a></li>
 <li class="toctree-l2"><a class="reference internal" href="coreai_opt.quantization.spec.PerBlockGranularity.html">coreai_opt.quantization.spec.PerBlockGranularity</a></li>
@@ -360,7 +361,11 @@ forward; used by Dynamic. <code class="docutils literal notranslate"><span class
 detect this subclass to keep the observer always on and to reject
 export.</p></li>
 </ul>
-<p>Subclasses must implement <code class="docutils literal notranslate"><span class="pre">forward(tensor)</span> <span class="pre">-&gt;</span> <span class="pre">(scale,</span> <span class="pre">zero_point,</span> <span class="pre">minval)</span></code>.</p>
+<p>Subclasses must implement <code class="docutils literal notranslate"><span class="pre">forward(tensor)</span> <span class="pre">-&gt;</span> <span class="pre">(scale,</span> <span class="pre">zero_point,</span> <span class="pre">minval)</span></code>.
+Range statistics (<code class="docutils literal notranslate"><span class="pre">min_val</span></code>/<code class="docutils literal notranslate"><span class="pre">max_val</span></code>, <code class="docutils literal notranslate"><span class="pre">running_min</span></code>/<code class="docutils literal notranslate"><span class="pre">running_max</span></code>) are
+kept in <code class="docutils literal notranslate"><span class="pre">torch.float32</span></code>. <code class="docutils literal notranslate"><span class="pre">scale</span></code> and <code class="docutils literal notranslate"><span class="pre">minval</span></code> are stored and returned in
+<code class="docutils literal notranslate"><span class="pre">tensor.dtype</span></code> (except <code class="docutils literal notranslate"><span class="pre">scale_dtype=torch.float8_e8m0fnu</span></code>, where <code class="docutils literal notranslate"><span class="pre">scale</span></code>
+stays in <code class="docutils literal notranslate"><span class="pre">torch.float32</span></code> until export), and <code class="docutils literal notranslate"><span class="pre">zero_point</span></code> in <code class="docutils literal notranslate"><span class="pre">torch.int32</span></code>.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
 <dd class="field-odd"><ul class="simple">

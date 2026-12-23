@@ -233,6 +233,7 @@ data-aria-dark="Switch to auto color mode">
 <li class="toctree-l2"><a class="reference internal" href="../api/generated/coreai_opt.quantization.config.QATSchedule.html">coreai_opt.quantization.config.QATSchedule</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../api/generated/coreai_opt.quantization.spec.DynamicQParamsCalculator.html">coreai_opt.quantization.spec.DynamicQParamsCalculator</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../api/generated/coreai_opt.quantization.spec.GlobalMinMaxQParamsCalculator.html">coreai_opt.quantization.spec.GlobalMinMaxQParamsCalculator</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../api/generated/coreai_opt.quantization.spec.MSEQParamsCalculator.html">coreai_opt.quantization.spec.MSEQParamsCalculator</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../api/generated/coreai_opt.quantization.spec.MinMaxRangeCalculator.html">coreai_opt.quantization.spec.MinMaxRangeCalculator</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../api/generated/coreai_opt.quantization.spec.MovingAverageQParamsCalculator.html">coreai_opt.quantization.spec.MovingAverageQParamsCalculator</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../api/generated/coreai_opt.quantization.spec.PerBlockGranularity.html">coreai_opt.quantization.spec.PerBlockGranularity</a></li>
@@ -434,14 +435,14 @@ data-aria-dark="Switch to auto color mode">
 <p>The returned <a class="reference internal" href="../api/generated/coreai_opt.inspection.BitsPerWeightResult.html#coreai_opt.inspection.BitsPerWeightResult" title="coreai_opt.inspection.BitsPerWeightResult"><code class="xref py py-class docutils literal notranslate"><span class="pre">BitsPerWeightResult</span></code></a> also exposes <code class="docutils literal notranslate"><span class="pre">per_module_map</span></code>, a mapping from module name to the module’s own average BPW, which is useful for inspecting how bits are distributed across different parts of the model.</p>
 <p>The utility supports:</p>
 <ul class="simple">
-<li><p><strong>Eager-mode integer weight quantization</strong>: any spec-supported integer dtype, any quantization scheme (symmetric or asymmetric), at any granularity.</p></li>
-<li><p><strong>Eager-mode floating-point weight quantization</strong>: FP8 (<code class="docutils literal notranslate"><span class="pre">e4m3</span></code>, <code class="docutils literal notranslate"><span class="pre">e5m2</span></code>) and FP4 (<code class="docutils literal notranslate"><span class="pre">e2m1</span></code>).</p></li>
+<li><p><strong>Integer weight quantization</strong> in eager and graph mode: any spec-supported integer dtype, any quantization scheme (symmetric or asymmetric), at any granularity.</p></li>
+<li><p><strong>Floating-point weight quantization</strong> in eager and graph mode: FP8 (<code class="docutils literal notranslate"><span class="pre">e4m3</span></code>, <code class="docutils literal notranslate"><span class="pre">e5m2</span></code>) and FP4 (<code class="docutils literal notranslate"><span class="pre">e2m1</span></code>).</p></li>
 <li><p><strong>Palettization</strong> at any spec-supported <code class="docutils literal notranslate"><span class="pre">n_bits</span></code>, including a quantized LUT.</p></li>
 </ul>
 <p>Sub-byte payloads and zero-points are packed at <code class="docutils literal notranslate"><span class="pre">n_bits</span></code> with no padding.</p>
 <div class="admonition note">
 <p class="admonition-title">Note</p>
-<p>Sparsity (pruning) and models quantized using graph mode (<code class="docutils literal notranslate"><span class="pre">ExecutionMode.GRAPH</span></code>) are currently not supported.</p>
+<p>Sparsity (pruning) is currently not supported.</p>
 </div>
 <div class="admonition note">
 <p class="admonition-title">Note</p>

@@ -9,6 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <!-- towncrier release notes start -->
 
+## [0.6.0](https://github.com/apple/coreai-optimization/compare/v0.5.0...v0.6.0/) - 2026-12-22
+
+### Added
+
+- Added graph mode support to `coreai_opt.inspection.bits_per_weight` for quantized models.
+- Added `MSEQParamsCalculator` (`qparam_calculator_cls="mse"`), a weight-only qparams calculator for integer quantization specs in eager and graph mode that fits each quantization block’s scale and offset to minimize quantization error instead of using the block’s min/max.
+- In graph-mode quantization, `kv_cache_quant_configs` may map a cache op to a dict of cache names to `KVCacheQuantConfig`s, so caches written by the same op (such as K and V) can be quantized differently. Each key is a regex fullmatched against the names of the op’s inputs, and `"*"` covers the caches no key matches.
+
+### Fixed
+
+- Fix fp16 and bf16 palettized weights with a quantized LUT failing on the Core AI backend, in the finalized model’s forward and in export of Linear layers with bias, because the LUT scale stayed float32.
+
 ## [0.5.0](https://github.com/apple/coreai-optimization/compare/v0.4.0...v0.5.0/) - 2026-11-19
 
 ### Added

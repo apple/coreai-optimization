@@ -237,6 +237,7 @@ Quantization specs, schemes, granularity classes, and parameter calculators.
 
    coreai_opt.quantization.spec.DynamicQParamsCalculator
    coreai_opt.quantization.spec.GlobalMinMaxQParamsCalculator
+   coreai_opt.quantization.spec.MSEQParamsCalculator
    coreai_opt.quantization.spec.MinMaxRangeCalculator
    coreai_opt.quantization.spec.MovingAverageQParamsCalculator
    coreai_opt.quantization.spec.PerBlockGranularity

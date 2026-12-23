@@ -206,7 +206,8 @@ and register the class using the decorator
 registered class in qparam_calculator_cls.
 If float_range is provided, the “default”, “static”, and
 “moving_average” qparam calculators will take it into account when
-computing scale and zero point.
+computing scale and zero point. The “mse” calculator requires the
+default float_range.
 Valid inputs:
 
 - “default”: Context-aware default:
@@ -216,6 +217,10 @@ Valid inputs:
   most recent calibration sample only
 - “moving_average”: Uses exponential moving average for stability
 - “global_minmax”: Tracks running min/max across all calibration samples
+- “mse”: Fits the scale and offset of each block to minimize quantization
+  error instead of using the block’s min/max. Weight quantization only, for
+  integer dtypes with scale_dtype=None. It does not always outperform “static”,
+  so treat it as another option to try when tuning a config.
 - “dynamic”: Computes scale/zero/minval point on each forward pass from the
   current tensor — no calibration. Only valid for activation quantization
   (rejected by the factory for weights/LUT). Not supported with

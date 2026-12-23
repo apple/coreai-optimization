@@ -1,0 +1,31 @@
+﻿coreai\_opt.quantization.spec.MSEQParamsCalculator
+==================================================
+
+.. currentmodule:: coreai_opt.quantization.spec
+
+.. autoclass:: MSEQParamsCalculator
+
+   
+   .. automethod:: __init__
+
+   
+   .. rubric:: Methods
+
+   .. autosummary::
+   
+      ~MSEQParamsCalculator.compute_qparams
+      ~MSEQParamsCalculator.extra_repr
+      ~MSEQParamsCalculator.forward
+      ~MSEQParamsCalculator.get_class
+      ~MSEQParamsCalculator.get_qparams
+      ~MSEQParamsCalculator.list_registry_keys
+      ~MSEQParamsCalculator.list_registry_values
+      ~MSEQParamsCalculator.register
+      ~MSEQParamsCalculator.resolve
+      ~MSEQParamsCalculator.set_export_mode
+   
+   
+
+   
+   
+   

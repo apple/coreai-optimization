@@ -233,6 +233,7 @@ data-aria-dark="Switch to auto color mode">
 <li class="toctree-l2"><a class="reference internal" href="coreai_opt.quantization.config.QATSchedule.html">coreai_opt.quantization.config.QATSchedule</a></li>
 <li class="toctree-l2"><a class="reference internal" href="coreai_opt.quantization.spec.DynamicQParamsCalculator.html">coreai_opt.quantization.spec.DynamicQParamsCalculator</a></li>
 <li class="toctree-l2"><a class="reference internal" href="coreai_opt.quantization.spec.GlobalMinMaxQParamsCalculator.html">coreai_opt.quantization.spec.GlobalMinMaxQParamsCalculator</a></li>
+<li class="toctree-l2"><a class="reference internal" href="coreai_opt.quantization.spec.MSEQParamsCalculator.html">coreai_opt.quantization.spec.MSEQParamsCalculator</a></li>
 <li class="toctree-l2"><a class="reference internal" href="coreai_opt.quantization.spec.MinMaxRangeCalculator.html">coreai_opt.quantization.spec.MinMaxRangeCalculator</a></li>
 <li class="toctree-l2"><a class="reference internal" href="coreai_opt.quantization.spec.MovingAverageQParamsCalculator.html">coreai_opt.quantization.spec.MovingAverageQParamsCalculator</a></li>
 <li class="toctree-l2"><a class="reference internal" href="coreai_opt.quantization.spec.PerBlockGranularity.html">coreai_opt.quantization.spec.PerBlockGranularity</a></li>
@@ -343,15 +344,15 @@ data-aria-dark="Switch to auto color mode">
 <dt class="sig sig-object py" id="coreai_opt.inspection.bits_per_weight">
 <span class="sig-prename descclassname"><span class="pre">coreai_opt.inspection.</span></span><span class="sig-name descname"><span class="pre">bits_per_weight</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">model</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../../_modules/coreai_opt/inspection/bits_per_weight.html#bits_per_weight"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#coreai_opt.inspection.bits_per_weight" title="Link to this definition">¶</a></dt>
 <dd><p>Compute the average bits-per-weight of a prepared <code class="docutils literal notranslate"><span class="pre">coreai-opt</span></code> model.</p>
-<p>Walks the module tree once. For each parametrized weight, the dense original
-tensor is counted at its effective compressed cost (eager mode quantization or
-palettization). Every other directly-owned parameter (biases, norms) and every
-buffer (BatchNorm running stats, RoPE caches, etc.) are counted at their
-full-precision dtype cost, regardless of <code class="docutils literal notranslate"><span class="pre">persistent=</span></code>.</p>
+<p>Walks the module tree once. Each compressed weight is counted at its effective
+compressed cost: eager mode quantization or palettization parametrizations, or
+graph mode weight fake-quantizers. Every other directly-owned parameter (biases,
+norms) and every buffer (BatchNorm running stats, RoPE caches, etc.) are counted
+at their full-precision dtype cost, regardless of <code class="docutils literal notranslate"><span class="pre">persistent=</span></code>.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
-<dd class="field-odd"><p><strong>model</strong> (<em>torch.nn.Module</em>) – A full-precision, eager-mode quantized, or
-palettized prepared model.</p>
+<dd class="field-odd"><p><strong>model</strong> (<em>torch.nn.Module</em>) – A full-precision model, an eager mode quantized or
+palettized prepared model, or a graph mode quantized prepared model.</p>
 </dd>
 <dt class="field-even">Returns<span class="colon">:</span></dt>
 <dd class="field-even"><p>Overall bpw, per-module breakdown, and the total
@@ -361,10 +362,10 @@ number of bits and weights used to derive them.</p>
 <dd class="field-odd"><p><a class="reference internal" href="coreai_opt.inspection.BitsPerWeightResult.html#coreai_opt.inspection.BitsPerWeightResult" title="coreai_opt.inspection.BitsPerWeightResult">BitsPerWeightResult</a></p>
 </dd>
 <dt class="field-even">Raises<span class="colon">:</span></dt>
-<dd class="field-even"><p><strong>NotImplementedError</strong> – If <code class="docutils literal notranslate"><span class="pre">model</span></code> is a graph-mode prepared model (a
-    <code class="docutils literal notranslate"><span class="pre">torch.fx.GraphModule</span></code>) or a <code class="docutils literal notranslate"><span class="pre">torch.export.ExportedProgram</span></code>, or if it
-    contains a weight compression whose storage cost this utility cannot
-    compute.</p>
+<dd class="field-even"><p><strong>NotImplementedError</strong> – If <code class="docutils literal notranslate"><span class="pre">model</span></code> is a <code class="docutils literal notranslate"><span class="pre">torch.export.ExportedProgram</span></code>, a
+    <code class="docutils literal notranslate"><span class="pre">torch.fx.GraphModule</span></code> not returned by <code class="docutils literal notranslate"><span class="pre">prepare()</span></code> (for example a
+    finalized one), or if it contains a weight compression whose storage
+    cost this utility cannot compute.</p>
 </dd>
 </dl>
 </dd></dl>

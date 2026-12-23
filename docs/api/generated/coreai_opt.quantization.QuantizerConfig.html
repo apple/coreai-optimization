@@ -233,6 +233,7 @@ data-aria-dark="Switch to auto color mode">
 <li class="toctree-l2"><a class="reference internal" href="coreai_opt.quantization.config.QATSchedule.html">coreai_opt.quantization.config.QATSchedule</a></li>
 <li class="toctree-l2"><a class="reference internal" href="coreai_opt.quantization.spec.DynamicQParamsCalculator.html">coreai_opt.quantization.spec.DynamicQParamsCalculator</a></li>
 <li class="toctree-l2"><a class="reference internal" href="coreai_opt.quantization.spec.GlobalMinMaxQParamsCalculator.html">coreai_opt.quantization.spec.GlobalMinMaxQParamsCalculator</a></li>
+<li class="toctree-l2"><a class="reference internal" href="coreai_opt.quantization.spec.MSEQParamsCalculator.html">coreai_opt.quantization.spec.MSEQParamsCalculator</a></li>
 <li class="toctree-l2"><a class="reference internal" href="coreai_opt.quantization.spec.MinMaxRangeCalculator.html">coreai_opt.quantization.spec.MinMaxRangeCalculator</a></li>
 <li class="toctree-l2"><a class="reference internal" href="coreai_opt.quantization.spec.MovingAverageQParamsCalculator.html">coreai_opt.quantization.spec.MovingAverageQParamsCalculator</a></li>
 <li class="toctree-l2"><a class="reference internal" href="coreai_opt.quantization.spec.PerBlockGranularity.html">coreai_opt.quantization.spec.PerBlockGranularity</a></li>
@@ -277,7 +278,6 @@ data-aria-dark="Switch to auto color mode">
 <li><a class="reference internal" href="#coreai_opt.quantization.QuantizerConfig.module_name_configs"><code class="docutils literal notranslate">module_name_configs</span></code></a></li>
 <li><a class="reference internal" href="#coreai_opt.quantization.QuantizerConfig.preserved_attributes"><code class="docutils literal notranslate">preserved_attributes</span></code></a></li>
 <li><a class="reference internal" href="#coreai_opt.quantization.QuantizerConfig.execution_mode"><code class="docutils literal notranslate">execution_mode</span></code></a></li>
-<li><a class="reference internal" href="#coreai_opt.quantization.QuantizerConfig.kv_cache_quant_configs"><code class="docutils literal notranslate">kv_cache_quant_configs</span></code></a></li>
 <li><a class="reference internal" href="#coreai_opt.quantization.QuantizerConfig.set_execution_mode"><code class="docutils literal notranslate">set_execution_mode()</span></code></a></li>
 </ul>
 </li>
@@ -458,11 +458,16 @@ Supports dynamic control flow (if/else, loops) and doesn’t require <code class
 </dd></dl>
 
 <dl class="py attribute">
-<dt class="sig sig-object py" id="coreai_opt.quantization.QuantizerConfig.kv_cache_quant_configs">
-<span class="sig-name descname"><span class="pre">kv_cache_quant_configs</span></span><a class="headerlink" href="#coreai_opt.quantization.QuantizerConfig.kv_cache_quant_configs" title="Link to this definition">¶</a></dt>
-<dd><p>Optional
-mapping from short op-type name (as returned by <code class="docutils literal notranslate"><span class="pre">get_node_type</span></code>,
-to the cache-update op’s <code class="docutils literal notranslate"><span class="pre">KVCacheQuantConfig</span></code>. Each entry enables
+<dt class="sig sig-object py">
+<span class="sig-name descname"><span class="pre">kv_cache_quant_configs</span> <span class="pre">(dict[str,</span> <span class="pre">KVCacheQuantConfig</span> <span class="pre">|</span> <span class="pre">dict[str,</span> <span class="pre">KVCacheQuantConfig]]</span></span></dt>
+<dd><div class="line-block">
+<div class="line">None):</div>
+</div>
+<p>Optional mapping from short op-type name (as returned by <code class="docutils literal notranslate"><span class="pre">get_node_type</span></code>,
+to the cache-update op’s <code class="docutils literal notranslate"><span class="pre">KVCacheQuantConfig</span></code>, or to a dict mapping cache
+names to configs: each key is a regex fullmatched against the names of the
+op’s inputs, and <code class="docutils literal notranslate"><span class="pre">&quot;*&quot;</span></code> covers the caches no key matches. A lone config is
+stored as <code class="docutils literal notranslate"><span class="pre">{&quot;*&quot;:</span> <span class="pre">config}</span></code>. Each entry enables
 storing the corresponding KV-cache buffer in a quantized dtype: it
 carries the op’s <code class="docutils literal notranslate"><span class="pre">OpQuantizerConfig</span></code> inline and triggers a finalize-side
 rewrite that relocates the dequantize from the op’s input to its
@@ -470,11 +475,6 @@ output. Graph mode only; rejected for eager mode by
 <code class="xref py py-meth docutils literal notranslate"><span class="pre">_validate_kv_cache_quant_configs()</span></code>. See
 <code class="xref py py-class docutils literal notranslate"><span class="pre">KVCacheQuantConfig</span></code> for details.
 Default: None (no KV-cache buffer quantization)</p>
-<dl class="field-list simple">
-<dt class="field-odd">Type<span class="colon">:</span></dt>
-<dd class="field-odd"><p>dict[str, <a class="reference internal" href="coreai_opt.quantization.config.KVCacheQuantConfig.html#coreai_opt.quantization.config.KVCacheQuantConfig" title="coreai_opt.quantization.config.KVCacheQuantConfig">KVCacheQuantConfig</a>] | None</p>
-</dd>
-</dl>
 </dd></dl>
 
 <div class="admonition-example admonition">

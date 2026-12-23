@@ -233,6 +233,7 @@ data-aria-dark="Switch to auto color mode">
 <li class="toctree-l2"><a class="reference internal" href="../../../../api/generated/coreai_opt.quantization.config.QATSchedule.html">coreai_opt.quantization.config.QATSchedule</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../../../api/generated/coreai_opt.quantization.spec.DynamicQParamsCalculator.html">coreai_opt.quantization.spec.DynamicQParamsCalculator</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../../../api/generated/coreai_opt.quantization.spec.GlobalMinMaxQParamsCalculator.html">coreai_opt.quantization.spec.GlobalMinMaxQParamsCalculator</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../../../api/generated/coreai_opt.quantization.spec.MSEQParamsCalculator.html">coreai_opt.quantization.spec.MSEQParamsCalculator</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../../../api/generated/coreai_opt.quantization.spec.MinMaxRangeCalculator.html">coreai_opt.quantization.spec.MinMaxRangeCalculator</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../../../api/generated/coreai_opt.quantization.spec.MovingAverageQParamsCalculator.html">coreai_opt.quantization.spec.MovingAverageQParamsCalculator</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../../../api/generated/coreai_opt.quantization.spec.PerBlockGranularity.html">coreai_opt.quantization.spec.PerBlockGranularity</a></li>
@@ -346,9 +347,9 @@ data-aria-dark="Switch to auto color mode">
 </span><span data-line="9">
 </span><span data-line="10"><span class="kn">import</span><span class="w"> </span><span class="nn">logging</span>
 </span><span data-line="11"><span class="kn">from</span><span class="w"> </span><span class="nn">enum</span><span class="w"> </span><span class="kn">import</span> <span class="n">auto</span>
-</span><span data-line="12"><span class="kn">from</span><span class="w"> </span><span class="nn">typing</span><span class="w"> </span><span class="kn">import</span> <span class="n">TYPE_CHECKING</span><span class="p">,</span> <span class="n">ClassVar</span><span class="p">,</span> <span class="n">NamedTuple</span><span class="p">,</span> <span class="n">Self</span><span class="p">,</span> <span class="n">TypeAlias</span><span class="p">,</span> <span class="n">final</span>
+</span><span data-line="12"><span class="kn">from</span><span class="w"> </span><span class="nn">typing</span><span class="w"> </span><span class="kn">import</span> <span class="n">TYPE_CHECKING</span><span class="p">,</span> <span class="n">Annotated</span><span class="p">,</span> <span class="n">Any</span><span class="p">,</span> <span class="n">ClassVar</span><span class="p">,</span> <span class="n">NamedTuple</span><span class="p">,</span> <span class="n">Self</span><span class="p">,</span> <span class="n">TypeAlias</span><span class="p">,</span> <span class="n">final</span>
 </span><span data-line="13">
-</span><span data-line="14"><span class="kn">from</span><span class="w"> </span><span class="nn">pydantic</span><span class="w"> </span><span class="kn">import</span> <span class="n">BaseModel</span><span class="p">,</span> <span class="n">ConfigDict</span><span class="p">,</span> <span class="n">Field</span><span class="p">,</span> <span class="n">model_validator</span>
+</span><span data-line="14"><span class="kn">from</span><span class="w"> </span><span class="nn">pydantic</span><span class="w"> </span><span class="kn">import</span> <span class="n">BaseModel</span><span class="p">,</span> <span class="n">BeforeValidator</span><span class="p">,</span> <span class="n">ConfigDict</span><span class="p">,</span> <span class="n">Field</span><span class="p">,</span> <span class="n">model_validator</span>
 </span><span data-line="15">
 </span><span data-line="16"><span class="kn">from</span><span class="w"> </span><span class="nn">coreai_opt._utils.config_utils</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span>
 </span><span data-line="17">    <span class="n">ALL_TENSORS</span> <span class="k">as</span> <span class="n">_ALL_TENSORS</span><span class="p">,</span>
@@ -926,222 +927,248 @@ data-aria-dark="Switch to auto color mode">
 
 </span><span data-line="563">
 </span><span data-line="564">
+</span><span data-line="565"><span class="k">def</span><span class="w"> </span><span class="nf">_wrap_lone_kv_cache_configs</span><span class="p">(</span><span class="n">v</span><span class="p">:</span> <span class="n">Any</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Any</span><span class="p">:</span>
+</span><span data-line="566"><span class="w">    </span><span class="sd">"""Map every cache op to ``{cache name: config}``: a lone config becomes ``{"*": config}``."""</span>
+</span><span data-line="567">    <span class="k">if</span> <span class="ow">not</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">v</span><span class="p">,</span> <span class="nb">dict</span><span class="p">):</span>
+</span><span data-line="568">        <span class="k">return</span> <span class="n">v</span>
+</span><span data-line="569">
+</span><span data-line="570">    <span class="k">def</span><span class="w"> </span><span class="nf">is_lone</span><span class="p">(</span><span class="n">kc</span><span class="p">:</span> <span class="n">Any</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
+</span><span data-line="571">        <span class="k">return</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">kc</span><span class="p">,</span> <span class="n">KVCacheQuantConfig</span><span class="p">)</span> <span class="ow">or</span> <span class="p">(</span>
+</span><span data-line="572">            <span class="nb">isinstance</span><span class="p">(</span><span class="n">kc</span><span class="p">,</span> <span class="nb">dict</span><span class="p">)</span> <span class="ow">and</span> <span class="s2">"op_quantizer_config"</span> <span class="ow">in</span> <span class="n">kc</span>
+</span><span data-line="573">        <span class="p">)</span>
+</span><span data-line="574">
+</span><span data-line="575">    <span class="k">return</span> <span class="p">{</span><span class="n">op</span><span class="p">:</span> <span class="p">{</span><span class="s2">"*"</span><span class="p">:</span> <span class="n">kc</span><span class="p">}</span> <span class="k">if</span> <span class="n">is_lone</span><span class="p">(</span><span class="n">kc</span><span class="p">)</span> <span class="k">else</span> <span class="n">kc</span> <span class="k">for</span> <span class="n">op</span><span class="p">,</span> <span class="n">kc</span> <span class="ow">in</span> <span class="n">v</span><span class="o">.</span><span class="n">items</span><span class="p">()}</span>
+</span><span data-line="576">
+</span><span data-line="577">
 <div class="viewcode-block" id="QuantizerConfig">
 <a class="viewcode-back" href="../../../../api/generated/coreai_opt.quantization.QuantizerConfig.html#coreai_opt.quantization.QuantizerConfig">[docs]</a>
-</span><span data-line="565"><span class="nd">@final</span>
-</span><span data-line="566"><span class="k">class</span><span class="w"> </span><span class="nc">QuantizerConfig</span><span class="p">(</span><span class="n">CompressionConfig</span><span class="p">[</span><span class="n">ModuleQuantizerConfig</span><span class="p">]):</span>
-</span><span data-line="567"><span class="w">    </span><span class="sd">"""Top-level configuration class for quantization.</span>
-</span><span data-line="568">
-</span><span data-line="569"><span class="sd">    This class manages the complete quantization configuration for a neural</span>
-</span><span data-line="570"><span class="sd">    network model, organizing module-level configurations in a hierarchical</span>
-</span><span data-line="571"><span class="sd">    structure. It inherits from CompressionConfig and specializes it for</span>
-</span><span data-line="572"><span class="sd">    quantization using ModuleQuantizerConfig.</span>
-</span><span data-line="573">
-</span><span data-line="574"><span class="sd">    The configuration lookup follows a hierarchical precedence (most to least</span>
-</span><span data-line="575"><span class="sd">    specific):</span>
-</span><span data-line="576">
-</span><span data-line="577"><span class="sd">    1. module_name_configs - Applies to module instances matching a name</span>
-</span><span data-line="578"><span class="sd">       pattern (supports regex)</span>
-</span><span data-line="579"><span class="sd">    2. module_type_configs - Applies to all modules of a specific type (e.g.,</span>
-</span><span data-line="580"><span class="sd">       torch.nn.modules.linear.Linear)</span>
-</span><span data-line="581"><span class="sd">    3. global_config - Default configuration applied to all modules not</span>
-</span><span data-line="582"><span class="sd">       otherwise configured</span>
-</span><span data-line="583">
-</span><span data-line="584"><span class="sd">    Attributes:</span>
-</span><span data-line="585"><span class="sd">        global_config (ModuleQuantizerConfig | None): Default module-level</span>
-</span><span data-line="586"><span class="sd">            quantization configuration applied to all modules that don't have</span>
-</span><span data-line="587"><span class="sd">            a more specific configuration. When QuantizerConfig is initialized</span>
-</span><span data-line="588"><span class="sd">            with no arguments, a default global_config is automatically created with</span>
-</span><span data-line="589"><span class="sd">            standard int8 quantization.</span>
-</span><span data-line="590"><span class="sd">            Setting global_config to None disables quantization by default globally.</span>
-</span><span data-line="591"><span class="sd">            Default: Auto-created with int8 quantization specs when no args</span>
-</span><span data-line="592"><span class="sd">            provided</span>
-</span><span data-line="593">
-</span><span data-line="594"><span class="sd">        module_type_configs (dict[str, ModuleQuantizerConfig | None] | None): Module</span>
-</span><span data-line="595"><span class="sd">            type-specific configurations. Keys are fully-qualified module type</span>
-</span><span data-line="596"><span class="sd">            names (e.g., "torch.nn.modules.linear.Linear",</span>
-</span><span data-line="597"><span class="sd">            "torch.nn.modules.conv.Conv2d"). Values are ModuleQuantizerConfig objects or</span>
-</span><span data-line="598"><span class="sd">            None to disable quantization for that module type.</span>
-</span><span data-line="599"><span class="sd">            Default: {} (empty dict, no type-specific configs)</span>
-</span><span data-line="600">
-</span><span data-line="601"><span class="sd">        module_name_configs (dict[str, ModuleQuantizerConfig | None] | None): Module</span>
-</span><span data-line="602"><span class="sd">            name-specific configurations. Keys are module name patterns</span>
-</span><span data-line="603"><span class="sd">            (supports regex matching, e.g., "model.layer1.*",</span>
-</span><span data-line="604"><span class="sd">            "decoder.layers.0"). Values are ModuleQuantizerConfig objects or</span>
-</span><span data-line="605"><span class="sd">            None to disable quantization for matching modules.</span>
-</span><span data-line="606"><span class="sd">            Default: {} (empty dict, no name-specific configs)</span>
-</span><span data-line="607">
-</span><span data-line="608"><span class="sd">        preserved_attributes (list[str] | None): Names of attributes of the model</span>
-</span><span data-line="609"><span class="sd">            which should be preserved on the prepared and finalized models, even if they</span>
-</span><span data-line="610"><span class="sd">            are not used in the model's forward pass.</span>
-</span><span data-line="611">
-</span><span data-line="612"><span class="sd">        execution_mode (ExecutionMode | str): Specifies which quantization execution</span>
-</span><span data-line="613"><span class="sd">            mode to use. Options are:</span>
-</span><span data-line="614">
-</span><span data-line="615"><span class="sd">            - ExecutionMode.GRAPH / "graph":</span>
-</span><span data-line="616"><span class="sd">                Graph-based quantization using ``torch.export`` and FX graphs, built on</span>
-</span><span data-line="617"><span class="sd">                ``torchao``'s PT2E implementation. Requires the model to be exportable.</span>
-</span><span data-line="618"><span class="sd">            - ExecutionMode.EAGER / "eager":</span>
-</span><span data-line="619"><span class="sd">                Works directly on ``nn.Module`` without converting to a graph representation.</span>
-</span><span data-line="620"><span class="sd">                Supports dynamic control flow (if/else, loops) and doesn't require ``torch.export``.</span>
-</span><span data-line="621">
-</span><span data-line="622"><span class="sd">            Default: ExecutionMode.GRAPH</span>
-</span><span data-line="623">
-</span><span data-line="624"><span class="sd">        kv_cache_quant_configs (dict[str, KVCacheQuantConfig] | None): Optional</span>
-</span><span data-line="625"><span class="sd">            mapping from short op-type name (as returned by ``get_node_type``,</span>
-</span><span data-line="626"><span class="sd">            to the cache-update op's ``KVCacheQuantConfig``. Each entry enables</span>
-</span><span data-line="627"><span class="sd">            storing the corresponding KV-cache buffer in a quantized dtype: it</span>
-</span><span data-line="628"><span class="sd">            carries the op's ``OpQuantizerConfig`` inline and triggers a finalize-side</span>
-</span><span data-line="629"><span class="sd">            rewrite that relocates the dequantize from the op's input to its</span>
-</span><span data-line="630"><span class="sd">            output. Graph mode only; rejected for eager mode by</span>
-</span><span data-line="631"><span class="sd">            :meth:`_validate_kv_cache_quant_configs`. See</span>
-</span><span data-line="632"><span class="sd">            :class:`KVCacheQuantConfig` for details.</span>
-</span><span data-line="633"><span class="sd">            Default: None (no KV-cache buffer quantization)</span>
+</span><span data-line="578"><span class="nd">@final</span>
+</span><span data-line="579"><span class="k">class</span><span class="w"> </span><span class="nc">QuantizerConfig</span><span class="p">(</span><span class="n">CompressionConfig</span><span class="p">[</span><span class="n">ModuleQuantizerConfig</span><span class="p">]):</span>
+</span><span data-line="580"><span class="w">    </span><span class="sd">"""Top-level configuration class for quantization.</span>
+</span><span data-line="581">
+</span><span data-line="582"><span class="sd">    This class manages the complete quantization configuration for a neural</span>
+</span><span data-line="583"><span class="sd">    network model, organizing module-level configurations in a hierarchical</span>
+</span><span data-line="584"><span class="sd">    structure. It inherits from CompressionConfig and specializes it for</span>
+</span><span data-line="585"><span class="sd">    quantization using ModuleQuantizerConfig.</span>
+</span><span data-line="586">
+</span><span data-line="587"><span class="sd">    The configuration lookup follows a hierarchical precedence (most to least</span>
+</span><span data-line="588"><span class="sd">    specific):</span>
+</span><span data-line="589">
+</span><span data-line="590"><span class="sd">    1. module_name_configs - Applies to module instances matching a name</span>
+</span><span data-line="591"><span class="sd">       pattern (supports regex)</span>
+</span><span data-line="592"><span class="sd">    2. module_type_configs - Applies to all modules of a specific type (e.g.,</span>
+</span><span data-line="593"><span class="sd">       torch.nn.modules.linear.Linear)</span>
+</span><span data-line="594"><span class="sd">    3. global_config - Default configuration applied to all modules not</span>
+</span><span data-line="595"><span class="sd">       otherwise configured</span>
+</span><span data-line="596">
+</span><span data-line="597"><span class="sd">    Attributes:</span>
+</span><span data-line="598"><span class="sd">        global_config (ModuleQuantizerConfig | None): Default module-level</span>
+</span><span data-line="599"><span class="sd">            quantization configuration applied to all modules that don't have</span>
+</span><span data-line="600"><span class="sd">            a more specific configuration. When QuantizerConfig is initialized</span>
+</span><span data-line="601"><span class="sd">            with no arguments, a default global_config is automatically created with</span>
+</span><span data-line="602"><span class="sd">            standard int8 quantization.</span>
+</span><span data-line="603"><span class="sd">            Setting global_config to None disables quantization by default globally.</span>
+</span><span data-line="604"><span class="sd">            Default: Auto-created with int8 quantization specs when no args</span>
+</span><span data-line="605"><span class="sd">            provided</span>
+</span><span data-line="606">
+</span><span data-line="607"><span class="sd">        module_type_configs (dict[str, ModuleQuantizerConfig | None] | None): Module</span>
+</span><span data-line="608"><span class="sd">            type-specific configurations. Keys are fully-qualified module type</span>
+</span><span data-line="609"><span class="sd">            names (e.g., "torch.nn.modules.linear.Linear",</span>
+</span><span data-line="610"><span class="sd">            "torch.nn.modules.conv.Conv2d"). Values are ModuleQuantizerConfig objects or</span>
+</span><span data-line="611"><span class="sd">            None to disable quantization for that module type.</span>
+</span><span data-line="612"><span class="sd">            Default: {} (empty dict, no type-specific configs)</span>
+</span><span data-line="613">
+</span><span data-line="614"><span class="sd">        module_name_configs (dict[str, ModuleQuantizerConfig | None] | None): Module</span>
+</span><span data-line="615"><span class="sd">            name-specific configurations. Keys are module name patterns</span>
+</span><span data-line="616"><span class="sd">            (supports regex matching, e.g., "model.layer1.*",</span>
+</span><span data-line="617"><span class="sd">            "decoder.layers.0"). Values are ModuleQuantizerConfig objects or</span>
+</span><span data-line="618"><span class="sd">            None to disable quantization for matching modules.</span>
+</span><span data-line="619"><span class="sd">            Default: {} (empty dict, no name-specific configs)</span>
+</span><span data-line="620">
+</span><span data-line="621"><span class="sd">        preserved_attributes (list[str] | None): Names of attributes of the model</span>
+</span><span data-line="622"><span class="sd">            which should be preserved on the prepared and finalized models, even if they</span>
+</span><span data-line="623"><span class="sd">            are not used in the model's forward pass.</span>
+</span><span data-line="624">
+</span><span data-line="625"><span class="sd">        execution_mode (ExecutionMode | str): Specifies which quantization execution</span>
+</span><span data-line="626"><span class="sd">            mode to use. Options are:</span>
+</span><span data-line="627">
+</span><span data-line="628"><span class="sd">            - ExecutionMode.GRAPH / "graph":</span>
+</span><span data-line="629"><span class="sd">                Graph-based quantization using ``torch.export`` and FX graphs, built on</span>
+</span><span data-line="630"><span class="sd">                ``torchao``'s PT2E implementation. Requires the model to be exportable.</span>
+</span><span data-line="631"><span class="sd">            - ExecutionMode.EAGER / "eager":</span>
+</span><span data-line="632"><span class="sd">                Works directly on ``nn.Module`` without converting to a graph representation.</span>
+</span><span data-line="633"><span class="sd">                Supports dynamic control flow (if/else, loops) and doesn't require ``torch.export``.</span>
 </span><span data-line="634">
-</span><span data-line="635"><span class="sd">    Example:</span>
-</span><span data-line="636"><span class="sd">        &gt;&gt;&gt; # Create default quantizer config (auto-creates int8 global</span>
-</span><span data-line="637"><span class="sd">        &gt;&gt;&gt; # config)</span>
-</span><span data-line="638"><span class="sd">        &gt;&gt;&gt; config = QuantizerConfig()</span>
-</span><span data-line="639"><span class="sd">        &gt;&gt;&gt; # config.global_config is automatically created with default int8 specs</span>
-</span><span data-line="640"><span class="sd">        &gt;&gt;&gt;</span>
-</span><span data-line="641"><span class="sd">        &gt;&gt;&gt; # Disable quantization globally</span>
-</span><span data-line="642"><span class="sd">        &gt;&gt;&gt; config = QuantizerConfig(</span>
-</span><span data-line="643"><span class="sd">        ...     global_config=None</span>
-</span><span data-line="644"><span class="sd">        ... )</span>
-</span><span data-line="645"><span class="sd">        &gt;&gt;&gt;</span>
-</span><span data-line="646"><span class="sd">        &gt;&gt;&gt; # Create custom quantizer config with type-specific settings for Linear</span>
-</span><span data-line="647"><span class="sd">        &gt;&gt;&gt; # modules.</span>
-</span><span data-line="648"><span class="sd">        &gt;&gt;&gt; config = QuantizerConfig(</span>
-</span><span data-line="649"><span class="sd">        ...     # Omitted global_config section defaults to int8/int8 weight/activation</span>
-</span><span data-line="650"><span class="sd">        ...     # quantization for all operations</span>
-</span><span data-line="651"><span class="sd">        ...     module_type_configs={</span>
-</span><span data-line="652"><span class="sd">        ...         "torch.nn.modules.linear.Linear": ModuleQuantizerConfig(</span>
-</span><span data-line="653"><span class="sd">        ...             op_input_spec={</span>
-</span><span data-line="654"><span class="sd">        ...                 0: ...</span>
-</span><span data-line="655"><span class="sd">        ...             },</span>
-</span><span data-line="656"><span class="sd">        ...             op_output_spec={</span>
-</span><span data-line="657"><span class="sd">        ...                 0: ...</span>
-</span><span data-line="658"><span class="sd">        ...             },</span>
-</span><span data-line="659"><span class="sd">        ...             op_state_spec={</span>
-</span><span data-line="660"><span class="sd">        ...                 'weight': ...</span>
-</span><span data-line="661"><span class="sd">        ...             }</span>
-</span><span data-line="662"><span class="sd">        ...         )</span>
-</span><span data-line="663"><span class="sd">        ...     },</span>
-</span><span data-line="664"><span class="sd">        ... )</span>
-</span><span data-line="665"><span class="sd">        &gt;&gt;&gt;</span>
-</span><span data-line="666"><span class="sd">        &gt;&gt;&gt; # Load quantizer config from YAML file</span>
-</span><span data-line="667"><span class="sd">        &gt;&gt;&gt; config = QuantizerConfig.from_yaml("config.yaml")</span>
-</span><span data-line="668">
-</span><span data-line="669"><span class="sd">    Notes:</span>
-</span><span data-line="670"><span class="sd">        - When initialized with no arguments, a default configuration is</span>
-</span><span data-line="671"><span class="sd">          created with int8 symmetric quantization for activations and</span>
-</span><span data-line="672"><span class="sd">          weights</span>
-</span><span data-line="673"><span class="sd">        - The from_yaml class method provides an alternative way to create</span>
-</span><span data-line="674"><span class="sd">          configurations from YAML files</span>
-</span><span data-line="675"><span class="sd">        - Setting a config to None explicitly disables quantization for that</span>
-</span><span data-line="676"><span class="sd">          scope</span>
-</span><span data-line="677"><span class="sd">        - More specific configurations (name &gt; type &gt; global) always override</span>
-</span><span data-line="678"><span class="sd">          less specific ones</span>
-</span><span data-line="679">
-</span><span data-line="680"><span class="sd">    """</span>
-</span><span data-line="681">
-</span><span data-line="682">    <span class="k">def</span><span class="w"> </span><span class="nf">__init_subclass__</span><span class="p">(</span><span class="bp">cls</span><span class="p">,</span> <span class="o">**</span><span class="n">kwargs</span><span class="p">):</span>
-</span><span data-line="683">        <span class="c1"># Prohibit subclassing due to preset limitation: presets remain bound</span>
-</span><span data-line="684">        <span class="c1"># to the base class. Revisit if subclass support is needed.</span>
-</span><span data-line="685">        <span class="nb">super</span><span class="p">()</span><span class="o">.</span><span class="n">__init_subclass__</span><span class="p">(</span><span class="o">**</span><span class="n">kwargs</span><span class="p">)</span>
-</span><span data-line="686">        <span class="n">msg</span> <span class="o">=</span> <span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="bp">cls</span><span class="o">.</span><span class="vm">__name__</span><span class="si">}</span><span class="s2"> cannot subclass QuantizerConfig (marked final)."</span>
-</span><span data-line="687">        <span class="k">raise</span> <span class="ne">TypeError</span><span class="p">(</span><span class="n">msg</span><span class="p">)</span>
-</span><span data-line="688">
-</span><span data-line="689">    <span class="c1"># Class attributes for config key pattern used in from_dict/from_yaml</span>
-</span><span data-line="690">    <span class="n">_CONFIG_KEY</span><span class="p">:</span> <span class="n">ClassVar</span><span class="p">[</span><span class="nb">str</span><span class="p">]</span> <span class="o">=</span> <span class="n">_QUANTIZATION_CONFIG</span>
-</span><span data-line="691">    <span class="n">_SPEC_KEY</span><span class="p">:</span> <span class="n">ClassVar</span><span class="p">[</span><span class="nb">str</span><span class="p">]</span> <span class="o">=</span> <span class="n">_QUANTIZATION_SPEC</span>
-</span><span data-line="692">
-</span><span data-line="693">    <span class="c1"># Namespace exposing built-in and registered preset constructors.</span>
-</span><span data-line="694">    <span class="c1"># Wired at the bottom of this module after the class is fully defined.</span>
-</span><span data-line="695">    <span class="n">presets</span><span class="p">:</span> <span class="n">ClassVar</span><span class="p">[</span><span class="n">_QuantizerConfigPresets</span><span class="p">]</span>
+</span><span data-line="635"><span class="sd">            Default: ExecutionMode.GRAPH</span>
+</span><span data-line="636">
+</span><span data-line="637"><span class="sd">        kv_cache_quant_configs (dict[str, KVCacheQuantConfig | dict[str, KVCacheQuantConfig]]</span>
+</span><span data-line="638"><span class="sd">            | None):</span>
+</span><span data-line="639"><span class="sd">            Optional mapping from short op-type name (as returned by ``get_node_type``,</span>
+</span><span data-line="640"><span class="sd">            to the cache-update op's ``KVCacheQuantConfig``, or to a dict mapping cache</span>
+</span><span data-line="641"><span class="sd">            names to configs: each key is a regex fullmatched against the names of the</span>
+</span><span data-line="642"><span class="sd">            op's inputs, and ``"*"`` covers the caches no key matches. A lone config is</span>
+</span><span data-line="643"><span class="sd">            stored as ``{"*": config}``. Each entry enables</span>
+</span><span data-line="644"><span class="sd">            storing the corresponding KV-cache buffer in a quantized dtype: it</span>
+</span><span data-line="645"><span class="sd">            carries the op's ``OpQuantizerConfig`` inline and triggers a finalize-side</span>
+</span><span data-line="646"><span class="sd">            rewrite that relocates the dequantize from the op's input to its</span>
+</span><span data-line="647"><span class="sd">            output. Graph mode only; rejected for eager mode by</span>
+</span><span data-line="648"><span class="sd">            :meth:`_validate_kv_cache_quant_configs`. See</span>
+</span><span data-line="649"><span class="sd">            :class:`KVCacheQuantConfig` for details.</span>
+</span><span data-line="650"><span class="sd">            Default: None (no KV-cache buffer quantization)</span>
+</span><span data-line="651">
+</span><span data-line="652"><span class="sd">    Example:</span>
+</span><span data-line="653"><span class="sd">        &gt;&gt;&gt; # Create default quantizer config (auto-creates int8 global</span>
+</span><span data-line="654"><span class="sd">        &gt;&gt;&gt; # config)</span>
+</span><span data-line="655"><span class="sd">        &gt;&gt;&gt; config = QuantizerConfig()</span>
+</span><span data-line="656"><span class="sd">        &gt;&gt;&gt; # config.global_config is automatically created with default int8 specs</span>
+</span><span data-line="657"><span class="sd">        &gt;&gt;&gt;</span>
+</span><span data-line="658"><span class="sd">        &gt;&gt;&gt; # Disable quantization globally</span>
+</span><span data-line="659"><span class="sd">        &gt;&gt;&gt; config = QuantizerConfig(</span>
+</span><span data-line="660"><span class="sd">        ...     global_config=None</span>
+</span><span data-line="661"><span class="sd">        ... )</span>
+</span><span data-line="662"><span class="sd">        &gt;&gt;&gt;</span>
+</span><span data-line="663"><span class="sd">        &gt;&gt;&gt; # Create custom quantizer config with type-specific settings for Linear</span>
+</span><span data-line="664"><span class="sd">        &gt;&gt;&gt; # modules.</span>
+</span><span data-line="665"><span class="sd">        &gt;&gt;&gt; config = QuantizerConfig(</span>
+</span><span data-line="666"><span class="sd">        ...     # Omitted global_config section defaults to int8/int8 weight/activation</span>
+</span><span data-line="667"><span class="sd">        ...     # quantization for all operations</span>
+</span><span data-line="668"><span class="sd">        ...     module_type_configs={</span>
+</span><span data-line="669"><span class="sd">        ...         "torch.nn.modules.linear.Linear": ModuleQuantizerConfig(</span>
+</span><span data-line="670"><span class="sd">        ...             op_input_spec={</span>
+</span><span data-line="671"><span class="sd">        ...                 0: ...</span>
+</span><span data-line="672"><span class="sd">        ...             },</span>
+</span><span data-line="673"><span class="sd">        ...             op_output_spec={</span>
+</span><span data-line="674"><span class="sd">        ...                 0: ...</span>
+</span><span data-line="675"><span class="sd">        ...             },</span>
+</span><span data-line="676"><span class="sd">        ...             op_state_spec={</span>
+</span><span data-line="677"><span class="sd">        ...                 'weight': ...</span>
+</span><span data-line="678"><span class="sd">        ...             }</span>
+</span><span data-line="679"><span class="sd">        ...         )</span>
+</span><span data-line="680"><span class="sd">        ...     },</span>
+</span><span data-line="681"><span class="sd">        ... )</span>
+</span><span data-line="682"><span class="sd">        &gt;&gt;&gt;</span>
+</span><span data-line="683"><span class="sd">        &gt;&gt;&gt; # Load quantizer config from YAML file</span>
+</span><span data-line="684"><span class="sd">        &gt;&gt;&gt; config = QuantizerConfig.from_yaml("config.yaml")</span>
+</span><span data-line="685">
+</span><span data-line="686"><span class="sd">    Notes:</span>
+</span><span data-line="687"><span class="sd">        - When initialized with no arguments, a default configuration is</span>
+</span><span data-line="688"><span class="sd">          created with int8 symmetric quantization for activations and</span>
+</span><span data-line="689"><span class="sd">          weights</span>
+</span><span data-line="690"><span class="sd">        - The from_yaml class method provides an alternative way to create</span>
+</span><span data-line="691"><span class="sd">          configurations from YAML files</span>
+</span><span data-line="692"><span class="sd">        - Setting a config to None explicitly disables quantization for that</span>
+</span><span data-line="693"><span class="sd">          scope</span>
+</span><span data-line="694"><span class="sd">        - More specific configurations (name &gt; type &gt; global) always override</span>
+</span><span data-line="695"><span class="sd">          less specific ones</span>
 </span><span data-line="696">
-</span><span data-line="697">    <span class="n">preserved_attributes</span><span class="p">:</span> <span class="nb">list</span><span class="p">[</span><span class="nb">str</span><span class="p">]</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span>
-</span><span data-line="698">    <span class="n">execution_mode</span><span class="p">:</span> <span class="n">ExecutionMode</span> <span class="o">=</span> <span class="n">ExecutionMode</span><span class="o">.</span><span class="n">GRAPH</span>
-</span><span data-line="699">    <span class="n">kv_cache_quant_configs</span><span class="p">:</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">KVCacheQuantConfig</span><span class="p">]</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span>
-</span><span data-line="700">
-</span><span data-line="701">    <span class="nd">@model_validator</span><span class="p">(</span><span class="n">mode</span><span class="o">=</span><span class="s2">"after"</span><span class="p">)</span>
-</span><span data-line="702">    <span class="k">def</span><span class="w"> </span><span class="nf">_validate_kv_cache_quant_configs</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Self</span><span class="p">:</span>
-</span><span data-line="703"><span class="w">        </span><span class="sd">"""Enforce graph-mode-only and warn on duplicate ``op_type_config[op]`` entries.</span>
-</span><span data-line="704">
-</span><span data-line="705"><span class="sd">        Each cache op's spec is carried inline by ``kv_cache_quant_configs[op]``. If the</span>
-</span><span data-line="706"><span class="sd">        same op key also appears under any ``op_type_config`` (in ``global_config``,</span>
-</span><span data-line="707"><span class="sd">        ``module_type_configs``, or ``module_name_configs``), warns that the</span>
-</span><span data-line="708"><span class="sd">        ``kv_cache_quant_configs`` entry will override it — the override is applied at</span>
-</span><span data-line="709"><span class="sd">        prepare time by ``_AnnotationHandler._override_cache_op_annotations`` and does</span>
-</span><span data-line="710"><span class="sd">        not mutate the user's ``QuantizerConfig``.</span>
-</span><span data-line="711"><span class="sd">        """</span>
-</span><span data-line="712">        <span class="k">if</span> <span class="ow">not</span> <span class="bp">self</span><span class="o">.</span><span class="n">kv_cache_quant_configs</span><span class="p">:</span>
-</span><span data-line="713">            <span class="k">return</span> <span class="bp">self</span>
-</span><span data-line="714">
-</span><span data-line="715">        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">execution_mode</span> <span class="o">!=</span> <span class="n">ExecutionMode</span><span class="o">.</span><span class="n">GRAPH</span><span class="p">:</span>
-</span><span data-line="716">            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
-</span><span data-line="717">                <span class="sa">f</span><span class="s2">"kv_cache_quant_configs is only supported with "</span>
-</span><span data-line="718">                <span class="sa">f</span><span class="s2">"ExecutionMode.GRAPH (got </span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">execution_mode</span><span class="si">!r}</span><span class="s2">)."</span>
-</span><span data-line="719">            <span class="p">)</span>
+</span><span data-line="697"><span class="sd">    """</span>
+</span><span data-line="698">
+</span><span data-line="699">    <span class="k">def</span><span class="w"> </span><span class="nf">__init_subclass__</span><span class="p">(</span><span class="bp">cls</span><span class="p">,</span> <span class="o">**</span><span class="n">kwargs</span><span class="p">):</span>
+</span><span data-line="700">        <span class="c1"># Prohibit subclassing due to preset limitation: presets remain bound</span>
+</span><span data-line="701">        <span class="c1"># to the base class. Revisit if subclass support is needed.</span>
+</span><span data-line="702">        <span class="nb">super</span><span class="p">()</span><span class="o">.</span><span class="n">__init_subclass__</span><span class="p">(</span><span class="o">**</span><span class="n">kwargs</span><span class="p">)</span>
+</span><span data-line="703">        <span class="n">msg</span> <span class="o">=</span> <span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="bp">cls</span><span class="o">.</span><span class="vm">__name__</span><span class="si">}</span><span class="s2"> cannot subclass QuantizerConfig (marked final)."</span>
+</span><span data-line="704">        <span class="k">raise</span> <span class="ne">TypeError</span><span class="p">(</span><span class="n">msg</span><span class="p">)</span>
+</span><span data-line="705">
+</span><span data-line="706">    <span class="c1"># Class attributes for config key pattern used in from_dict/from_yaml</span>
+</span><span data-line="707">    <span class="n">_CONFIG_KEY</span><span class="p">:</span> <span class="n">ClassVar</span><span class="p">[</span><span class="nb">str</span><span class="p">]</span> <span class="o">=</span> <span class="n">_QUANTIZATION_CONFIG</span>
+</span><span data-line="708">    <span class="n">_SPEC_KEY</span><span class="p">:</span> <span class="n">ClassVar</span><span class="p">[</span><span class="nb">str</span><span class="p">]</span> <span class="o">=</span> <span class="n">_QUANTIZATION_SPEC</span>
+</span><span data-line="709">
+</span><span data-line="710">    <span class="c1"># Namespace exposing built-in and registered preset constructors.</span>
+</span><span data-line="711">    <span class="c1"># Wired at the bottom of this module after the class is fully defined.</span>
+</span><span data-line="712">    <span class="n">presets</span><span class="p">:</span> <span class="n">ClassVar</span><span class="p">[</span><span class="n">_QuantizerConfigPresets</span><span class="p">]</span>
+</span><span data-line="713">
+</span><span data-line="714">    <span class="n">preserved_attributes</span><span class="p">:</span> <span class="nb">list</span><span class="p">[</span><span class="nb">str</span><span class="p">]</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span>
+</span><span data-line="715">    <span class="n">execution_mode</span><span class="p">:</span> <span class="n">ExecutionMode</span> <span class="o">=</span> <span class="n">ExecutionMode</span><span class="o">.</span><span class="n">GRAPH</span>
+</span><span data-line="716">    <span class="n">kv_cache_quant_configs</span><span class="p">:</span> <span class="n">Annotated</span><span class="p">[</span>
+</span><span data-line="717">        <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">KVCacheQuantConfig</span><span class="p">]]</span> <span class="o">|</span> <span class="kc">None</span><span class="p">,</span>
+</span><span data-line="718">        <span class="n">BeforeValidator</span><span class="p">(</span><span class="n">_wrap_lone_kv_cache_configs</span><span class="p">),</span>
+</span><span data-line="719">    <span class="p">]</span> <span class="o">=</span> <span class="kc">None</span>
 </span><span data-line="720">
-</span><span data-line="721">        <span class="k">for</span> <span class="n">op</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">kv_cache_quant_configs</span><span class="p">:</span>
-</span><span data-line="722">            <span class="n">warnings_list</span><span class="p">:</span> <span class="nb">list</span><span class="p">[</span><span class="nb">str</span><span class="p">]</span> <span class="o">=</span> <span class="p">[]</span>
-</span><span data-line="723">            <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">global_config</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">op</span> <span class="ow">in</span> <span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">global_config</span><span class="o">.</span><span class="n">op_type_config</span> <span class="ow">or</span> <span class="p">{}):</span>
-</span><span data-line="724">                <span class="n">warnings_list</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="s2">"global_config.op_type_config"</span><span class="p">)</span>
-</span><span data-line="725">            <span class="k">for</span> <span class="n">scope_name</span><span class="p">,</span> <span class="n">scope_dict</span> <span class="ow">in</span> <span class="p">(</span>
-</span><span data-line="726">                <span class="p">(</span><span class="s2">"module_type_configs"</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">module_type_configs</span><span class="p">),</span>
-</span><span data-line="727">                <span class="p">(</span><span class="s2">"module_name_configs"</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">module_name_configs</span><span class="p">),</span>
-</span><span data-line="728">            <span class="p">):</span>
-</span><span data-line="729">                <span class="k">for</span> <span class="n">module_key</span><span class="p">,</span> <span class="n">module_cfg</span> <span class="ow">in</span> <span class="p">(</span><span class="n">scope_dict</span> <span class="ow">or</span> <span class="p">{})</span><span class="o">.</span><span class="n">items</span><span class="p">():</span>
-</span><span data-line="730">                    <span class="k">if</span> <span class="n">module_cfg</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">op</span> <span class="ow">in</span> <span class="p">(</span><span class="n">module_cfg</span><span class="o">.</span><span class="n">op_type_config</span> <span class="ow">or</span> <span class="p">{}):</span>
-</span><span data-line="731">                        <span class="n">warnings_list</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">scope_name</span><span class="si">}</span><span class="s2">[</span><span class="si">{</span><span class="n">module_key</span><span class="si">!r}</span><span class="s2">].op_type_config"</span><span class="p">)</span>
-</span><span data-line="732">
-</span><span data-line="733">            <span class="k">if</span> <span class="n">warnings_list</span><span class="p">:</span>
-</span><span data-line="734">                <span class="n">logger</span><span class="o">.</span><span class="n">warning</span><span class="p">(</span>
-</span><span data-line="735">                    <span class="s2">"kv_cache_quant_configs[</span><span class="si">%r</span><span class="s2">] is also present in </span><span class="si">%s</span><span class="s2">; the "</span>
-</span><span data-line="736">                    <span class="s2">"kv_cache_quant_configs entry will win at prepare time and the "</span>
-</span><span data-line="737">                    <span class="s2">"duplicate entries will be ignored."</span><span class="p">,</span>
-</span><span data-line="738">                    <span class="n">op</span><span class="p">,</span>
-</span><span data-line="739">                    <span class="s2">", "</span><span class="o">.</span><span class="n">join</span><span class="p">(</span><span class="n">warnings_list</span><span class="p">),</span>
-</span><span data-line="740">                <span class="p">)</span>
-</span><span data-line="741">        <span class="k">return</span> <span class="bp">self</span>
-</span><span data-line="742">
+</span><span data-line="721">    <span class="nd">@model_validator</span><span class="p">(</span><span class="n">mode</span><span class="o">=</span><span class="s2">"after"</span><span class="p">)</span>
+</span><span data-line="722">    <span class="k">def</span><span class="w"> </span><span class="nf">_validate_kv_cache_quant_configs</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Self</span><span class="p">:</span>
+</span><span data-line="723"><span class="w">        </span><span class="sd">"""Enforce graph-mode-only and warn on duplicate ``op_type_config[op]`` entries.</span>
+</span><span data-line="724">
+</span><span data-line="725"><span class="sd">        Each cache op's spec is carried inline by ``kv_cache_quant_configs[op]``. If the</span>
+</span><span data-line="726"><span class="sd">        same op key also appears under any ``op_type_config`` (in ``global_config``,</span>
+</span><span data-line="727"><span class="sd">        ``module_type_configs``, or ``module_name_configs``), warns that the</span>
+</span><span data-line="728"><span class="sd">        ``kv_cache_quant_configs`` entry will override it — the override is applied at</span>
+</span><span data-line="729"><span class="sd">        prepare time by ``_AnnotationHandler._override_cache_op_annotations`` and does</span>
+</span><span data-line="730"><span class="sd">        not mutate the user's ``QuantizerConfig``.</span>
+</span><span data-line="731"><span class="sd">        """</span>
+</span><span data-line="732">        <span class="k">if</span> <span class="ow">not</span> <span class="bp">self</span><span class="o">.</span><span class="n">kv_cache_quant_configs</span><span class="p">:</span>
+</span><span data-line="733">            <span class="k">return</span> <span class="bp">self</span>
+</span><span data-line="734">
+</span><span data-line="735">        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">execution_mode</span> <span class="o">!=</span> <span class="n">ExecutionMode</span><span class="o">.</span><span class="n">GRAPH</span><span class="p">:</span>
+</span><span data-line="736">            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+</span><span data-line="737">                <span class="sa">f</span><span class="s2">"kv_cache_quant_configs is only supported with "</span>
+</span><span data-line="738">                <span class="sa">f</span><span class="s2">"ExecutionMode.GRAPH (got </span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">execution_mode</span><span class="si">!r}</span><span class="s2">)."</span>
+</span><span data-line="739">            <span class="p">)</span>
+</span><span data-line="740">
+</span><span data-line="741">        <span class="k">for</span> <span class="n">op</span><span class="p">,</span> <span class="n">configs</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">kv_cache_quant_configs</span><span class="o">.</span><span class="n">items</span><span class="p">():</span>
+</span><span data-line="742">            <span class="k">if</span> <span class="ow">not</span> <span class="n">configs</span><span class="p">:</span>
+</span><span data-line="743">                <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"kv_cache_quant_configs[</span><span class="si">{</span><span class="n">op</span><span class="si">!r}</span><span class="s2">] maps no caches to configs."</span><span class="p">)</span>
+</span><span data-line="744">            <span class="k">if</span> <span class="nb">len</span><span class="p">({</span><span class="n">kc</span><span class="o">.</span><span class="n">quant_input_idx</span> <span class="k">for</span> <span class="n">kc</span> <span class="ow">in</span> <span class="n">configs</span><span class="o">.</span><span class="n">values</span><span class="p">()})</span> <span class="o">&gt;</span> <span class="mi">1</span><span class="p">:</span>
+</span><span data-line="745">                <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+</span><span data-line="746">                    <span class="sa">f</span><span class="s2">"kv_cache_quant_configs[</span><span class="si">{</span><span class="n">op</span><span class="si">!r}</span><span class="s2">] configs must quantize the same input."</span>
+</span><span data-line="747">                <span class="p">)</span>
+</span><span data-line="748">            <span class="n">warnings_list</span><span class="p">:</span> <span class="nb">list</span><span class="p">[</span><span class="nb">str</span><span class="p">]</span> <span class="o">=</span> <span class="p">[]</span>
+</span><span data-line="749">            <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">global_config</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">op</span> <span class="ow">in</span> <span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">global_config</span><span class="o">.</span><span class="n">op_type_config</span> <span class="ow">or</span> <span class="p">{}):</span>
+</span><span data-line="750">                <span class="n">warnings_list</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="s2">"global_config.op_type_config"</span><span class="p">)</span>
+</span><span data-line="751">            <span class="k">for</span> <span class="n">scope_name</span><span class="p">,</span> <span class="n">scope_dict</span> <span class="ow">in</span> <span class="p">(</span>
+</span><span data-line="752">                <span class="p">(</span><span class="s2">"module_type_configs"</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">module_type_configs</span><span class="p">),</span>
+</span><span data-line="753">                <span class="p">(</span><span class="s2">"module_name_configs"</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">module_name_configs</span><span class="p">),</span>
+</span><span data-line="754">            <span class="p">):</span>
+</span><span data-line="755">                <span class="k">for</span> <span class="n">module_key</span><span class="p">,</span> <span class="n">module_cfg</span> <span class="ow">in</span> <span class="p">(</span><span class="n">scope_dict</span> <span class="ow">or</span> <span class="p">{})</span><span class="o">.</span><span class="n">items</span><span class="p">():</span>
+</span><span data-line="756">                    <span class="k">if</span> <span class="n">module_cfg</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">op</span> <span class="ow">in</span> <span class="p">(</span><span class="n">module_cfg</span><span class="o">.</span><span class="n">op_type_config</span> <span class="ow">or</span> <span class="p">{}):</span>
+</span><span data-line="757">                        <span class="n">warnings_list</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">scope_name</span><span class="si">}</span><span class="s2">[</span><span class="si">{</span><span class="n">module_key</span><span class="si">!r}</span><span class="s2">].op_type_config"</span><span class="p">)</span>
+</span><span data-line="758">
+</span><span data-line="759">            <span class="k">if</span> <span class="n">warnings_list</span><span class="p">:</span>
+</span><span data-line="760">                <span class="n">logger</span><span class="o">.</span><span class="n">warning</span><span class="p">(</span>
+</span><span data-line="761">                    <span class="s2">"kv_cache_quant_configs[</span><span class="si">%r</span><span class="s2">] is also present in </span><span class="si">%s</span><span class="s2">; the "</span>
+</span><span data-line="762">                    <span class="s2">"kv_cache_quant_configs entry will win at prepare time and the "</span>
+</span><span data-line="763">                    <span class="s2">"duplicate entries will be ignored."</span><span class="p">,</span>
+</span><span data-line="764">                    <span class="n">op</span><span class="p">,</span>
+</span><span data-line="765">                    <span class="s2">", "</span><span class="o">.</span><span class="n">join</span><span class="p">(</span><span class="n">warnings_list</span><span class="p">),</span>
+</span><span data-line="766">                <span class="p">)</span>
+</span><span data-line="767">        <span class="k">return</span> <span class="bp">self</span>
+</span><span data-line="768">
 <div class="viewcode-block" id="QuantizerConfig.set_execution_mode">
 <a class="viewcode-back" href="../../../../api/generated/coreai_opt.quantization.QuantizerConfig.html#coreai_opt.quantization.QuantizerConfig.set_execution_mode">[docs]</a>
-</span><span data-line="743">    <span class="k">def</span><span class="w"> </span><span class="nf">set_execution_mode</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">mode</span><span class="p">:</span> <span class="n">ExecutionMode</span> <span class="o">|</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Self</span><span class="p">:</span>
-</span><span data-line="744"><span class="w">        </span><span class="sd">"""Set the quantization execution mode.</span>
-</span><span data-line="745">
-</span><span data-line="746"><span class="sd">        Args:</span>
-</span><span data-line="747"><span class="sd">            mode (ExecutionMode | str): Execution mode to use.</span>
-</span><span data-line="748"><span class="sd">                Accepts an ``ExecutionMode`` member (e.g. ``ExecutionMode.EAGER``)</span>
-</span><span data-line="749"><span class="sd">                or its string value (e.g. ``"graph"``, ``"eager"``).</span>
-</span><span data-line="750">
-</span><span data-line="751"><span class="sd">        Returns:</span>
-</span><span data-line="752"><span class="sd">            Self: This config, for method chaining.</span>
-</span><span data-line="753">
-</span><span data-line="754"><span class="sd">        Raises:</span>
-</span><span data-line="755"><span class="sd">            ValueError: If ``mode`` is a string that is not a valid</span>
-</span><span data-line="756"><span class="sd">                ``ExecutionMode`` value.</span>
-</span><span data-line="757">
-</span><span data-line="758"><span class="sd">        Example:</span>
-</span><span data-line="759"><span class="sd">            &gt;&gt;&gt; config = QuantizerConfig.presets.w4()</span>
-</span><span data-line="760"><span class="sd">            &gt;&gt;&gt; config.set_execution_mode(ExecutionMode.EAGER)</span>
-</span><span data-line="761">
-</span><span data-line="762"><span class="sd">        """</span>
-</span><span data-line="763">        <span class="bp">self</span><span class="o">.</span><span class="n">execution_mode</span> <span class="o">=</span> <span class="n">ExecutionMode</span><span class="p">(</span><span class="n">mode</span><span class="p">)</span>
-</span><span data-line="764">        <span class="k">return</span> <span class="bp">self</span></div>
+</span><span data-line="769">    <span class="k">def</span><span class="w"> </span><span class="nf">set_execution_mode</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">mode</span><span class="p">:</span> <span class="n">ExecutionMode</span> <span class="o">|</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Self</span><span class="p">:</span>
+</span><span data-line="770"><span class="w">        </span><span class="sd">"""Set the quantization execution mode.</span>
+</span><span data-line="771">
+</span><span data-line="772"><span class="sd">        Args:</span>
+</span><span data-line="773"><span class="sd">            mode (ExecutionMode | str): Execution mode to use.</span>
+</span><span data-line="774"><span class="sd">                Accepts an ``ExecutionMode`` member (e.g. ``ExecutionMode.EAGER``)</span>
+</span><span data-line="775"><span class="sd">                or its string value (e.g. ``"graph"``, ``"eager"``).</span>
+</span><span data-line="776">
+</span><span data-line="777"><span class="sd">        Returns:</span>
+</span><span data-line="778"><span class="sd">            Self: This config, for method chaining.</span>
+</span><span data-line="779">
+</span><span data-line="780"><span class="sd">        Raises:</span>
+</span><span data-line="781"><span class="sd">            ValueError: If ``mode`` is a string that is not a valid</span>
+</span><span data-line="782"><span class="sd">                ``ExecutionMode`` value.</span>
+</span><span data-line="783">
+</span><span data-line="784"><span class="sd">        Example:</span>
+</span><span data-line="785"><span class="sd">            &gt;&gt;&gt; config = QuantizerConfig.presets.w4()</span>
+</span><span data-line="786"><span class="sd">            &gt;&gt;&gt; config.set_execution_mode(ExecutionMode.EAGER)</span>
+</span><span data-line="787">
+</span><span data-line="788"><span class="sd">        """</span>
+</span><span data-line="789">        <span class="bp">self</span><span class="o">.</span><span class="n">execution_mode</span> <span class="o">=</span> <span class="n">ExecutionMode</span><span class="p">(</span><span class="n">mode</span><span class="p">)</span>
+</span><span data-line="790">        <span class="k">return</span> <span class="bp">self</span></div>
 </div>
 
-</span><span data-line="765">
-</span><span data-line="766">
-</span><span data-line="767"><span class="c1"># Preset wiring — after all classes so _presets can import ExecutionMode.</span>
-</span><span data-line="768"><span class="kn">from</span><span class="w"> </span><span class="nn">coreai_opt.quantization.config._presets</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span>  <span class="c1"># noqa: E402, PLC0415</span>
-</span><span data-line="769">    <span class="n">_ModuleQuantizerConfigPresets</span><span class="p">,</span>
-</span><span data-line="770">    <span class="n">_QuantizerConfigPresets</span><span class="p">,</span>
-</span><span data-line="771"><span class="p">)</span>
-</span><span data-line="772">
-</span><span data-line="773"><span class="n">ModuleQuantizerConfig</span><span class="o">.</span><span class="n">presets</span> <span class="o">=</span> <span class="n">_ModuleQuantizerConfigPresets</span><span class="p">(</span><span class="n">owner_cls</span><span class="o">=</span><span class="n">ModuleQuantizerConfig</span><span class="p">)</span>
-</span><span data-line="774"><span class="n">QuantizerConfig</span><span class="o">.</span><span class="n">presets</span> <span class="o">=</span> <span class="n">_QuantizerConfigPresets</span><span class="p">(</span><span class="n">owner_cls</span><span class="o">=</span><span class="n">QuantizerConfig</span><span class="p">)</span>
+</span><span data-line="791">
+</span><span data-line="792">
+</span><span data-line="793"><span class="c1"># Preset wiring — after all classes so _presets can import ExecutionMode.</span>
+</span><span data-line="794"><span class="kn">from</span><span class="w"> </span><span class="nn">coreai_opt.quantization.config._presets</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span>  <span class="c1"># noqa: E402, PLC0415</span>
+</span><span data-line="795">    <span class="n">_ModuleQuantizerConfigPresets</span><span class="p">,</span>
+</span><span data-line="796">    <span class="n">_QuantizerConfigPresets</span><span class="p">,</span>
+</span><span data-line="797"><span class="p">)</span>
+</span><span data-line="798">
+</span><span data-line="799"><span class="n">ModuleQuantizerConfig</span><span class="o">.</span><span class="n">presets</span> <span class="o">=</span> <span class="n">_ModuleQuantizerConfigPresets</span><span class="p">(</span><span class="n">owner_cls</span><span class="o">=</span><span class="n">ModuleQuantizerConfig</span><span class="p">)</span>
+</span><span data-line="800"><span class="n">QuantizerConfig</span><span class="o">.</span><span class="n">presets</span> <span class="o">=</span> <span class="n">_QuantizerConfigPresets</span><span class="p">(</span><span class="n">owner_cls</span><span class="o">=</span><span class="n">QuantizerConfig</span><span class="p">)</span>
 </span></pre></div>
         </article><button class="back-to-top" type="button">
   <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">

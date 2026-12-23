@@ -233,6 +233,7 @@ data-aria-dark="Switch to auto color mode">
 <li class="toctree-l2"><a class="reference internal" href="../../../api/generated/coreai_opt.quantization.config.QATSchedule.html">coreai_opt.quantization.config.QATSchedule</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../../api/generated/coreai_opt.quantization.spec.DynamicQParamsCalculator.html">coreai_opt.quantization.spec.DynamicQParamsCalculator</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../../api/generated/coreai_opt.quantization.spec.GlobalMinMaxQParamsCalculator.html">coreai_opt.quantization.spec.GlobalMinMaxQParamsCalculator</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../../api/generated/coreai_opt.quantization.spec.MSEQParamsCalculator.html">coreai_opt.quantization.spec.MSEQParamsCalculator</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../../api/generated/coreai_opt.quantization.spec.MinMaxRangeCalculator.html">coreai_opt.quantization.spec.MinMaxRangeCalculator</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../../api/generated/coreai_opt.quantization.spec.MovingAverageQParamsCalculator.html">coreai_opt.quantization.spec.MovingAverageQParamsCalculator</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../../api/generated/coreai_opt.quantization.spec.PerBlockGranularity.html">coreai_opt.quantization.spec.PerBlockGranularity</a></li>
@@ -354,8 +355,8 @@ data-aria-dark="Switch to auto color mode">
 </span><span data-line="17">    <span class="n">ensure_not_pruned</span> <span class="k">as</span> <span class="n">_ensure_not_pruned</span><span class="p">,</span>
 </span><span data-line="18">    <span class="n">ensure_single_original</span> <span class="k">as</span> <span class="n">_ensure_single_original</span><span class="p">,</span>
 </span><span data-line="19">    <span class="n">ensure_supported_quantization</span> <span class="k">as</span> <span class="n">_ensure_supported_quantization</span><span class="p">,</span>
-</span><span data-line="20">    <span class="n">full_precision_bits</span> <span class="k">as</span> <span class="n">_full_precision_bits</span><span class="p">,</span>
-</span><span data-line="21">    <span class="n">get_weight_compressor</span> <span class="k">as</span> <span class="n">_get_weight_compressor</span><span class="p">,</span>
+</span><span data-line="20">    <span class="n">get_eager_weight_compressor</span> <span class="k">as</span> <span class="n">_get_eager_weight_compressor</span><span class="p">,</span>
+</span><span data-line="21">    <span class="n">get_graph_weight_compressors</span> <span class="k">as</span> <span class="n">_get_graph_weight_compressors</span><span class="p">,</span>
 </span><span data-line="22">    <span class="n">named_modules_excluding_compression_machinery</span> <span class="k">as</span> <span class="n">_named_modules_excluding_compression_machinery</span><span class="p">,</span>
 </span><span data-line="23">    <span class="n">tensor_storage_bits</span> <span class="k">as</span> <span class="n">_tensor_storage_bits</span><span class="p">,</span>
 </span><span data-line="24"><span class="p">)</span>
@@ -397,90 +398,104 @@ data-aria-dark="Switch to auto color mode">
 </span><span data-line="55"><span class="k">def</span><span class="w"> </span><span class="nf">bits_per_weight</span><span class="p">(</span><span class="n">model</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">nn</span><span class="o">.</span><span class="n">Module</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">BitsPerWeightResult</span><span class="p">:</span>
 </span><span data-line="56"><span class="w">    </span><span class="sd">"""Compute the average bits-per-weight of a prepared ``coreai-opt`` model.</span>
 </span><span data-line="57">
-</span><span data-line="58"><span class="sd">    Walks the module tree once. For each parametrized weight, the dense original</span>
-</span><span data-line="59"><span class="sd">    tensor is counted at its effective compressed cost (eager mode quantization or</span>
-</span><span data-line="60"><span class="sd">    palettization). Every other directly-owned parameter (biases, norms) and every</span>
-</span><span data-line="61"><span class="sd">    buffer (BatchNorm running stats, RoPE caches, etc.) are counted at their</span>
-</span><span data-line="62"><span class="sd">    full-precision dtype cost, regardless of ``persistent=``.</span>
+</span><span data-line="58"><span class="sd">    Walks the module tree once. Each compressed weight is counted at its effective</span>
+</span><span data-line="59"><span class="sd">    compressed cost: eager mode quantization or palettization parametrizations, or</span>
+</span><span data-line="60"><span class="sd">    graph mode weight fake-quantizers. Every other directly-owned parameter (biases,</span>
+</span><span data-line="61"><span class="sd">    norms) and every buffer (BatchNorm running stats, RoPE caches, etc.) are counted</span>
+</span><span data-line="62"><span class="sd">    at their full-precision dtype cost, regardless of ``persistent=``.</span>
 </span><span data-line="63">
 </span><span data-line="64"><span class="sd">    Args:</span>
-</span><span data-line="65"><span class="sd">        model (torch.nn.Module): A full-precision, eager-mode quantized, or</span>
-</span><span data-line="66"><span class="sd">            palettized prepared model.</span>
+</span><span data-line="65"><span class="sd">        model (torch.nn.Module): A full-precision model, an eager mode quantized or</span>
+</span><span data-line="66"><span class="sd">            palettized prepared model, or a graph mode quantized prepared model.</span>
 </span><span data-line="67">
 </span><span data-line="68"><span class="sd">    Returns:</span>
 </span><span data-line="69"><span class="sd">        BitsPerWeightResult: Overall bpw, per-module breakdown, and the total</span>
 </span><span data-line="70"><span class="sd">        number of bits and weights used to derive them.</span>
 </span><span data-line="71">
 </span><span data-line="72"><span class="sd">    Raises:</span>
-</span><span data-line="73"><span class="sd">        NotImplementedError: If ``model`` is a graph-mode prepared model (a</span>
-</span><span data-line="74"><span class="sd">            ``torch.fx.GraphModule``) or a ``torch.export.ExportedProgram``, or if it</span>
-</span><span data-line="75"><span class="sd">            contains a weight compression whose storage cost this utility cannot</span>
-</span><span data-line="76"><span class="sd">            compute.</span>
+</span><span data-line="73"><span class="sd">        NotImplementedError: If ``model`` is a ``torch.export.ExportedProgram``, a</span>
+</span><span data-line="74"><span class="sd">            ``torch.fx.GraphModule`` not returned by ``prepare()`` (for example a</span>
+</span><span data-line="75"><span class="sd">            finalized one), or if it contains a weight compression whose storage</span>
+</span><span data-line="76"><span class="sd">            cost this utility cannot compute.</span>
 </span><span data-line="77"><span class="sd">    """</span>
-</span><span data-line="78">    <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">model</span><span class="p">,</span> <span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">fx</span><span class="o">.</span><span class="n">GraphModule</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">export</span><span class="o">.</span><span class="n">ExportedProgram</span><span class="p">)):</span>
+</span><span data-line="78">    <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">model</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">export</span><span class="o">.</span><span class="n">ExportedProgram</span><span class="p">):</span>
 </span><span data-line="79">        <span class="k">raise</span> <span class="ne">NotImplementedError</span><span class="p">(</span>
-</span><span data-line="80">            <span class="sa">f</span><span class="s2">"Graph mode prepared models are not supported currently, got </span><span class="si">{</span><span class="nb">type</span><span class="p">(</span><span class="n">model</span><span class="p">)</span><span class="si">}</span><span class="s2">. "</span>
-</span><span data-line="81">            <span class="s2">"Only full-precision, eager-mode quantized, and palettized "</span>
-</span><span data-line="82">            <span class="s2">"nn.Modules are handled."</span>
-</span><span data-line="83">        <span class="p">)</span>
-</span><span data-line="84">
-</span><span data-line="85">    <span class="n">module_bits</span><span class="p">:</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="nb">int</span><span class="p">]</span> <span class="o">=</span> <span class="n">defaultdict</span><span class="p">(</span><span class="nb">int</span><span class="p">)</span>
-</span><span data-line="86">    <span class="n">module_weights</span><span class="p">:</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="nb">int</span><span class="p">]</span> <span class="o">=</span> <span class="n">defaultdict</span><span class="p">(</span><span class="nb">int</span><span class="p">)</span>
-</span><span data-line="87">
-</span><span data-line="88">    <span class="c1"># id() of every Parameter / Buffer already counted, so a tied tensor</span>
-</span><span data-line="89">    <span class="c1"># is counted once</span>
-</span><span data-line="90">    <span class="n">seen_ids</span><span class="p">:</span> <span class="nb">set</span><span class="p">[</span><span class="nb">int</span><span class="p">]</span> <span class="o">=</span> <span class="nb">set</span><span class="p">()</span>
-</span><span data-line="91">
-</span><span data-line="92">    <span class="k">for</span> <span class="n">name</span><span class="p">,</span> <span class="n">module</span> <span class="ow">in</span> <span class="n">_named_modules_excluding_compression_machinery</span><span class="p">(</span><span class="n">model</span><span class="p">):</span>
-</span><span data-line="93">        <span class="c1"># Parametrized weights: count the dense original at its compressed cost.</span>
-</span><span data-line="94">        <span class="k">if</span> <span class="n">_parametrize</span><span class="o">.</span><span class="n">is_parametrized</span><span class="p">(</span><span class="n">module</span><span class="p">):</span>
-</span><span data-line="95">            <span class="k">for</span> <span class="n">tensor_name</span><span class="p">,</span> <span class="n">param_list</span> <span class="ow">in</span> <span class="n">module</span><span class="o">.</span><span class="n">parametrizations</span><span class="o">.</span><span class="n">items</span><span class="p">():</span>
-</span><span data-line="96">                <span class="n">_ensure_single_original</span><span class="p">(</span><span class="n">param_list</span><span class="p">,</span> <span class="n">name</span><span class="p">,</span> <span class="n">tensor_name</span><span class="p">)</span>
-</span><span data-line="97">                <span class="n">_ensure_not_pruned</span><span class="p">(</span><span class="n">param_list</span><span class="p">,</span> <span class="n">name</span><span class="p">,</span> <span class="n">tensor_name</span><span class="p">)</span>
-</span><span data-line="98">
-</span><span data-line="99">                <span class="n">original</span> <span class="o">=</span> <span class="n">param_list</span><span class="o">.</span><span class="n">original</span>
-</span><span data-line="100">                <span class="k">if</span> <span class="nb">id</span><span class="p">(</span><span class="n">original</span><span class="p">)</span> <span class="ow">in</span> <span class="n">seen_ids</span><span class="p">:</span>
-</span><span data-line="101">                    <span class="k">continue</span>
-</span><span data-line="102">                <span class="n">seen_ids</span><span class="o">.</span><span class="n">add</span><span class="p">(</span><span class="nb">id</span><span class="p">(</span><span class="n">original</span><span class="p">))</span>
-</span><span data-line="103">
-</span><span data-line="104">                <span class="n">compressor</span> <span class="o">=</span> <span class="n">_get_weight_compressor</span><span class="p">(</span><span class="n">param_list</span><span class="p">)</span>
-</span><span data-line="105">                <span class="n">_ensure_supported_quantization</span><span class="p">(</span><span class="n">compressor</span><span class="p">,</span> <span class="n">name</span><span class="p">,</span> <span class="n">tensor_name</span><span class="p">)</span>
-</span><span data-line="106">
-</span><span data-line="107">                <span class="n">module_bits</span><span class="p">[</span><span class="n">name</span><span class="p">]</span> <span class="o">+=</span> <span class="n">_tensor_storage_bits</span><span class="p">(</span><span class="n">original</span><span class="p">,</span> <span class="n">compressor</span><span class="p">)</span>
-</span><span data-line="108">                <span class="n">module_weights</span><span class="p">[</span><span class="n">name</span><span class="p">]</span> <span class="o">+=</span> <span class="n">original</span><span class="o">.</span><span class="n">numel</span><span class="p">()</span>
-</span><span data-line="109">
-</span><span data-line="110">        <span class="c1"># Directly-owned plain parameters: bias, untargeted weights, norms, etc.</span>
-</span><span data-line="111">        <span class="k">for</span> <span class="n">param</span> <span class="ow">in</span> <span class="n">module</span><span class="o">.</span><span class="n">parameters</span><span class="p">(</span><span class="n">recurse</span><span class="o">=</span><span class="kc">False</span><span class="p">):</span>
-</span><span data-line="112">            <span class="k">if</span> <span class="nb">id</span><span class="p">(</span><span class="n">param</span><span class="p">)</span> <span class="ow">in</span> <span class="n">seen_ids</span><span class="p">:</span>
-</span><span data-line="113">                <span class="k">continue</span>
-</span><span data-line="114">            <span class="n">seen_ids</span><span class="o">.</span><span class="n">add</span><span class="p">(</span><span class="nb">id</span><span class="p">(</span><span class="n">param</span><span class="p">))</span>
-</span><span data-line="115">            <span class="n">module_bits</span><span class="p">[</span><span class="n">name</span><span class="p">]</span> <span class="o">+=</span> <span class="n">_full_precision_bits</span><span class="p">(</span><span class="n">param</span><span class="p">)</span>
-</span><span data-line="116">            <span class="n">module_weights</span><span class="p">[</span><span class="n">name</span><span class="p">]</span> <span class="o">+=</span> <span class="n">param</span><span class="o">.</span><span class="n">numel</span><span class="p">()</span>
-</span><span data-line="117">
-</span><span data-line="118">        <span class="c1"># Buffers (BatchNorm running stats, RoPE caches, ...)</span>
-</span><span data-line="119">        <span class="c1"># recurse=False keeps buf_name un-prefixed, so the marker comparison is</span>
-</span><span data-line="120">        <span class="c1"># bare-to-bare.</span>
-</span><span data-line="121">        <span class="k">for</span> <span class="n">buf_name</span><span class="p">,</span> <span class="n">buf</span> <span class="ow">in</span> <span class="n">module</span><span class="o">.</span><span class="n">named_buffers</span><span class="p">(</span><span class="n">recurse</span><span class="o">=</span><span class="kc">False</span><span class="p">):</span>
-</span><span data-line="122">            <span class="k">if</span> <span class="n">buf_name</span> <span class="o">==</span> <span class="n">_PREPARED_MARKER</span> <span class="ow">or</span> <span class="nb">id</span><span class="p">(</span><span class="n">buf</span><span class="p">)</span> <span class="ow">in</span> <span class="n">seen_ids</span><span class="p">:</span>
+</span><span data-line="80">            <span class="s2">"bits_per_weight does not support a torch.export.ExportedProgram. Pass the "</span>
+</span><span data-line="81">            <span class="s2">"nn.Module before export, or the graph mode model returned by prepare()."</span>
+</span><span data-line="82">        <span class="p">)</span>
+</span><span data-line="83">
+</span><span data-line="84">    <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">model</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">fx</span><span class="o">.</span><span class="n">GraphModule</span><span class="p">)</span> <span class="ow">and</span> <span class="ow">not</span> <span class="nb">hasattr</span><span class="p">(</span><span class="n">model</span><span class="p">,</span> <span class="n">_PREPARED_MARKER</span><span class="p">):</span>
+</span><span data-line="85">        <span class="k">raise</span> <span class="ne">NotImplementedError</span><span class="p">(</span>
+</span><span data-line="86">            <span class="s2">"bits_per_weight only supports graph mode models returned by prepare(). "</span>
+</span><span data-line="87">            <span class="s2">"Call it before finalize(), or pass the nn.Module before export for a "</span>
+</span><span data-line="88">            <span class="s2">"full-precision model."</span>
+</span><span data-line="89">        <span class="p">)</span>
+</span><span data-line="90">    <span class="n">weight_compressors</span> <span class="o">=</span> <span class="p">(</span>
+</span><span data-line="91">        <span class="n">_get_graph_weight_compressors</span><span class="p">(</span><span class="n">model</span><span class="p">)</span> <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">model</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">fx</span><span class="o">.</span><span class="n">GraphModule</span><span class="p">)</span> <span class="k">else</span> <span class="p">{}</span>
+</span><span data-line="92">    <span class="p">)</span>
+</span><span data-line="93">
+</span><span data-line="94">    <span class="n">module_bits</span><span class="p">:</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="nb">int</span><span class="p">]</span> <span class="o">=</span> <span class="n">defaultdict</span><span class="p">(</span><span class="nb">int</span><span class="p">)</span>
+</span><span data-line="95">    <span class="n">module_weights</span><span class="p">:</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="nb">int</span><span class="p">]</span> <span class="o">=</span> <span class="n">defaultdict</span><span class="p">(</span><span class="nb">int</span><span class="p">)</span>
+</span><span data-line="96">
+</span><span data-line="97">    <span class="c1"># id() of every Parameter / Buffer already counted, so a tied tensor</span>
+</span><span data-line="98">    <span class="c1"># is counted once</span>
+</span><span data-line="99">    <span class="n">seen_ids</span><span class="p">:</span> <span class="nb">set</span><span class="p">[</span><span class="nb">int</span><span class="p">]</span> <span class="o">=</span> <span class="nb">set</span><span class="p">()</span>
+</span><span data-line="100">
+</span><span data-line="101">    <span class="k">for</span> <span class="n">name</span><span class="p">,</span> <span class="n">module</span> <span class="ow">in</span> <span class="n">_named_modules_excluding_compression_machinery</span><span class="p">(</span><span class="n">model</span><span class="p">):</span>
+</span><span data-line="102">        <span class="c1"># Parametrized weights: count the dense original at its compressed cost.</span>
+</span><span data-line="103">        <span class="k">if</span> <span class="n">_parametrize</span><span class="o">.</span><span class="n">is_parametrized</span><span class="p">(</span><span class="n">module</span><span class="p">):</span>
+</span><span data-line="104">            <span class="k">for</span> <span class="n">tensor_name</span><span class="p">,</span> <span class="n">param_list</span> <span class="ow">in</span> <span class="n">module</span><span class="o">.</span><span class="n">parametrizations</span><span class="o">.</span><span class="n">items</span><span class="p">():</span>
+</span><span data-line="105">                <span class="n">_ensure_single_original</span><span class="p">(</span><span class="n">param_list</span><span class="p">,</span> <span class="n">name</span><span class="p">,</span> <span class="n">tensor_name</span><span class="p">)</span>
+</span><span data-line="106">                <span class="n">_ensure_not_pruned</span><span class="p">(</span><span class="n">param_list</span><span class="p">,</span> <span class="n">name</span><span class="p">,</span> <span class="n">tensor_name</span><span class="p">)</span>
+</span><span data-line="107">
+</span><span data-line="108">                <span class="n">original</span> <span class="o">=</span> <span class="n">param_list</span><span class="o">.</span><span class="n">original</span>
+</span><span data-line="109">                <span class="k">if</span> <span class="nb">id</span><span class="p">(</span><span class="n">original</span><span class="p">)</span> <span class="ow">in</span> <span class="n">seen_ids</span><span class="p">:</span>
+</span><span data-line="110">                    <span class="k">continue</span>
+</span><span data-line="111">                <span class="n">seen_ids</span><span class="o">.</span><span class="n">add</span><span class="p">(</span><span class="nb">id</span><span class="p">(</span><span class="n">original</span><span class="p">))</span>
+</span><span data-line="112">
+</span><span data-line="113">                <span class="n">compressor</span> <span class="o">=</span> <span class="n">_get_eager_weight_compressor</span><span class="p">(</span><span class="n">param_list</span><span class="p">)</span>
+</span><span data-line="114">                <span class="n">_ensure_supported_quantization</span><span class="p">(</span><span class="n">compressor</span><span class="p">,</span> <span class="n">name</span><span class="p">,</span> <span class="n">tensor_name</span><span class="p">)</span>
+</span><span data-line="115">
+</span><span data-line="116">                <span class="n">module_bits</span><span class="p">[</span><span class="n">name</span><span class="p">]</span> <span class="o">+=</span> <span class="n">_tensor_storage_bits</span><span class="p">(</span><span class="n">original</span><span class="p">,</span> <span class="n">compressor</span><span class="p">)</span>
+</span><span data-line="117">                <span class="n">module_weights</span><span class="p">[</span><span class="n">name</span><span class="p">]</span> <span class="o">+=</span> <span class="n">original</span><span class="o">.</span><span class="n">numel</span><span class="p">()</span>
+</span><span data-line="118">
+</span><span data-line="119">        <span class="c1"># Directly-owned plain parameters: graph mode weights, bias, untargeted</span>
+</span><span data-line="120">        <span class="c1"># weights, norms, etc.</span>
+</span><span data-line="121">        <span class="k">for</span> <span class="n">param_name</span><span class="p">,</span> <span class="n">param</span> <span class="ow">in</span> <span class="n">module</span><span class="o">.</span><span class="n">named_parameters</span><span class="p">(</span><span class="n">recurse</span><span class="o">=</span><span class="kc">False</span><span class="p">):</span>
+</span><span data-line="122">            <span class="k">if</span> <span class="nb">id</span><span class="p">(</span><span class="n">param</span><span class="p">)</span> <span class="ow">in</span> <span class="n">seen_ids</span><span class="p">:</span>
 </span><span data-line="123">                <span class="k">continue</span>
-</span><span data-line="124">            <span class="n">seen_ids</span><span class="o">.</span><span class="n">add</span><span class="p">(</span><span class="nb">id</span><span class="p">(</span><span class="n">buf</span><span class="p">))</span>
-</span><span data-line="125">            <span class="n">module_bits</span><span class="p">[</span><span class="n">name</span><span class="p">]</span> <span class="o">+=</span> <span class="n">_full_precision_bits</span><span class="p">(</span><span class="n">buf</span><span class="p">)</span>
-</span><span data-line="126">            <span class="n">module_weights</span><span class="p">[</span><span class="n">name</span><span class="p">]</span> <span class="o">+=</span> <span class="n">buf</span><span class="o">.</span><span class="n">numel</span><span class="p">()</span>
-</span><span data-line="127">
-</span><span data-line="128">    <span class="n">total_bits</span> <span class="o">=</span> <span class="nb">sum</span><span class="p">(</span><span class="n">module_bits</span><span class="o">.</span><span class="n">values</span><span class="p">())</span>
-</span><span data-line="129">    <span class="n">total_weights</span> <span class="o">=</span> <span class="nb">sum</span><span class="p">(</span><span class="n">module_weights</span><span class="o">.</span><span class="n">values</span><span class="p">())</span>
-</span><span data-line="130">    <span class="n">per_module_map</span> <span class="o">=</span> <span class="p">{</span>
-</span><span data-line="131">        <span class="n">name</span><span class="p">:</span> <span class="n">bits</span> <span class="o">/</span> <span class="n">module_weights</span><span class="p">[</span><span class="n">name</span><span class="p">]</span>
-</span><span data-line="132">        <span class="k">for</span> <span class="n">name</span><span class="p">,</span> <span class="n">bits</span> <span class="ow">in</span> <span class="n">module_bits</span><span class="o">.</span><span class="n">items</span><span class="p">()</span>
-</span><span data-line="133">        <span class="k">if</span> <span class="n">module_weights</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="n">name</span><span class="p">,</span> <span class="mi">0</span><span class="p">)</span> <span class="o">&gt;</span> <span class="mi">0</span>
-</span><span data-line="134">    <span class="p">}</span>
-</span><span data-line="135">    <span class="n">bpw</span> <span class="o">=</span> <span class="n">total_bits</span> <span class="o">/</span> <span class="n">total_weights</span> <span class="k">if</span> <span class="n">total_weights</span> <span class="o">&gt;</span> <span class="mi">0</span> <span class="k">else</span> <span class="mf">0.0</span>
-</span><span data-line="136">    <span class="k">return</span> <span class="n">BitsPerWeightResult</span><span class="p">(</span>
-</span><span data-line="137">        <span class="n">bpw</span><span class="o">=</span><span class="n">bpw</span><span class="p">,</span>
-</span><span data-line="138">        <span class="n">per_module_map</span><span class="o">=</span><span class="n">per_module_map</span><span class="p">,</span>
-</span><span data-line="139">        <span class="n">total_bits</span><span class="o">=</span><span class="n">total_bits</span><span class="p">,</span>
-</span><span data-line="140">        <span class="n">total_weights</span><span class="o">=</span><span class="n">total_weights</span><span class="p">,</span>
-</span><span data-line="141">    <span class="p">)</span></div>
+</span><span data-line="124">            <span class="n">seen_ids</span><span class="o">.</span><span class="n">add</span><span class="p">(</span><span class="nb">id</span><span class="p">(</span><span class="n">param</span><span class="p">))</span>
+</span><span data-line="125">            <span class="n">compressor</span> <span class="o">=</span> <span class="n">weight_compressors</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="nb">id</span><span class="p">(</span><span class="n">param</span><span class="p">))</span>
+</span><span data-line="126">            <span class="n">_ensure_supported_quantization</span><span class="p">(</span><span class="n">compressor</span><span class="p">,</span> <span class="n">name</span><span class="p">,</span> <span class="n">param_name</span><span class="p">)</span>
+</span><span data-line="127">            <span class="n">module_bits</span><span class="p">[</span><span class="n">name</span><span class="p">]</span> <span class="o">+=</span> <span class="n">_tensor_storage_bits</span><span class="p">(</span><span class="n">param</span><span class="p">,</span> <span class="n">compressor</span><span class="p">)</span>
+</span><span data-line="128">            <span class="n">module_weights</span><span class="p">[</span><span class="n">name</span><span class="p">]</span> <span class="o">+=</span> <span class="n">param</span><span class="o">.</span><span class="n">numel</span><span class="p">()</span>
+</span><span data-line="129">
+</span><span data-line="130">        <span class="c1"># Buffers (BatchNorm running stats, RoPE caches, ...)</span>
+</span><span data-line="131">        <span class="c1"># recurse=False keeps buf_name un-prefixed, so the marker comparison is</span>
+</span><span data-line="132">        <span class="c1"># bare-to-bare.</span>
+</span><span data-line="133">        <span class="k">for</span> <span class="n">buf_name</span><span class="p">,</span> <span class="n">buf</span> <span class="ow">in</span> <span class="n">module</span><span class="o">.</span><span class="n">named_buffers</span><span class="p">(</span><span class="n">recurse</span><span class="o">=</span><span class="kc">False</span><span class="p">):</span>
+</span><span data-line="134">            <span class="k">if</span> <span class="n">buf_name</span> <span class="o">==</span> <span class="n">_PREPARED_MARKER</span> <span class="ow">or</span> <span class="nb">id</span><span class="p">(</span><span class="n">buf</span><span class="p">)</span> <span class="ow">in</span> <span class="n">seen_ids</span><span class="p">:</span>
+</span><span data-line="135">                <span class="k">continue</span>
+</span><span data-line="136">            <span class="n">seen_ids</span><span class="o">.</span><span class="n">add</span><span class="p">(</span><span class="nb">id</span><span class="p">(</span><span class="n">buf</span><span class="p">))</span>
+</span><span data-line="137">            <span class="n">compressor</span> <span class="o">=</span> <span class="n">weight_compressors</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="nb">id</span><span class="p">(</span><span class="n">buf</span><span class="p">))</span>
+</span><span data-line="138">            <span class="n">_ensure_supported_quantization</span><span class="p">(</span><span class="n">compressor</span><span class="p">,</span> <span class="n">name</span><span class="p">,</span> <span class="n">buf_name</span><span class="p">)</span>
+</span><span data-line="139">            <span class="n">module_bits</span><span class="p">[</span><span class="n">name</span><span class="p">]</span> <span class="o">+=</span> <span class="n">_tensor_storage_bits</span><span class="p">(</span><span class="n">buf</span><span class="p">,</span> <span class="n">compressor</span><span class="p">)</span>
+</span><span data-line="140">            <span class="n">module_weights</span><span class="p">[</span><span class="n">name</span><span class="p">]</span> <span class="o">+=</span> <span class="n">buf</span><span class="o">.</span><span class="n">numel</span><span class="p">()</span>
+</span><span data-line="141">
+</span><span data-line="142">    <span class="n">total_bits</span> <span class="o">=</span> <span class="nb">sum</span><span class="p">(</span><span class="n">module_bits</span><span class="o">.</span><span class="n">values</span><span class="p">())</span>
+</span><span data-line="143">    <span class="n">total_weights</span> <span class="o">=</span> <span class="nb">sum</span><span class="p">(</span><span class="n">module_weights</span><span class="o">.</span><span class="n">values</span><span class="p">())</span>
+</span><span data-line="144">    <span class="n">per_module_map</span> <span class="o">=</span> <span class="p">{</span>
+</span><span data-line="145">        <span class="n">name</span><span class="p">:</span> <span class="n">bits</span> <span class="o">/</span> <span class="n">module_weights</span><span class="p">[</span><span class="n">name</span><span class="p">]</span>
+</span><span data-line="146">        <span class="k">for</span> <span class="n">name</span><span class="p">,</span> <span class="n">bits</span> <span class="ow">in</span> <span class="n">module_bits</span><span class="o">.</span><span class="n">items</span><span class="p">()</span>
+</span><span data-line="147">        <span class="k">if</span> <span class="n">module_weights</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="n">name</span><span class="p">,</span> <span class="mi">0</span><span class="p">)</span> <span class="o">&gt;</span> <span class="mi">0</span>
+</span><span data-line="148">    <span class="p">}</span>
+</span><span data-line="149">    <span class="n">bpw</span> <span class="o">=</span> <span class="n">total_bits</span> <span class="o">/</span> <span class="n">total_weights</span> <span class="k">if</span> <span class="n">total_weights</span> <span class="o">&gt;</span> <span class="mi">0</span> <span class="k">else</span> <span class="mf">0.0</span>
+</span><span data-line="150">    <span class="k">return</span> <span class="n">BitsPerWeightResult</span><span class="p">(</span>
+</span><span data-line="151">        <span class="n">bpw</span><span class="o">=</span><span class="n">bpw</span><span class="p">,</span>
+</span><span data-line="152">        <span class="n">per_module_map</span><span class="o">=</span><span class="n">per_module_map</span><span class="p">,</span>
+</span><span data-line="153">        <span class="n">total_bits</span><span class="o">=</span><span class="n">total_bits</span><span class="p">,</span>
+</span><span data-line="154">        <span class="n">total_weights</span><span class="o">=</span><span class="n">total_weights</span><span class="p">,</span>
+</span><span data-line="155">    <span class="p">)</span></div>
 
 </span></pre></div>
         </article><button class="back-to-top" type="button">

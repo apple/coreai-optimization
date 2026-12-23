@@ -16,6 +16,10 @@ Concrete subclasses inherit from either:
   export.
 
 Subclasses must implement `forward(tensor) -> (scale, zero_point, minval)`.
+Range statistics (`min_val`/`max_val`, `running_min`/`running_max`) are
+kept in `torch.float32`. `scale` and `minval` are stored and returned in
+`tensor.dtype` (except `scale_dtype=torch.float8_e8m0fnu`, where `scale`
+stays in `torch.float32` until export), and `zero_point` in `torch.int32`.
 
 * **Parameters:**
   * **dtype** (*torch.dtype*)
