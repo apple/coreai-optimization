@@ -155,6 +155,16 @@ class TestMagnitudePruner:
         sparsity = (linear_100x100_unique.weight == 0).float().mean().item()
         assert sparsity == expected, f"Expected {expected}, got {sparsity}"
 
+    @pytest.mark.parametrize("sparsity", [0.29, 0.57, 0.58])
+    @pytest.mark.parametrize(
+        "scheme", [Unstructured(), ChannelStructured(axis=0)], ids=["unstructured", "channel"]
+    )
+    def test_mask_prunes_exact_count(self, sparsity: float, scheme) -> None:
+        """100 * sparsity is just below a whole number in floats; the count must not drop."""
+        weight = torch.arange(1, 101, dtype=torch.float32).reshape(100, 1)
+        mask = _MagnitudePruneImpl.compute_mask(weight, sparsity, scheme)
+        assert int((mask == 0).sum().item()) == round(100 * sparsity)
+
     def test_magnitude_logic(self) -> None:
         """Tensor with values 0-99: prune to 50% keeps values 50-99."""
         model = nn.Linear(100, 1, bias=False)

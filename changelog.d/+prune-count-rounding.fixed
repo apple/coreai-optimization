@@ -1,0 +1,1 @@
+Fix magnitude pruning removing one element or channel too few when `count * target_sparsity` lands just below a whole number in floating point (e.g. 29 of 100 at `target_sparsity=0.29`).
