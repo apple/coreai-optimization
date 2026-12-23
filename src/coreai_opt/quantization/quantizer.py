@@ -330,6 +330,7 @@ class Quantizer(_BaseQuantizer):
         export_with_no_grad: bool = True,
         *,
         state_dict: Mapping[str, torch.Tensor] | None = None,
+        _pattern_aware: bool = False,
     ) -> nn.Module | fx.GraphModule:
         """
         Prepare the model for quantization by inserting fake quantization modules.
@@ -401,7 +402,9 @@ class Quantizer(_BaseQuantizer):
                     UserWarning,
                     stacklevel=2,
                 )
-            prepared_model = self._quantizer.prepare(example_inputs, state_dict=state_dict)
+            prepared_model = self._quantizer.prepare(
+                example_inputs, state_dict=state_dict, _pattern_aware=_pattern_aware
+            )
         else:
             prepared_model = self._quantizer.prepare(
                 example_inputs,

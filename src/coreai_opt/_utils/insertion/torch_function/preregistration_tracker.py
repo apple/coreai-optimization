@@ -45,6 +45,7 @@ class PreregistrationTracker:
         function: Callable,
         pending_inputs: list[PendingOptimizerRegistration],
         pending_outputs: list[PendingOptimizerRegistration],
+        node_index: int | None = None,
     ) -> None:
         """
         Record a function invocation with pending optimizer registrations.
@@ -55,6 +56,7 @@ class PreregistrationTracker:
             function: The function being called
             pending_inputs: Pending input optimizer registrations
             pending_outputs: Pending output optimizer registrations
+            node_index: Index of the call's node in the recorded op graph, if any
 
         Raises:
             RuntimeError: If the module was not initialized
@@ -69,7 +71,7 @@ class PreregistrationTracker:
         if func_name not in self._pending[module_name]:
             self._pending[module_name][func_name] = []
         self._pending[module_name][func_name].append(
-            FunctionPreregistrationRecord(function, pending_inputs, pending_outputs)
+            FunctionPreregistrationRecord(function, pending_inputs, pending_outputs, node_index)
         )
 
     def get_function_call_count(self, module_name: str, func_name: str) -> int:

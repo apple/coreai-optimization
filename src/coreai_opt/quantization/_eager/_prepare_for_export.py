@@ -273,26 +273,24 @@ def _process_activation_quantization(model: nn.Module):
     Replace FakeQuantizeImplBase modules with ActivationQuantizeParametrization
     followed by ActivationDequantizeParametrization.
     """
-    modules_to_replace = []
-
-    # Collect modules that need to be replaced
-    # If there are duplicated fake quant modules they should ideally have duplicated
-    # parent modules as well, unless manually inserted. Since we don't yet support
-    # manual insertion, we aren't handling duplicates separately (remove_duplicate=True)
+    # A fake quant module can be registered under several names (shared quantizers); each one
+    # gets a single replacement that is set under all of its names.
     #
     # Collect before mutating: named_modules() walks the live tree, so replacing a
     # module mid-iteration would invalidate the traversal.
-    for name, module in list(model.named_modules(remove_duplicate=True)):
+    modules_to_replace: dict[int, tuple[FakeQuantizeImplBase, list[str]]] = {}
+    for name, module in list(model.named_modules(remove_duplicate=False)):
         if isinstance(module, FakeQuantizeImplBase) and module.quantization_target in (
             CompressionTargetTensor.ACTIVATION,
         ):
-            modules_to_replace.append((name, module))
+            modules_to_replace.setdefault(id(module), (module, []))[1].append(name)
 
     # Replace each FakeQuantizeImplBase module
-    for name, fake_quant_module in modules_to_replace:
+    for fake_quant_module, names in modules_to_replace.values():
         replacement_module = _build_activation_replacement_module(fake_quant_module)
-        parent_module, attr_name = get_parent_module_and_attr_name(model, name)
-        setattr(parent_module, attr_name, replacement_module)
+        for name in names:
+            parent_module, attr_name = get_parent_module_and_attr_name(model, name)
+            setattr(parent_module, attr_name, replacement_module)
 
 
 def prepare_for_mlir_export(

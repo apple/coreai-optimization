@@ -129,17 +129,19 @@ def _populate_boundary_ops_graph(
 
         subtree_nodes = module_to_nodes.get(module.module_name, [])
         input_consumer_tuples, output_nodes = get_module_boundary_nodes(subtree_nodes)
-        # input_ops: keyed by spec index (enumerate position in input_consumer_tuples,
-        # which already excludes state nodes via is_coreai_compressed_state_node).
-        module.input_ops = {
-            idx: [
+        # input_ops: keyed by spec index (position of the external node among the distinct
+        # external nodes of input_consumer_tuples, which already excludes state nodes via
+        # is_coreai_compressed_state_node), with one edge per consumer.
+        module.input_ops = {}
+        input_indices: dict[torch.fx.Node, int] = {}
+        for external, consumer in input_consumer_tuples:
+            idx = input_indices.setdefault(external, len(input_indices))
+            module.input_ops.setdefault(idx, []).append(
                 BoundaryEdge(
                     op=node_name_to_op_info[consumer.name],
                     index=consumer.all_input_nodes.index(external),
                 )
-            ]
-            for idx, (external, consumer) in enumerate(input_consumer_tuples)
-        }
+            )
         # output_ops: keyed by spec index (enumerate position in output_nodes).
         module.output_ops = {
             idx: BoundaryEdge(

@@ -75,14 +75,18 @@ def remove_fake_quant_modules(
 
     # Remove activation FQ standalone modules
     ids_to_remove = {id(m) for m in modules_to_remove}
-    for name, module in list(model.named_modules(remove_duplicate=True)):
+    removed_ids: set[int] = set()
+    for name, module in list(model.named_modules(remove_duplicate=False)):
         if (
             isinstance(module, FakeQuantizeImplBase)
             and module.quantization_target == CompressionTargetTensor.ACTIVATION
             and id(module) in ids_to_remove
         ):
+            # A shared quantizer is registered under several names, possibly reached twice.
             parent_module, attr_name = get_parent_module_and_attr_name(model, name)
-            delattr(parent_module, attr_name)
-            num_removed += 1
+            if attr_name in parent_module._modules:
+                delattr(parent_module, attr_name)
+            removed_ids.add(id(module))
+    num_removed += len(removed_ids)
 
     return num_removed

@@ -509,6 +509,8 @@ def export_model(
     Raises:
         RuntimeError: If ``torch.export.export()`` fails.
     """
+    hook_registries = _global_module_registration_hooks()
+    hooks_before = [set(registry) for registry in hook_registries]
     try:
         context = torch.no_grad() if export_with_no_grad else nullcontext()
         with context:
@@ -521,6 +523,11 @@ def export_model(
                 exported_model = exported_program.module()
         return exported_model
     except Exception as e:
+        # A failed export can leave its module registration hooks installed (e.g. the buffer
+        # assignment hook of non-strict export), which breaks later register_buffer calls.
+        for registry, keys in zip(hook_registries, hooks_before, strict=True):
+            for key in set(registry) - keys:
+                del registry[key]
         no_grad_hint = (
             "  - Try export_with_no_grad=False — the torch.no_grad() context can "
             "modify tracing behavior for some models.\n"
@@ -543,6 +550,20 @@ def export_model(
             f"  - As a last resort, consider using EAGER execution mode: "
             f"config.execution_mode = ExecutionMode.EAGER"
         ) from e
+
+
+def _global_module_registration_hooks() -> list[dict]:
+    """Return the global module, parameter and buffer registration hook dicts of torch."""
+    names = (
+        "_global_module_registration_hooks",
+        "_global_parameter_registration_hooks",
+        "_global_buffer_registration_hooks",
+    )
+    return [
+        registry
+        for name in names
+        if isinstance(registry := getattr(torch.nn.modules.module, name, None), dict)
+    ]
 
 
 def _unwrap_tensors_for_safetensors(
