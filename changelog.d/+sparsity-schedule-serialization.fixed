@@ -1,0 +1,1 @@
+Fix `MagnitudePrunerConfig` losing its `sparsity_schedule` on `to_dict` / `from_dict`, and accept a schedule given as a dict with a registry `type` (e.g. from YAML).

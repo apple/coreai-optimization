@@ -11,9 +11,11 @@ import torch.nn as nn
 
 from coreai_opt._utils.config_utils import spec_dict_is_active
 from coreai_opt.pruning.config import (
+    ConstantSparsitySchedule,
     MagnitudePrunerConfig,
     ModuleMagnitudePrunerConfig,
     OpMagnitudePrunerConfig,
+    PolynomialDecaySchedule,
 )
 from coreai_opt.pruning.spec import (
     ChannelStructured,
@@ -309,6 +311,36 @@ class TestPruningConfig:
         assert "magnitude_pruning_config" in config_dict
         restored = MagnitudePrunerConfig.from_dict(config_dict)
         assert restored.global_config.op_state_spec["weight"].target_sparsity == 0.5
+
+    def test_config_round_trip_keeps_sparsity_schedule(self) -> None:
+        """A sparsity schedule survives to_dict / from_dict with its concrete type."""
+        schedule = PolynomialDecaySchedule(begin_step=10, total_iters=100, power=2.0)
+        config = MagnitudePrunerConfig(
+            global_config=ModuleMagnitudePrunerConfig(sparsity_schedule=schedule),
+            module_name_configs={
+                "linear1": ModuleMagnitudePrunerConfig(
+                    sparsity_schedule=ConstantSparsitySchedule(begin_step=5)
+                ),
+            },
+        )
+        restored = MagnitudePrunerConfig.from_dict(config.to_dict())
+        assert restored.global_config.sparsity_schedule == schedule
+        assert restored.module_name_configs["linear1"].sparsity_schedule == (
+            ConstantSparsitySchedule(begin_step=5)
+        )
+
+    def test_config_sparsity_schedule_from_dict(self) -> None:
+        """A sparsity schedule can be given as a dict with a registry type, as in YAML."""
+        config = MagnitudePrunerConfig.from_dict(
+            {
+                "magnitude_pruning_config": {
+                    "global_config": {
+                        "sparsity_schedule": {"type": "polynomial_decay", "total_iters": 100},
+                    },
+                },
+            }
+        )
+        assert config.global_config.sparsity_schedule == PolynomialDecaySchedule(total_iters=100)
 
     def test_config_disable_global(self) -> None:
         """Setting global_config to None disables pruning globally."""
