@@ -31,6 +31,19 @@ The two casting passes apply different selection criteria, resulting in differen
 
 **FP32 → FP16.** The FP pass is relatively aggressive: it attempts to cast all floating-point state and operations to FP16 by default. The main exception is numerical safety — tensors whose values exceed the FP16 representable range (approximately ±65504) are left in FP32 to avoid overflow. Users can supply `calibration_data` (an iterable yielding sample inputs, such as `[tensor]`, `[(arg1, arg2)]`, or a `DataLoader`) to `cast_fp32_to_fp16` or `cast_to_16_bit_precision` to automatically observe intermediate activation ranges and preserve operations whose activations exceed FP16 range in FP32. Users can also provide `ignored_ops` (as a set/collection of `OpOverload` or `OpOverloadPacket` instances such as `{torch.ops.aten.exp}`, or as a predicate function `Callable[[torch.fx.Node], bool]`) to explicitly preserve specific operations in FP32.
 
+By default, `ignored_ops` is `coreai_opt.casting.ANE_UNSAFE_FP16_OPS`, the set of operations that are unsafe to run in FP16 on the Apple Neural Engine (ANE). Currently this is `torch.topk`, which in FP16 packs two 16-bit indices into each 32-bit output word on ANE and corrupts the indices, so it is kept in FP32 with boundary casts (its indices stay `int64`). Passing your own `ignored_ops` **replaces** this default, so to ignore additional operations and keep the ANE guard, pass the union:
+
+```python
+import torch
+from coreai_opt.casting import ANE_UNSAFE_FP16_OPS, cast_to_16_bit_precision
+
+cast_to_16_bit_precision(
+    exported_program, ignored_ops=ANE_UNSAFE_FP16_OPS | {torch.ops.aten.exp}
+)
+```
+
+Pass `ignored_ops=None` to disable all ignoring, including the ANE guard.
+
 **INT32/INT64 → INT16.** The INT pass is more conservative. Rather than casting all integer tensors, it targets only those that are likely to benefit without risking correctness. A tensor is skipped if any of the following apply:
 
 - It is **constant-foldable**: its value is fully determined at compile time and will be folded away, so a dtype change has no effect.
