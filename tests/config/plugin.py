@@ -46,8 +46,8 @@ def pytest_addoption(parser: pytest.Parser) -> None:
             "  cpu                   - SpecializationOptions.cpu_only() (BNNS)\n"
             "  gpu                   - preferred ComputeUnitKind.gpu() (MPSGraph)\n"
             "  neural_engine         - preferred ComputeUnitKind.neural_engine()\n"
-            "Anything other than 'interpreter' unsets USE_LOCAL_COREAI so the OS\n"
-            "runtime is used."
+            "Anything other than 'interpreter' unsets USE_LOCAL_COREAI and sets\n"
+            "USE_OS_COREAI=1 so the OS runtime is used."
         ),
     )
 

@@ -5,7 +5,8 @@
 
 """Environment variables that native runtimes read once, when they are loaded.
 
-``USE_LOCAL_COREAI`` and ``OMP_NUM_THREADS`` are read by native libraries as they load.
+``USE_LOCAL_COREAI``, ``USE_OS_COREAI`` and ``OMP_NUM_THREADS`` are read by native libraries
+as they load.
 """
 
 import os
@@ -13,6 +14,9 @@ import sys
 
 #: Selects the local coreai runtime
 USE_LOCAL_COREAI_ENV_VAR = "USE_LOCAL_COREAI"
+
+#: Selects the OS coreai runtime
+USE_OS_COREAI_ENV_VAR = "USE_OS_COREAI"
 
 #: Carries the ``--compute-unit-kind`` choice to the helpers that act on it.
 COMPUTE_UNIT_KIND_ENV_VAR = "COREAI_OPT_TEST_COMPUTE_UNIT_KIND"
@@ -34,7 +38,8 @@ def select_compute_unit_kind(kind: str) -> None:
     defaulted to ``1`` — ``setdefault`` rather than assignment, so an explicit
     ``USE_LOCAL_COREAI=0`` (the override documented in the Makefile) still wins.
     The real compute units are only exposed by the OS runtime, so the variable is
-    dropped for those.
+    dropped for those and ``USE_OS_COREAI`` is set, because the runtime treats a
+    ``coreai-core`` package install as a dev install and would keep the bundled one.
 
     Args:
         kind (str): One of :data:`COMPUTE_UNIT_KINDS`.
@@ -49,6 +54,7 @@ def select_compute_unit_kind(kind: str) -> None:
         os.environ.setdefault(USE_LOCAL_COREAI_ENV_VAR, "1")
     else:
         os.environ.pop(USE_LOCAL_COREAI_ENV_VAR, None)
+        os.environ[USE_OS_COREAI_ENV_VAR] = "1"
 
 
 def get_compute_unit_kind() -> str:
