@@ -1,0 +1,1 @@
+The module-scoped `enable_observer`, `disable_observer`, `enable_fake_quant` and `disable_fake_quant` APIs now reach every fake-quantizer when given the prepared model itself as `module`; before, they silently did nothing.
