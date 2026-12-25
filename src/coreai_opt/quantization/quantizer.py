@@ -303,7 +303,8 @@ class Quantizer(_BaseQuantizer):
             raise ValueError(f"Module {module} is not a submodule of the prepared model.")
 
         for child_name, _ in module.named_modules():
-            full_name = f"{prefix}.{child_name}" if child_name else prefix
+            # The root module's prefix is "", so join only the non-empty parts.
+            full_name = ".".join(part for part in (prefix, child_name) if part)
             for fq in self._module_to_fqs.get(full_name, []):
                 fq.apply(fn)
 

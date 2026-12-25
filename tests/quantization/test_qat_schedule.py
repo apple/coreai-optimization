@@ -511,6 +511,19 @@ class TestLowLevelAPIs:
         assert _all_fake_quant_enabled(conv_fqs)
         assert _all_fake_quant_disabled(non_conv_fqs)
 
+    def test_enable_disable_on_root_module(self, execution_mode):
+        """Passing the prepared model itself reaches every FQ in it."""
+        quantizer = self._make_quantizer(execution_mode)
+        model = quantizer._model
+
+        quantizer.disable_observer()
+        quantizer.enable_observer(model)
+        assert _all_observers_enabled(model)
+
+        quantizer.disable_fake_quant()
+        quantizer.enable_fake_quant(model)
+        assert _all_fake_quant_enabled(model)
+
     def test_all_blocked_when_schedule_configured(self, execution_mode):
         """All low-level APIs raise RuntimeError when a schedule is set."""
         schedule = QATSchedule(enable_observer=0, enable_fake_quant=5)
