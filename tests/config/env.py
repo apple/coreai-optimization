@@ -5,7 +5,8 @@
 
 """Environment variables that native runtimes read once, when they are loaded.
 
-``USE_LOCAL_COREAI`` and ``OMP_NUM_THREADS`` are read by native libraries as they load.
+``USE_LOCAL_COREAI``, ``USE_OS_COREAI`` and ``OMP_NUM_THREADS`` are read by native libraries
+as they load.
 """
 
 import os
@@ -13,6 +14,13 @@ import sys
 
 #: Selects the local coreai runtime
 USE_LOCAL_COREAI_ENV_VAR = "USE_LOCAL_COREAI"
+
+#: Selects the OS coreai runtime
+USE_OS_COREAI_ENV_VAR = "USE_OS_COREAI"
+
+#: ``USE_LOCAL_COREAI`` values that opt out of the bundled runtime. ``coreai.runtime``
+#: treats any value as "on", so these are translated before it loads.
+_LOCAL_RUNTIME_OFF_VALUES: tuple[str, ...] = ("0", "")
 
 #: Carries the ``--compute-unit-kind`` choice to the helpers that act on it.
 COMPUTE_UNIT_KIND_ENV_VAR = "COREAI_OPT_TEST_COMPUTE_UNIT_KIND"
@@ -31,10 +39,15 @@ def select_compute_unit_kind(kind: str) -> None:
     """Record the compute unit and point ``coreai_torch`` at the matching runtime.
 
     ``interpreter`` needs the bundled runtime, so ``USE_LOCAL_COREAI`` is
-    defaulted to ``1`` — ``setdefault`` rather than assignment, so an explicit
-    ``USE_LOCAL_COREAI=0`` (the override documented in the Makefile) still wins.
+    defaulted to ``1`` unless the caller opted out: ``USE_OS_COREAI`` is already
+    set (what ``make USE_LOCAL_COREAI=0`` exports), or ``USE_LOCAL_COREAI`` is set
+    to ``0`` or empty. ``coreai.runtime`` only checks whether ``USE_LOCAL_COREAI``
+    is set, not its value, so an explicit ``0`` is dropped and ``USE_OS_COREAI``
+    set in its place.
+
     The real compute units are only exposed by the OS runtime, so the variable is
-    dropped for those.
+    dropped for those and ``USE_OS_COREAI`` is set, because the runtime treats a
+    ``coreai-core`` package install as a dev install and would keep the bundled one.
 
     Args:
         kind (str): One of :data:`COMPUTE_UNIT_KINDS`.
@@ -46,9 +59,14 @@ def select_compute_unit_kind(kind: str) -> None:
     _validate_compute_unit_kind(kind)
     os.environ[COMPUTE_UNIT_KIND_ENV_VAR] = kind
     if kind == "interpreter":
-        os.environ.setdefault(USE_LOCAL_COREAI_ENV_VAR, "1")
+        if os.environ.get(USE_LOCAL_COREAI_ENV_VAR, "1").strip() in _LOCAL_RUNTIME_OFF_VALUES:
+            os.environ.pop(USE_LOCAL_COREAI_ENV_VAR)
+            os.environ[USE_OS_COREAI_ENV_VAR] = "1"
+        elif USE_OS_COREAI_ENV_VAR not in os.environ:
+            os.environ.setdefault(USE_LOCAL_COREAI_ENV_VAR, "1")
     else:
         os.environ.pop(USE_LOCAL_COREAI_ENV_VAR, None)
+        os.environ[USE_OS_COREAI_ENV_VAR] = "1"
 
 
 def get_compute_unit_kind() -> str:
