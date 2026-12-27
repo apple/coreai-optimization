@@ -68,7 +68,6 @@ output = exported_program.module()(example_input.half())
 converter = coreai_torch.TorchConverter()
 converter.add_exported_program(exported_program)
 ai_program = converter.to_coreai()
-ai_program.optimize()
 ai_program.save_asset(Path("model.aimodel"))
 ```
 
@@ -117,7 +116,6 @@ cast_to_16_bit_precision(exported_program)
 converter = coreai_torch.TorchConverter()
 converter.add_exported_program(exported_program)
 ai_program = converter.to_coreai()
-ai_program.optimize()
 ai_program.save_asset(Path("model.aimodel"))
 ```
 
