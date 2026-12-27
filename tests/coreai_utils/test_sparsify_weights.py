@@ -287,7 +287,7 @@ def test_sparsify_weights_magnitude_e2e() -> None:
         [
             [0, 0, 4, 0],
             [-6, -7, 0, 4],
-            [0, 0, 4, 0],
+            [0, 3, 4, 0],
             [-9, 0, 0, 8],
         ],
         dtype=np.float16,

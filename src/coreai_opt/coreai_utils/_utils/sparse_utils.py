@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 from collections import namedtuple
+from typing import cast
 
 import numpy as np
 
@@ -23,6 +24,43 @@ def _produce_sparse_param(val: np.ndarray) -> SparseParams:
     nonzero_data = flattened_val[nonzero_mask]
     mask = nonzero_mask.reshape(val.shape).astype(np.uint8)
     return SparseParams(nonzero_data=nonzero_data, mask=mask)
+
+
+def _magnitude_pruning_mask(
+    magnitude_map: np.ndarray,
+    target_sparsity: float,
+    block_size: int | None,
+    dim: int | None,
+) -> np.ndarray:
+    """Select the lowest-magnitude values, breaking ties in stable input order."""
+    target_count = round(target_sparsity * magnitude_map.size)
+    mask = np.ones(magnitude_map.shape, dtype=bool)
+
+    if block_size is None:
+        order = np.argsort(magnitude_map, axis=None, kind="stable")
+        mask.flat[order[:target_count]] = False
+        return cast(np.ndarray, mask)
+
+    if dim is None:
+        raise ValueError("`dim` must be provided when `block_size` is specified.")
+
+    moved_magnitudes = np.moveaxis(magnitude_map, dim, 0)
+    channel_size = moved_magnitudes.shape[0]
+    units: list[tuple[float, int, tuple[int, ...], int]] = []
+    for start in range(0, channel_size, block_size):
+        unit_size = min(block_size, channel_size - start)
+        for coordinate in np.ndindex(moved_magnitudes.shape[1:]):
+            units.append((moved_magnitudes[(start, *coordinate)], start, coordinate, unit_size))
+
+    order = np.argsort([unit[0] for unit in units], kind="stable")
+    sizes = np.array([units[index][3] for index in order])
+    cumulative_sizes = np.concatenate(([0], np.cumsum(sizes)))
+    units_to_prune = int(np.argmin(np.abs(cumulative_sizes - target_count)))
+    moved_mask = np.moveaxis(mask, dim, 0)
+    for index in order[:units_to_prune]:
+        _, start, coordinate, unit_size = units[index]
+        moved_mask[(slice(start, start + unit_size), *coordinate)] = False
+    return cast(np.ndarray, mask)
 
 
 def _compress_by_magnitude(
@@ -96,11 +134,8 @@ def _compress_by_magnitude(
             return None
         magnitude_map = _apply_block_sparsity(magnitude_map, block_size, dim)
 
-    q = target_sparsity * 100
-    if q == 100:
-        val = 0 * val
-    elif q != 0:
-        val = np.where(magnitude_map <= np.percentile(magnitude_map, q), 0, val)
+    mask = _magnitude_pruning_mask(magnitude_map, target_sparsity, block_size, dim)
+    val = np.where(mask, val, 0)
     return _produce_sparse_param(val)
 
 
