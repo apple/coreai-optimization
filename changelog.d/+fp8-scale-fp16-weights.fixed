@@ -1,0 +1,1 @@
+Fix FP8 weight quantization of fp16 weights in `coreai_opt.coreai_utils`: weights became 0 or NaN with `DType.FP8_E5M2`, and all-zero channels became NaN with `DType.FP8_E4M3FN`. `palettize_weights(lut_dtype=DType.FP8_E5M2)` was affected for fp32 models too.
