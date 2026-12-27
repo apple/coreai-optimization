@@ -26,7 +26,6 @@ compressed_program = quantize_weights(
 )
 
 # Save the compressed aimodel to disk
-compressed_program.optimize()
 compressed_program.save_asset(Path("model_compressed.aimodel"))
 ```
 
