@@ -6,6 +6,8 @@
 import re
 
 import pytest
+import torch
+from torch import nn
 
 from coreai_opt.coreai_utils import CompressionGranularity, DType, quantize_weights
 from coreai_opt.coreai_utils.common import QScheme
@@ -327,3 +329,28 @@ def test_mlir_weight_quantization_fp4(_coreai_program) -> None:
     assert "coreai.blockwise_shift_scale" in ir
     assert "f4E2M1FN" in ir
     assert "f8E8M0FNU" in ir
+
+
+@pytest.mark.parametrize("model_dtype", [torch.float32, torch.float16], ids=["fp32", "fp16"])
+@pytest.mark.parametrize("dtype", [DType.FP8_E4M3FN, DType.FP8_E5M2])
+def test_mlir_weight_quantization_fp8_e2e(dtype: DType, model_dtype: torch.dtype) -> None:
+    """The quantized model's output matches the weights, including an all-zero channel.
+
+    Running with an identity input isolates the weight in the output.
+    """
+    torch.manual_seed(0)
+    model = nn.Linear(64, 32, bias=False).to(model_dtype)
+    with torch.no_grad():
+        model.weight[0] = 0
+    identity = torch.eye(64, dtype=model_dtype)
+
+    compressed = quantize_weights(
+        coreai_program=MLIRConverter._lower_to_coreai(MLIRConverter().trace(model, identity, {})),
+        dtype=dtype,
+        weight_num_threshold=0,
+        in_place=False,
+    )
+    assert "coreai.blockwise_shift_scale" in str(compressed)
+
+    (output,) = MLIRConverter()._run_inference(compressed, identity)
+    torch.testing.assert_close(output, model.weight.detach().T, rtol=0.15, atol=1e-5)

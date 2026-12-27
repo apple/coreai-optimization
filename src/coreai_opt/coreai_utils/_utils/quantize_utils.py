@@ -93,9 +93,15 @@ def _quantize_data_by_dtype(
         # Float ml_dtypes: always symmetric, zero_point always 0.
         q_val_min, q_val_max = _get_quantize_range_by_dtype(dtype, QScheme.SYMMETRIC)
         max_abs = np.maximum(np.abs(val_min), np.abs(val_max))
-        val_min = -max_abs
-        val_max = max_abs
-        scale = (val_max - val_min + epsilon) / (q_val_max - q_val_min)
+        target_max = q_val_max
+        if data.dtype == np.float16:
+            # float16 can't accurately store the small scales that the full FP8_E5M2 range needs.
+            # The FP8_E4M3FN maximum is 2**7 times smaller, so the data still rounds the same way.
+            target_max = min(q_val_max, float(ml_dtypes.finfo(ml_dtypes.float8_e4m3fn).max))
+        scale = (max_abs + epsilon / 2) / target_max
+        if data.dtype == np.float16:
+            # The scale of an all-zero channel rounds to 0, and dividing by it gives NaN.
+            scale = np.maximum(scale, np.finfo(np.float16).smallest_subnormal)
         quantized_data = np.clip(data / scale, q_val_min, q_val_max).astype(dtype)
         zero_point: np.ndarray[Any, np.dtype[Any]] | None = np.zeros(
             val_min.shape, dtype=dtype

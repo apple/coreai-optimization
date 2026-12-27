@@ -5,6 +5,7 @@
 
 import pytest
 import torch
+from torch import nn
 
 from coreai_opt.coreai_utils import CompressionGranularity, DType, palettize_weights
 from tests.export.export_utils import MLIRConverter
@@ -259,3 +260,29 @@ def test_mlir_weight_palettization_per_channel_scale(
         assert "blockwise_shift_scale" in ir
     else:
         assert "blockwise_shift_scale" not in ir
+
+
+@pytest.mark.parametrize("lut_dtype", [DType.FP8_E4M3FN, DType.FP8_E5M2])
+def test_mlir_weight_palettization_fp8_lut_e2e(lut_dtype: DType) -> None:
+    """The palettized model's output matches the weights when the LUT is quantized to FP8.
+
+    The weights have 16 distinct values, so a 4-bit LUT holds them exactly and only its
+    quantization adds error. Running with an identity input isolates the weight in the output.
+    """
+    model = nn.Linear(64, 32, bias=False)
+    with torch.no_grad():
+        model.weight.copy_(torch.linspace(-1, 1, 16).repeat(128).reshape(32, 64))
+    identity = torch.eye(64)
+
+    compressed = palettize_weights(
+        coreai_program=MLIRConverter._lower_to_coreai(MLIRConverter().trace(model, identity, {})),
+        lut_dtype=lut_dtype,
+        n_bits=4,
+        weight_num_threshold=0,
+        num_kmeans_workers=1,
+        in_place=False,
+    )
+    assert "coreai.lut_to_dense" in str(compressed)
+
+    (output,) = MLIRConverter()._run_inference(compressed, identity)
+    torch.testing.assert_close(output, model.weight.detach().T, rtol=0.15, atol=1e-5)

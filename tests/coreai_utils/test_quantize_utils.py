@@ -128,6 +128,7 @@ class TestQuantizeDataByDtype:
         with pytest.raises(ValueError, match="Only floating numpy arrays are supported"):
             _quantize_data_by_dtype(int_weight, (0, 1), coreai_dtype, QScheme.ASYMMETRIC)
 
+    @pytest.mark.parametrize("data_dtype", [np.float32, np.float16])
     @pytest.mark.parametrize(
         ("fp8_dtype", "rtol"),
         [
@@ -135,9 +136,11 @@ class TestQuantizeDataByDtype:
             (ml_dtypes.float8_e5m2, 0.15),  # eps/2 = 0.125
         ],
     )
-    def test_fp8_per_tensor_dequantize(self, fp8_dtype: type, rtol: float) -> None:
+    def test_fp8_per_tensor_dequantize(
+        self, fp8_dtype: type, rtol: float, data_dtype: type
+    ) -> None:
         """Per-tensor FP8 quantization: dequantized values are close to input."""
-        data = np.array([[-2.0, 0.5, 1.0, -0.5], [0.2, 1.8, -1.5, 0.0]], dtype=np.float32)
+        data = np.array([[-2.0, 0.5, 1.0, -0.5], [0.2, 1.8, -1.5, 0.0]], dtype=data_dtype)
         qdata, scale, zp = _quantize_data_by_dtype(data, (0, 1), fp8_dtype, QScheme.SYMMETRIC)
 
         assert qdata.dtype == fp8_dtype
@@ -148,6 +151,7 @@ class TestQuantizeDataByDtype:
         reconstructed = qdata.astype(np.float32) * scale
         np.testing.assert_allclose(reconstructed, data, rtol=rtol)
 
+    @pytest.mark.parametrize("data_dtype", [np.float32, np.float16])
     @pytest.mark.parametrize(
         ("fp8_dtype", "rtol"),
         [
@@ -155,10 +159,12 @@ class TestQuantizeDataByDtype:
             (ml_dtypes.float8_e5m2, 0.15),  # eps/2 = 0.125
         ],
     )
-    def test_fp8_per_channel_dequantize(self, fp8_dtype: type, rtol: float) -> None:
+    def test_fp8_per_channel_dequantize(
+        self, fp8_dtype: type, rtol: float, data_dtype: type
+    ) -> None:
         """Per-channel FP8 quantization: dequantized values are close to input."""
         rng = np.random.default_rng(0)
-        data = rng.standard_normal((8, 16)).astype(np.float32)
+        data = rng.standard_normal((8, 16)).astype(data_dtype)
         qdata, scale, zp = _quantize_data_by_dtype(data, (1,), fp8_dtype, QScheme.SYMMETRIC)
 
         assert qdata.dtype == fp8_dtype
@@ -166,6 +172,24 @@ class TestQuantizeDataByDtype:
         assert scale.shape == (8,)
         assert zp is not None
         assert np.all(zp.astype(np.float32) == 0.0)
+
+        reconstructed = qdata.astype(np.float32) * scale[:, np.newaxis]
+        np.testing.assert_allclose(reconstructed, data, rtol=rtol)
+
+    @pytest.mark.parametrize("data_dtype", [np.float32, np.float16])
+    @pytest.mark.parametrize(
+        ("fp8_dtype", "rtol"),
+        [
+            (ml_dtypes.float8_e4m3fn, 0.1),  # eps/2 = 0.0625
+            (ml_dtypes.float8_e5m2, 0.15),  # eps/2 = 0.125
+        ],
+    )
+    def test_fp8_extreme_channels_dequantize(
+        self, fp8_dtype: type, rtol: float, data_dtype: type
+    ) -> None:
+        """Per-channel FP8 quantization: large, small and all-zero channels keep their values."""
+        data = np.array([[4e4, -2e4], [0.005, -0.002], [0.0, 0.0]], dtype=data_dtype)
+        qdata, scale, _ = _quantize_data_by_dtype(data, (1,), fp8_dtype, QScheme.SYMMETRIC)
 
         reconstructed = qdata.astype(np.float32) * scale[:, np.newaxis]
         np.testing.assert_allclose(reconstructed, data, rtol=rtol)
