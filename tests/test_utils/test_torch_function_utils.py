@@ -9,12 +9,14 @@ from collections import deque
 
 import pytest
 import torch
+import torch.nn.functional as F
 
 from coreai_opt._utils.insertion.torch_function.module_boundary_tracker import (
     ModuleBoundaryInfo,
     ModuleBoundaryTracker,
     TensorIdVersion,
 )
+from coreai_opt._utils.insertion.torch_function.op_graph import OpGraphRecorder, TensorSlot
 from coreai_opt._utils.torch_utils import NamedModule
 
 
@@ -115,3 +117,37 @@ def test_module_boundary_tracker(simple_conv_linear_model, simple_model_input, i
         assert tensor_boundary in expected_values
 
     assert len(module_boundary_tracker.tensor_boundaries) == len(expected_values)
+
+
+def test_op_graph_recorder_tracks_invocations_inputs_and_in_place_results():
+    x = torch.randn(2, 4)
+    y = torch.randn(2, 4)
+    recorder = OpGraphRecorder(lambda tensor: False, lambda tensor: id(tensor))
+    recorder.register_model_inputs((x, y))
+
+    def call(module_name, func, *args, **kwargs):
+        inputs = recorder.resolve_inputs(func, args, kwargs)
+        out, unaliased = recorder.alias_returned_inputs(func(*args, **kwargs), args, kwargs)
+        return recorder.record(module_name, func, inputs, out, unaliased), out
+
+    recorder.note_module_call("relu")
+    first, a = call("relu", F.relu, x)
+    second, b = call("", torch.add, a, y)
+    recorder.note_module_call("relu")
+    reused, _ = call("relu", F.relu, b)
+
+    model_input = TensorSlot.MODEL_INPUT
+    assert (first.module_call_index, first.func_call_index) == (0, 0)
+    assert (reused.module_call_index, reused.func_call_index, reused.lineage_only) == (1, 0, True)
+    assert first.named_inputs == (("input", TensorSlot(model_input, 0)),)
+    assert second.named_inputs == (
+        ("input", TensorSlot(first.index, 0)),
+        ("other", TensorSlot(model_input, 1)),
+    )
+
+    # An in-place result is replaced by an alias, so later reads of the mutated input are not
+    # attributed to the in-place call.
+    in_place, alias = call("", torch.Tensor.relu_, b)
+    assert alias is not b and not in_place.unaliased_in_place
+    assert recorder.producer_slot(alias) == TensorSlot(in_place.index, 0)
+    assert recorder.producer_slot(b) is None

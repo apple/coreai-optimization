@@ -171,20 +171,21 @@ class PendingOptimizerRegistration:
 
     During preregistration, we know the optimizer name and possibly optimizer from op level specs,
     but the final optimizer might be overridden based on module-level input/output
-    specs.
+    specs, which ``is_module_level`` marks.
     """
 
     module: torch.nn.Module
     tensor_counter: int
     optimizer_name: str
     optimizer: CompressionSimulatorBase | None = None
+    is_module_level: bool = False
 
     def with_optimizer(
-        self, optimizer: CompressionSimulatorBase | None
+        self, optimizer: CompressionSimulatorBase | None, is_module_level: bool = False
     ) -> PendingOptimizerRegistration:
         """Create a new registration with an optimizer assigned."""
         return PendingOptimizerRegistration(
-            self.module, self.tensor_counter, self.optimizer_name, optimizer
+            self.module, self.tensor_counter, self.optimizer_name, optimizer, is_module_level
         )
 
 
@@ -194,12 +195,14 @@ class FunctionPreregistrationRecord:
     Record of pending optimizer registrations for one function call.
 
     This represents what we know during the initial forward pass, before
-    module boundaries are fully analyzed.
+    module boundaries are fully analyzed. ``node_index`` links the record to the call's node in
+    the recorded op graph, if one is recorded.
     """
 
     function: Callable
     pending_inputs: list[PendingOptimizerRegistration]
     pending_outputs: list[PendingOptimizerRegistration]
+    node_index: int | None = None
 
 
 @dataclass(frozen=True)

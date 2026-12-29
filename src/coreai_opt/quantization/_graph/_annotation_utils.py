@@ -1091,9 +1091,11 @@ def _annotate_nodes_for_module_level_input_output_spec(
     """
     (input_consumer_tuples, outputs) = get_module_boundary_nodes(nodes_in_module)
 
-    # Annotate module inputs
+    # Annotate module inputs. An input consumed by several nodes keeps one index.
     if module_config.module_input_spec:
-        for idx, (input_node, consumer_node) in enumerate(input_consumer_tuples):
+        input_indices: dict[torch.fx.Node, int] = {}
+        for input_node, consumer_node in input_consumer_tuples:
+            idx = input_indices.setdefault(input_node, len(input_indices))
             _find_and_apply_module_level_spec(
                 consumer_node, idx, input_node, module_config.module_input_spec, True
             )

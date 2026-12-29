@@ -13,7 +13,6 @@ operations in an ``nn.Module`` without exporting to a graph.
 import itertools
 import linecache
 import sys
-import weakref
 from collections import defaultdict
 from collections.abc import Callable
 from typing import Any
@@ -26,6 +25,7 @@ from coreai_opt._utils.insertion.torch_function.modes import _is_interceptable_f
 from coreai_opt._utils.insertion.torch_function.module_boundary_tracker import (
     TensorIdVersion,
 )
+from coreai_opt._utils.insertion.torch_function.op_graph import TensorProducerMap
 from coreai_opt._utils.insertion.torch_function.utils import (
     get_func_base_name,
     get_func_name,
@@ -52,22 +52,6 @@ from .types import (
     OpInfo,
     SourceFrame,
 )
-
-
-class _TensorProducerMap:
-    """Maps a tensor's (id, version) to its producer edge, auto-evicting on GC."""
-
-    def __init__(self) -> None:
-        self._entries: dict[TensorIdVersion, InputEdge] = {}
-
-    def register(self, tensor: torch.Tensor, edge: InputEdge) -> None:
-        """Associate ``edge`` with ``tensor``; remove the entry once ``tensor`` is GC'd."""
-        key = TensorIdVersion(id(tensor), tensor._version)
-        self._entries[key] = edge
-        weakref.finalize(tensor, self._entries.pop, key, None)
-
-    def get(self, key: TensorIdVersion) -> InputEdge | None:
-        return self._entries.get(key)
 
 
 class _EagerOpDiscoveryMode(TorchFunctionMode):
@@ -107,7 +91,7 @@ class _EagerOpDiscoveryMode(TorchFunctionMode):
 
         # Tensor connectivity: (id, version) → InputEdge (producing op + output slot).
         # Tracks activation tensors only; state tensors are tracked separately below.
-        self._tensor_producers = _TensorProducerMap()
+        self._tensor_producers: TensorProducerMap[InputEdge] = TensorProducerMap()
 
         self._states_to_names = {
             id(state): name

@@ -82,19 +82,13 @@ def _mark_if_not_already_processed(obj: Any, processed_ids: set[int]) -> bool:
     return False
 
 
-def _process_activation_quantization(
-    parent_module: nn.Module,
-    attr_name: str,
-    fake_quant_mod: FakeQuantizeImplBase,
-) -> None:
-    """Process activation quantization by replacing with Sequential quantize/dequantize.
+def _activation_quantization_replacement(fake_quant_mod: FakeQuantizeImplBase) -> nn.Module:
+    """Build the Sequential quantize/dequantize module that replaces an activation quantizer.
 
     By the time this runs, CoreML export compatibility has already been
     validated, so only per-tensor activation granularity ever reaches here.
 
     Args:
-        parent_module: The parent module containing the fake quantizer
-        attr_name: The attribute name of the fake quantizer in the parent
         fake_quant_mod: The fake quantization module to replace
 
     """
@@ -109,14 +103,12 @@ def _process_activation_quantization(
     # Use non-negative axis for export (None for per-tensor)
     axis = fake_quant_mod.qparams_calculator._resolved_axis
 
-    replacement_module = create_mil_act_quant_seq(
+    return create_mil_act_quant_seq(
         scale=scale,
         zero_point=converted_zero_point,
         dtype=converted_dtype,
         axis=axis,
     )
-
-    setattr(parent_module, attr_name, replacement_module)
 
 
 def prepare_for_mil_export(model: nn.Module) -> nn.Module:
@@ -157,7 +149,10 @@ def prepare_for_mil_export(model: nn.Module) -> nn.Module:
                 module.granularity,
             )
 
-    for name, module in list(model.named_modules()):
+    # A shared activation quantizer is registered under several names; each name gets the same
+    # replacement.
+    activation_replacements: dict[int, nn.Module] = {}
+    for name, module in list(model.named_modules(remove_duplicate=False)):
         # Handle weight quantization parametrizations
         if P.is_parametrized(module):
             for param_name, parametrizations in list(module.parametrizations.items()):
@@ -172,11 +167,10 @@ def prepare_for_mil_export(model: nn.Module) -> nn.Module:
 
         # Handle activation quantization modules
         if is_module_fake_quant_target(module, CompressionTargetTensor.ACTIVATION):
-            if _mark_if_not_already_processed(module, processed_fq_ids):
-                continue
-
+            if id(module) not in activation_replacements:
+                activation_replacements[id(module)] = _activation_quantization_replacement(module)
             parent_module, attr_name = get_parent_module_and_attr_name(model, name)
-            _process_activation_quantization(parent_module, attr_name, module)
+            setattr(parent_module, attr_name, activation_replacements[id(module)])
 
     # Register metadata version
     MILCompressionMetadata.register_version(model)

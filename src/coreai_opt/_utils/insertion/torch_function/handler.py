@@ -5,7 +5,7 @@
 
 """Handler for eager mode compression using torch function interception."""
 
-from collections.abc import Mapping
+from collections.abc import Callable, Collection, Mapping
 from typing import Any
 
 import torch.nn as nn
@@ -43,6 +43,13 @@ class TorchFunctionEagerHandler:
 
     This is a generic handler that works for any compression technique
     (quantization, palettization, etc.).
+
+    When ``prepare`` gets an ``activation_post_pass`` and activations are configured, the
+    registration pass also records the model's op graph, and the post-pass is called with the
+    registration mode, the model and the example inputs after module-level specs are resolved and
+    before activation optimizers are registered, so it can rearrange the pending activation
+    registrations. Both passes then intercept the calls inside ``decomposed_funcs`` instead of the
+    calls of ``decomposed_funcs`` themselves.
     """
 
     def __init__(
@@ -52,31 +59,49 @@ class TorchFunctionEagerHandler:
         module_priority_dict: Mapping[str, int],
         supported_ops_registry: type[BaseSupportedOpsRegistry],
         optimization_type_name: str = "optimize",
+        decomposed_funcs: Collection[Callable] = (),
     ):
         self.compression_config = compression_config
         self.module_components_dict = module_components_dict
         self.module_priority_dict = module_priority_dict
         self.supported_ops_registry = supported_ops_registry
         self.optimization_type_name = optimization_type_name
+        self.decomposed_funcs = decomposed_funcs
         # Will be ActivationEagerOptimizationHandler
         self.act_handler: Any | None = None
         # Set by prepare
         self.state_optimizer_funcs: StateOptimizerFuncMap = {}
 
-    def prepare(self, model: nn.Module, example_inputs: tuple[Any, ...]) -> nn.Module:
+    def prepare(
+        self,
+        model: nn.Module,
+        example_inputs: tuple[Any, ...],
+        activation_post_pass: (
+            Callable[[RegisterEagerOptimizationMode, nn.Module, tuple[Any, ...]], None] | None
+        ) = None,
+    ) -> nn.Module:
         """
         Performs forward pass on model to configure activation and weight optimization
         layers.
         """
+        run_post_pass = activation_post_pass is not None and not (
+            self._is_weight_only_optimization(self.module_components_dict)
+        )
+        decomposed_funcs = self.decomposed_funcs if run_post_pass else ()
         # Register optimizers on weights and activations
-        with RegisterEagerOptimizationMode(
+        register_optimization_mode = RegisterEagerOptimizationMode(
             model,
             self.compression_config,
             self.module_components_dict,
             self.module_priority_dict,
             self.supported_ops_registry,
             self.optimization_type_name,
-        ) as register_optimization_mode:
+            record_op_graph=run_post_pass,
+            decomposed_funcs=decomposed_funcs,
+        )
+        if run_post_pass:
+            register_optimization_mode.op_graph_recorder.register_model_inputs(example_inputs)
+        with register_optimization_mode:
             model(*example_inputs)
 
         # Parametrization of states is done as a separate step after the initial forward
@@ -85,7 +110,12 @@ class TorchFunctionEagerHandler:
         # the first occurrence of the module leads to q/dq add, sub, and mul operations
         # being captured as function inputs and outputs to quantize when the module is
         # seen again later in the forward pass.
-        register_optimization_mode.register_all_activations()
+        if run_post_pass:
+            register_optimization_mode.resolve_all_activations()
+            activation_post_pass(register_optimization_mode, model, example_inputs)
+            register_optimization_mode.register_resolved_activations()
+        else:
+            register_optimization_mode.register_all_activations()
         register_optimization_mode.register_all_states()
         self.state_optimizer_funcs = register_optimization_mode.get_state_optimizer_funcs()
 
@@ -102,6 +132,7 @@ class TorchFunctionEagerHandler:
             supported_ops_registry=self.supported_ops_registry,
             optimization_type_name=self.optimization_type_name,
             reference_tracker=register_optimization_mode.registered_optimizers_tracker,
+            decomposed_funcs=decomposed_funcs,
         )
         return model
 

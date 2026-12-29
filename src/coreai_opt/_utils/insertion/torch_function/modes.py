@@ -7,12 +7,13 @@
 
 import abc
 import contextlib
+import functools
 import itertools
 import logging
 import re
 import types
-from collections import defaultdict
-from collections.abc import Callable, Generator, Mapping
+from collections import Counter, defaultdict
+from collections.abc import Callable, Collection, Generator, Mapping
 from typing import Any, Literal, NamedTuple
 
 import torch
@@ -28,6 +29,7 @@ from coreai_opt.config.spec import CompressionSimulatorBase
 
 from .base_supported_ops_registry import BaseSupportedOpsRegistry
 from .module_boundary_tracker import ModuleBoundaryInfo, ModuleBoundaryTracker
+from .op_graph import OpGraphRecorder, OpNode
 from .preregistration_tracker import PreregistrationTracker
 from .registered_optimizers_tracker import RegisteredOptimizersTracker
 from .state_spec_resolver import StateSpecResolver
@@ -61,6 +63,33 @@ def _is_interceptable_func(func: Callable) -> bool:
     )
 
 
+@functools.cache
+def _without_torch_function_dispatch(func: types.FunctionType) -> types.FunctionType:
+    """Return a copy of a Python torch function that does not dispatch its own call to
+    ``__torch_function__``; the torch functions it calls still do."""
+    func_globals = {
+        **func.__globals__,
+        "has_torch_function": lambda *_: False,
+        "has_torch_function_unary": lambda *_: False,
+        "has_torch_function_variadic": lambda *_: False,
+    }
+    copy = types.FunctionType(
+        func.__code__, func_globals, func.__name__, func.__defaults__, func.__closure__
+    )
+    copy.__kwdefaults__ = func.__kwdefaults__
+    return copy
+
+
+def call_tracker_key(module_name: str, call: int) -> str:
+    """Return the tracker key of a module's ``call``-th forward call within a forward pass."""
+    return module_name if call == 0 else f"{module_name}@{call}"
+
+
+def call_name_parts(call: int) -> tuple[str, ...]:
+    """Return the optimizer name suffix of a module's ``call``-th forward call."""
+    return () if call == 0 else (f"call{call}",)
+
+
 class StateParametrizationInfo(NamedTuple):
     """
     Records information for parametrizing a state including module to parametrize, state
@@ -85,6 +114,7 @@ class ScopedEagerOptimizationModeBase(TorchFunctionMode, abc.ABC):
         supported_ops_registry: type[BaseSupportedOpsRegistry],
         optimization_type_name: str = "optimize",
         hooks_allow_list: list | None = None,
+        decomposed_funcs: Collection[Callable] = (),
     ) -> None:
         super().__init__()
         self.model = model
@@ -97,6 +127,7 @@ class ScopedEagerOptimizationModeBase(TorchFunctionMode, abc.ABC):
         self.parents: list[NamedModule] = list()
         self.hooks = list()
         self.is_entered = False
+        self.decomposed_funcs = frozenset(decomposed_funcs)
         for name, module in model.named_modules(remove_duplicate=True):
             # If there is no allow list or if the module is in the allow list,
             # register enter/exit hooks
@@ -167,8 +198,27 @@ class ScopedEagerOptimizationModeBase(TorchFunctionMode, abc.ABC):
         """Build optimizer module name by joining parts with underscores."""
         return "_".join(str(part) for part in parts)
 
+    def _call_decomposed(self, func: Callable, args: tuple, kwargs: dict) -> Any:
+        """Call a composite function with this mode active, intercepting the calls inside it."""
+        # The mode is popped from the stack while its __torch_function__ runs.
+        TorchFunctionMode.__enter__(self)
+        try:
+            return _without_torch_function_dispatch(func)(*args, **kwargs)
+        finally:
+            TorchFunctionMode.__exit__(self, None, None, None)
+
 
 class RegisterEagerOptimizationMode(ScopedEagerOptimizationModeBase):
+    """
+    Records pending optimizer registrations during a forward pass and registers them afterwards.
+
+    With ``record_op_graph=True``, every intercepted call is also recorded in
+    ``op_graph_recorder``, so activation placement can be planned over the traced calls before
+    the pending activation registrations are registered.
+
+    Calls of ``decomposed_funcs`` are not intercepted themselves; the calls inside them are.
+    """
+
     def __init__(
         self,
         model: torch.nn.Module,
@@ -177,6 +227,8 @@ class RegisterEagerOptimizationMode(ScopedEagerOptimizationModeBase):
         module_priority_dict: Mapping[str, int],
         supported_ops_registry: type[BaseSupportedOpsRegistry],
         optimization_type_name: str = "optimize",
+        record_op_graph: bool = False,
+        decomposed_funcs: Collection[Callable] = (),
     ) -> None:
         super().__init__(
             model=model,
@@ -184,6 +236,7 @@ class RegisterEagerOptimizationMode(ScopedEagerOptimizationModeBase):
             module_components_dict=module_components_dict,
             supported_ops_registry=supported_ops_registry,
             optimization_type_name=optimization_type_name,
+            decomposed_funcs=decomposed_funcs,
         )
         self.traversed_modules: set[nn.Module] = set()
         self.state_resolver = StateSpecResolver(
@@ -194,6 +247,14 @@ class RegisterEagerOptimizationMode(ScopedEagerOptimizationModeBase):
         self.state_funcs: defaultdict[torch.Tensor, set[Callable]] = defaultdict(set)
         self.module_boundary_tracker = ModuleBoundaryTracker()
         self.preregistration_tracker = PreregistrationTracker()
+        self.op_graph_recorder = (
+            OpGraphRecorder(
+                self.state_resolver.is_state_tensor,
+                self.module_boundary_tracker.get_or_assign_counter,
+            )
+            if record_op_graph
+            else None
+        )
         # Set default value to True for
         self._module_has_module_spec_dict = self._get_module_has_module_spec_dict()
 
@@ -267,6 +328,8 @@ class RegisterEagerOptimizationMode(ScopedEagerOptimizationModeBase):
                     f"Dictionary contents: {self._module_has_module_spec_dict}"
                 )
                 raise RuntimeError(error_msg)
+            if self.op_graph_recorder is not None:
+                self.op_graph_recorder.note_module_call(name)
             if self.current_module in self.traversed_modules:
                 return
 
@@ -303,10 +366,37 @@ class RegisterEagerOptimizationMode(ScopedEagerOptimizationModeBase):
         Resolve pending activation optimizers and register them.
 
         This method:
-        1. Gets all pending registrations for the current module
-        2. Resolves optimizers based on module and op level input/output specs
-        3. Registers the optimizers on the module
-        4. Records what was registered for validation during optimization
+        1. Resolves optimizers based on module and op level input/output specs
+        2. Registers the optimizers on their modules
+        3. Records what was registered for validation during optimization
+        """
+        self.resolve_all_activations()
+        self.register_resolved_activations()
+
+    def resolve_all_activations(self) -> None:
+        """
+        Apply module-level input/output overrides to all pending activation registrations in place.
+        """
+        for module_funcs in self.preregistration_tracker.get_all_pending_registrations().values():
+            for pending_records in module_funcs.values():
+                for pending_record in pending_records:
+                    pending_record.pending_inputs[:] = self._resolve_pending_registrations(
+                        pending_record.function,
+                        pending_record.pending_inputs,
+                        boundary_type="input",
+                    )
+                    pending_record.pending_outputs[:] = self._resolve_pending_registrations(
+                        pending_record.function,
+                        pending_record.pending_outputs,
+                        boundary_type="output",
+                    )
+
+    def register_resolved_activations(self) -> None:
+        """
+        Register all resolved activation optimizers and record the registered names.
+
+        A function whose records in a module carry no pending registrations at all is skipped, so
+        the optimization pass does not intercept it in that module.
         """
         # Iterate over all pending registrations, structured as:
         #   module_name -> module_funcs: dict[func_name -> list[FunctionPreregistrationRecord]]
@@ -314,31 +404,22 @@ class RegisterEagerOptimizationMode(ScopedEagerOptimizationModeBase):
         # module_funcs maps each function name (e.g., "linear") to the list of
         # FunctionPreregistrationRecords collected for that function within the module
         # (pending_records). A function can have multiple records if it was called more than once.
-        #
-        # The inner generator flattens this into (func_name, record) pairs so each
-        # individual FunctionPreregistrationRecord is processed independently.
         for (
             module_name,
             module_funcs,
         ) in self.preregistration_tracker.get_all_pending_registrations().items():
-            for f_name, pending_record in (
-                (func_name, record)
-                for func_name, pending_records in module_funcs.items()
-                for record in pending_records
-            ):
-                # Resolve pending input registrations
-                resolved_inputs = self._resolve_pending_registrations(
-                    pending_record.function, pending_record.pending_inputs, boundary_type="input"
-                )
-
-                # Resolve pending output registrations
-                resolved_outputs = self._resolve_pending_registrations(
-                    pending_record.function, pending_record.pending_outputs, boundary_type="output"
-                )
-
-                self._register_resolved_optimizations(
-                    resolved_inputs, resolved_outputs, module_name, f_name
-                )
+            for f_name, pending_records in module_funcs.items():
+                if not any(
+                    record.pending_inputs or record.pending_outputs for record in pending_records
+                ):
+                    continue
+                for pending_record in pending_records:
+                    self._register_resolved_optimizations(
+                        pending_record.pending_inputs,
+                        pending_record.pending_outputs,
+                        module_name,
+                        f_name,
+                    )
 
     def _register_resolved_optimizations(
         self,
@@ -466,7 +547,7 @@ class RegisterEagerOptimizationMode(ScopedEagerOptimizationModeBase):
             )
 
             if found:
-                return pending.with_optimizer(override_optimizer)
+                return pending.with_optimizer(override_optimizer, is_module_level=True)
         return pending
 
     @staticmethod
@@ -793,12 +874,26 @@ class RegisterEagerOptimizationMode(ScopedEagerOptimizationModeBase):
     ) -> Any:
         if kwargs is None:
             kwargs = {}
+        if func in self.decomposed_funcs:
+            if self.op_graph_recorder is None:
+                return self._call_decomposed(func, args, kwargs)
+            with self.op_graph_recorder.inside_composite(func):
+                return self._call_decomposed(func, args, kwargs)
 
         already_traversed_module = self.current_module in self.traversed_modules
         module_components = self.module_components_dict.get(
             NamedModule(self.current_module_name, self.current_module)
         )
+        recorder = self.op_graph_recorder
+        # Inputs are resolved before the call so in-place ops resolve their pre-mutation producer.
+        call_inputs = None if recorder is None else recorder.resolve_inputs(func, args, kwargs)
         out = func(*args, **kwargs)
+        node_index = None
+        if recorder is not None:
+            out, unaliased_in_place = recorder.alias_returned_inputs(out, args, kwargs)
+            node_index = recorder.record(
+                self.current_module_name, func, call_inputs, out, unaliased_in_place
+            ).index
 
         # We should process the function if
         # 1. There is a module level spec in play and the function is any which we can intercept, or
@@ -827,7 +922,7 @@ class RegisterEagerOptimizationMode(ScopedEagerOptimizationModeBase):
             # the same function, which misaligns optimizer names and trips
             # RegisteredOptimizersTracker.validate_against_reference later.
             self.preregistration_tracker.record_function_call(
-                self.current_module_name, func_base_name, func, [], []
+                self.current_module_name, func_base_name, func, [], [], node_index
             )
             return out
 
@@ -866,9 +961,44 @@ class RegisterEagerOptimizationMode(ScopedEagerOptimizationModeBase):
 
         # Record pending registrations
         self.preregistration_tracker.record_function_call(
-            self.current_module_name, func_base_name, func, pending_inputs, pending_outputs
+            self.current_module_name,
+            func_base_name,
+            func,
+            pending_inputs,
+            pending_outputs,
+            node_index,
         )
         return out
+
+    def build_activation_registration(
+        self,
+        node: OpNode,
+        name_parts: tuple[str | int, ...],
+        tensor_counter: int,
+        optimizer: CompressionSimulatorBase,
+    ) -> PendingOptimizerRegistration:
+        """
+        Build a registration for an activation optimizer of a recorded call.
+
+        The optimizer is named like the optimization pass expects for the call, e.g.
+        ``name_parts=("output", 0)`` for its first output or ``("input",)`` for its ``input``
+        argument.
+        """
+        return PendingOptimizerRegistration(
+            self.named_modules[node.module_name],
+            tensor_counter=tensor_counter,
+            optimizer_name=self.activation_optimizer_name(node, *name_parts),
+            optimizer=optimizer,
+        )
+
+    def activation_optimizer_name(self, node: OpNode, *name_parts: str | int) -> str:
+        """Return the name the optimization pass looks up for an activation optimizer of a call."""
+        return self._build_optimizer_name(
+            get_func_name(node.func, node.func_call_index),
+            self.optimization_type_name,
+            *name_parts,
+            *call_name_parts(node.module_call_index),
+        )
 
 
 class ActivationEagerOptimizationHandler(ScopedEagerOptimizationModeBase):
@@ -880,6 +1010,7 @@ class ActivationEagerOptimizationHandler(ScopedEagerOptimizationModeBase):
         supported_ops_registry: type[BaseSupportedOpsRegistry],
         optimization_type_name: str,
         reference_tracker: RegisteredOptimizersTracker,
+        decomposed_funcs: Collection[Callable] = (),
     ) -> None:
         hooks_allow_list = [
             module for name, module in model.named_modules() if reference_tracker.has_module(name)
@@ -892,10 +1023,23 @@ class ActivationEagerOptimizationHandler(ScopedEagerOptimizationModeBase):
             supported_ops_registry=supported_ops_registry,
             optimization_type_name=optimization_type_name,
             hooks_allow_list=hooks_allow_list,
+            decomposed_funcs=decomposed_funcs,
         )
         self.reference_tracker = reference_tracker
         self.reenter_ctx_on_module_exit: set[nn.Module] = set()
         self._locally_disabled_hooks = False
+        # Optimizers registered under several names are shared by several call sites. Within one
+        # forward pass, a shared input optimizer applied again to the same tensor returns its first
+        # result, so fan-out consumer inputs observe and quantize the tensor once, as by a single
+        # graph node. Output sites always run directly so identity ops (e.g. eval dropout) still
+        # invoke their distinct output node. Sharing is resolved by name: tracing (e.g.
+        # torch.export) may swap the submodules seen during the forward pass for distinct copies.
+        self._share_groups = self._get_share_groups(model)
+        self._shared_results: dict[tuple[str, int, int], tuple[torch.Tensor, Any]] = {}
+        # A module's k-th call within a forward pass uses the reference records registered for
+        # that call under "<name>@<k>", if any, and the records of its first call otherwise.
+        self._module_calls: Counter[str] = Counter()
+        self._tracker_keys: list[str] = []
 
     @contextlib.contextmanager
     def locally_disable_hooks(self) -> Generator:
@@ -921,7 +1065,9 @@ class ActivationEagerOptimizationHandler(ScopedEagerOptimizationModeBase):
                 self.is_entered = False
                 # Clear tracking state
                 self.parents.clear()
+                self._tracker_keys.clear()
                 self.reenter_ctx_on_module_exit.clear()
+                self._shared_results.clear()
                 self.registered_optimizers_tracker = RegisteredOptimizersTracker()
                 # Force exit TorchFunctionMode regardless of parent stack state
                 if isinstance(_get_current_function_mode(), self.__class__):
@@ -937,7 +1083,10 @@ class ActivationEagerOptimizationHandler(ScopedEagerOptimizationModeBase):
         def f(module: nn.Module, inputs: Any) -> None:
             if self._locally_disabled_hooks:
                 return
+            if not self.parents:
+                self._start_forward()
             self.parents.append(NamedModule(name, module))
+            self._tracker_keys.append(name)
             if self.is_entered:
                 if self.reference_tracker.has_module(name):
                     error_msg = (
@@ -961,10 +1110,12 @@ class ActivationEagerOptimizationHandler(ScopedEagerOptimizationModeBase):
                     f"({module})."
                 )
                 self.parents.pop()
+                self._tracker_keys.pop()
                 if module in self.reenter_ctx_on_module_exit:
                     self.__enter__()
                     self.reenter_ctx_on_module_exit.remove(module)
                 elif self.is_entered and not self.parents:
+                    self._shared_results.clear()
                     self.__exit__(None, None, None)
             except Exception:
                 # Force cleanup and re-raise the original exception
@@ -977,8 +1128,11 @@ class ActivationEagerOptimizationHandler(ScopedEagerOptimizationModeBase):
         def f(module: nn.Module, inputs: Any) -> None:
             if self._locally_disabled_hooks:
                 return
+            if not self.parents:
+                self._start_forward()
             self.parents.append(NamedModule(name, module))
-            self.registered_optimizers_tracker.initialize_module(name)
+            self._tracker_keys.append(self._call_tracker_key(name))
+            self.registered_optimizers_tracker.initialize_module(self.current_tracker_key)
             # If the ctx manager is not entered and the module is among those with
             # optimization registered on, we enter the ctx
             if not self.is_entered:
@@ -999,7 +1153,7 @@ class ActivationEagerOptimizationHandler(ScopedEagerOptimizationModeBase):
                     f"Current module ({self.current_module}) is not the module being exited "
                     f"({module})."
                 )
-                if not self.reference_tracker.has_module(self.current_module_name):
+                if not self.reference_tracker.has_module(self.current_tracker_key):
                     error_msg = (
                         f"Module '{self.current_module_name}' not found in reference tracker."
                     )
@@ -1007,15 +1161,17 @@ class ActivationEagerOptimizationHandler(ScopedEagerOptimizationModeBase):
 
                 # Validate and reset function counts for this module
                 self.registered_optimizers_tracker.validate_against_reference(
-                    self.reference_tracker, self.current_module_name
+                    self.reference_tracker, self.current_tracker_key
                 )
                 # Reset the function counts for this module after validation
-                self.registered_optimizers_tracker.reset_module(self.current_module_name)
+                self.registered_optimizers_tracker.reset_module(self.current_tracker_key)
 
                 self.parents.pop()
+                self._tracker_keys.pop()
                 if self.is_entered and not self.parents:
                     # Reset registered_optimizers_tracker upon exiting uppermost module
                     self.registered_optimizers_tracker.reset_all()
+                    self._shared_results.clear()
                     self.__exit__(None, None, None)
             except Exception:
                 # Force cleanup and re-raise the original exception
@@ -1025,7 +1181,12 @@ class ActivationEagerOptimizationHandler(ScopedEagerOptimizationModeBase):
         return f
 
     def _apply_activation_optimizer_if_exists(
-        self, func: Callable, func_counter: int, value: Any, *name_parts: str | int
+        self,
+        func: Callable,
+        func_counter: int,
+        value: Any,
+        *name_parts: str | int,
+        deduplicate_shared: bool = True,
     ) -> tuple[torch.Tensor, str | None]:
         """Apply activation optimizer to a single tensor.
 
@@ -1034,18 +1195,78 @@ class ActivationEagerOptimizationHandler(ScopedEagerOptimizationModeBase):
             func_counter: Function counter for naming
             value: Value to potentially optimize
             *name_parts: Variable parts for building optimizer name
+            deduplicate_shared: Reuse the first result when a shared optimizer sees the
+                same tensor again within a forward pass (used for fan-out inputs, not outputs)
 
         Returns:
             Tuple of (optimized_value, optimizer_name) if optimizer exists,
             else (value, None)
         """
         optimizer_name = self._build_optimizer_name(
-            get_func_name(func, func_counter), self.optimization_type_name, *name_parts
+            get_func_name(func, func_counter),
+            self.optimization_type_name,
+            *name_parts,
+            *self._call_name_parts(),
         )
         if hasattr(self.current_module, optimizer_name):
             optimizer = self.current_module.get_submodule(optimizer_name)
+            module_name = self.current_module_name
+            group = (
+                self._share_groups.get(
+                    f"{module_name}.{optimizer_name}" if module_name else optimizer_name
+                )
+                if deduplicate_shared
+                else None
+            )
+            if group is not None:
+                return (
+                    tree_map(lambda v: self._apply_shared(group, optimizer, v), value),
+                    optimizer_name,
+                )
             return tree_map(optimizer, value), optimizer_name
         return value, None
+
+    @property
+    def current_tracker_key(self) -> str:
+        """Reference tracker key of the current module call."""
+        return self._tracker_keys[-1] if self._tracker_keys else ""
+
+    def _call_tracker_key(self, name: str) -> str:
+        call = self._module_calls[name]
+        self._module_calls[name] += 1
+        key = call_tracker_key(name, call)
+        return key if self.reference_tracker.has_module(key) else name
+
+    def _call_name_parts(self) -> tuple[str, ...]:
+        key = self.current_tracker_key
+        return call_name_parts(int(key.rpartition("@")[2])) if "@" in key else ()
+
+    @staticmethod
+    def _get_share_groups(model: nn.Module) -> dict[str, str]:
+        """Map the name of every module registered under several names to its first name."""
+        names_by_id: defaultdict[int, list[str]] = defaultdict(list)
+        for name, module in model.named_modules(remove_duplicate=False):
+            names_by_id[id(module)].append(name)
+        return {
+            name: names[0] for names in names_by_id.values() if len(names) > 1 for name in names
+        }
+
+    def _start_forward(self) -> None:
+        """Reset per-forward state when the outermost module of a forward pass is entered."""
+        self._shared_results.clear()
+        self._module_calls.clear()
+
+    def _apply_shared(self, group: str, optimizer: nn.Module, value: Any) -> Any:
+        if not isinstance(value, torch.Tensor):
+            return optimizer(value)
+        key = (group, id(value), value._version)
+        cached = self._shared_results.get(key)
+        # The cached input keeps the tensor alive, so its id cannot be reused within the pass.
+        if cached is not None and cached[0] is value:
+            return cached[1]
+        result = optimizer(value)
+        self._shared_results[key] = (value, result)
+        return result
 
     def _input_optimization(
         self, func: Callable, func_counter, args: tuple, kwargs: dict
@@ -1112,7 +1333,7 @@ class ActivationEagerOptimizationHandler(ScopedEagerOptimizationModeBase):
         # Process all outputs
         for idx in range(len(mutable_outputs)):
             mutable_outputs[idx], optimizer_name = self._apply_activation_optimizer_if_exists(
-                func, func_counter, mutable_outputs[idx], "output", idx
+                func, func_counter, mutable_outputs[idx], "output", idx, deduplicate_shared=False
             )
             if optimizer_name is not None:
                 outputs_quantized.append(optimizer_name)
@@ -1128,16 +1349,18 @@ class ActivationEagerOptimizationHandler(ScopedEagerOptimizationModeBase):
     ) -> Any:
         if kwargs is None:
             kwargs = {}
+        if func in self.decomposed_funcs:
+            return self._call_decomposed(func, args, kwargs)
 
         func_base_name = get_func_base_name(func)
-        if not self.reference_tracker.has_function(self.current_module_name, func_base_name):
+        if not self.reference_tracker.has_function(self.current_tracker_key, func_base_name):
             # Functions like detach() can appear here when not seen earlier, if the
             # model was run with no_grad() for instance. If a function was not seen
             # earlier, simply shortcut and return without quantizing.
             return func(*args, **kwargs)
 
         func_counter = self.registered_optimizers_tracker.get_function_call_count(
-            self.current_module_name, func_base_name
+            self.current_tracker_key, func_base_name
         )
 
         # We don't want the call to the input to trigger any hook
@@ -1151,6 +1374,6 @@ class ActivationEagerOptimizationHandler(ScopedEagerOptimizationModeBase):
             # Apply output optimization
             out, outputs_quantized = self._output_optimization(func, func_counter, out)
             self.registered_optimizers_tracker.record_registration(
-                self.current_module_name, func_base_name, inputs_quantized, outputs_quantized
+                self.current_tracker_key, func_base_name, inputs_quantized, outputs_quantized
             )
             return out
