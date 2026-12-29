@@ -213,7 +213,7 @@ class _FP16Casting(_CastPassBase):
             | torch._ops.OpOverloadPacket
             | Callable[[torch.fx.Node], bool]
             | None
-        ) = ANE_UNSAFE_FP16_OPS,
+        ) = None,
         calibration_data: _CalibrationDataType = None,
     ) -> None:
         super().__init__(exported_program)
@@ -346,7 +346,11 @@ class _FP16Casting(_CastPassBase):
                 continue
 
             # --- ignored ops or dynamic activation overflow: keep in FP32 ---
-            if node in self._overflowing_nodes or _is_ignored_op(node, self._ignored_ops):
+            if (
+                node in self._overflowing_nodes
+                or _is_ignored_op(node, ANE_UNSAFE_FP16_OPS)
+                or _is_ignored_op(node, self._ignored_ops)
+            ):
                 self.handle_overflow_op(node)
                 continue
 
@@ -659,7 +663,7 @@ def cast_fp32_to_fp16(
         | torch._ops.OpOverloadPacket
         | Callable[[torch.fx.Node], bool]
         | None
-    ) = ANE_UNSAFE_FP16_OPS,
+    ) = None,
     calibration_data: _CalibrationDataType = None,
 ) -> torch.export.ExportedProgram:
     """Convert a torch exported program from FP32 to FP16 where applicable.
@@ -674,12 +678,10 @@ def cast_fp32_to_fp16(
             instances (e.g. ``{torch.ops.aten.exp, torch.ops.aten.exp.default}``),
             a single op instance, or a predicate callable taking a ``torch.fx.Node``
             and returning a boolean (e.g. ``lambda node: node.name == "exp_1"``).
-            Ignored ops are kept in FP32 with boundary casts inserted. Defaults to
-            :data:`ANE_UNSAFE_FP16_OPS` (currently ``torch.topk``), which are unsafe to run in FP16
-            on the Apple Neural Engine (ANE): FP16 ``topk`` packs two 16-bit indices into each
-            32-bit output word (Apple Radar FB24904516 / apple/coreai-torch#115). Passing a value
-            replaces this default, so to keep the ANE guard while ignoring more ops, pass
-            ``ANE_UNSAFE_FP16_OPS | {...}``; to disable all ignoring, pass ``None``.
+            Ignored ops are kept in FP32 with boundary casts inserted. Independently of this
+            argument, ops in :data:`ANE_UNSAFE_FP16_OPS` (currently ``torch.topk``) are always kept
+            in FP32 because they are unsafe in FP16 on the Apple Neural Engine (ANE). That set can
+            be modified in place before calling this function.
         calibration_data: Optional iterable yielding sample inputs (each sample a Tensor,
             tuple/list of Tensors, or dict of kwargs) for dynamic activation range observation.
             If provided, operations whose intermediate activations overflow the FP16 representable
@@ -713,7 +715,7 @@ def cast_to_16_bit_precision(
         | torch._ops.OpOverloadPacket
         | Callable[[torch.fx.Node], bool]
         | None
-    ) = ANE_UNSAFE_FP16_OPS,
+    ) = None,
     calibration_data: _CalibrationDataType = None,
 ) -> torch.export.ExportedProgram:
     """Convert a torch exported program to 16-bit precision: FP32→FP16 and INT32/64→INT16.
@@ -724,8 +726,8 @@ def cast_to_16_bit_precision(
 
     Args:
         exported_program: Exported program to convert.
-        ignored_ops: Optional operations or predicate to exclude from FP16 casting. Defaults to
-            :data:`ANE_UNSAFE_FP16_OPS`. Forwarded to :func:`cast_fp32_to_fp16`.
+        ignored_ops: Optional operations or predicate to exclude from FP16 casting.
+            Forwarded to :func:`cast_fp32_to_fp16`.
         calibration_data: Optional iterable yielding sample inputs for dynamic activation
             range observation. Forwarded to :func:`cast_fp32_to_fp16`.
 
