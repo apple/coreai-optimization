@@ -113,6 +113,7 @@ def sparsify_weights(
     Raises:
         ValueError: If both ``target_sparsity`` and ``n_m_ratio`` are set.
         ValueError: If neither ``target_sparsity`` nor ``n_m_ratio`` is set.
+        ValueError: If ``target_sparsity`` is outside ``[0, 1]``.
         ValueError: If both ``quantize_dtype`` and ``palettize_nbits`` are set.
         ValueError: If ``quantize_dtype`` is not ``None``, ``DType.INT8``,
             ``DType.UINT8``, ``DType.FP8_E4M3FN``, or ``DType.FP8_E5M2``.
@@ -126,6 +127,9 @@ def sparsify_weights(
 
     if target_sparsity is None and n_m_ratio is None:
         raise ValueError("One of `target_sparsity` or `n_m_ratio` must be set.")
+
+    if target_sparsity is not None and not 0 <= target_sparsity <= 1:
+        raise ValueError(f"`target_sparsity` must be in [0, 1], got {target_sparsity}.")
 
     if quantize_dtype is not None and palettize_nbits is not None:
         raise ValueError("`quantize_dtype` and `palettize_nbits` cannot both be set.")
