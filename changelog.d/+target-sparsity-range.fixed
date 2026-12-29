@@ -1,0 +1,1 @@
+`sparsify_weights` raises a `ValueError` when `target_sparsity` is outside `[0, 1]` instead of returning an unpruned model.

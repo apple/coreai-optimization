@@ -181,6 +181,9 @@ def test_mlir_weight_sparsification_block_size(_coreai_program) -> None:
             {"target_sparsity": None},
             "One of `target_sparsity` or `n_m_ratio` must be set",
         ),
+        # target_sparsity outside [0, 1].
+        ({"target_sparsity": 50}, "`target_sparsity` must be in"),
+        ({"target_sparsity": -0.1}, "`target_sparsity` must be in"),
         # Both quantize_dtype and palettize_nbits set.
         (
             {"target_sparsity": 0.5, "quantize_dtype": DType.INT8, "palettize_nbits": 4},
