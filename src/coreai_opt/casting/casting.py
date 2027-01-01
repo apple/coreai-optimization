@@ -28,6 +28,7 @@ from typing import Any
 import torch
 
 from coreai_opt._utils.casting_utils import (
+    ANE_UNSAFE_FP16_OPS as _ANE_UNSAFE_FP16_OPS,
     CAST_OPS as _CAST_OPS,
     CREATION_OPS as _CREATION_OPS,
     FLOAT_DTYPES as _FLOAT_DTYPES,
@@ -57,6 +58,8 @@ from coreai_opt._utils.casting_utils import (
     store_converted_placeholder as _store_converted_placeholder,
     update_meta_dtype as _update_meta_dtype,
 )
+
+ANE_UNSAFE_FP16_OPS = _ANE_UNSAFE_FP16_OPS
 
 # =============================================================================
 # Base Class
@@ -215,7 +218,9 @@ class _FP16Casting(_CastPassBase):
     ) -> None:
         super().__init__(exported_program)
         if isinstance(ignored_ops, (torch._ops.OpOverload, torch._ops.OpOverloadPacket)):
-            self._ignored_ops: set[Any] | Callable[[torch.fx.Node], bool] | None = {ignored_ops}
+            self._ignored_ops: (
+                set[Any] | frozenset[Any] | Callable[[torch.fx.Node], bool] | None
+            ) = {ignored_ops}
         elif isinstance(ignored_ops, (set, frozenset)):
             self._ignored_ops = ignored_ops
         elif isinstance(ignored_ops, Iterable) and not callable(ignored_ops):
@@ -329,6 +334,10 @@ class _FP16Casting(_CastPassBase):
                 element = container_val[index]
                 if hasattr(element, "dtype"):
                     node.meta["val"] = element
+                    if element.dtype in _FLOAT_DTYPES and element.dtype != torch.float16:
+                        _insert_cast_after(
+                            self._ep.graph, node, torch.float16, pass_inserted=self._pass_inserted
+                        )
                 continue
 
             # --- assert nodes: update dtype to match input ---
@@ -337,7 +346,11 @@ class _FP16Casting(_CastPassBase):
                 continue
 
             # --- ignored ops or dynamic activation overflow: keep in FP32 ---
-            if node in self._overflowing_nodes or _is_ignored_op(node, self._ignored_ops):
+            if (
+                node in self._overflowing_nodes
+                or _is_ignored_op(node, ANE_UNSAFE_FP16_OPS)
+                or _is_ignored_op(node, self._ignored_ops)
+            ):
                 self.handle_overflow_op(node)
                 continue
 
@@ -665,7 +678,10 @@ def cast_fp32_to_fp16(
             instances (e.g. ``{torch.ops.aten.exp, torch.ops.aten.exp.default}``),
             a single op instance, or a predicate callable taking a ``torch.fx.Node``
             and returning a boolean (e.g. ``lambda node: node.name == "exp_1"``).
-            Ignored ops are kept in FP32 with boundary casts inserted.
+            Ignored ops are kept in FP32 with boundary casts inserted. Independently of this
+            argument, ops in :data:`ANE_UNSAFE_FP16_OPS` (currently ``torch.topk``) are always kept
+            in FP32 because they are unsafe in FP16 on the Apple Neural Engine (ANE). That set can
+            be modified in place before calling this function.
         calibration_data: Optional iterable yielding sample inputs (each sample a Tensor,
             tuple/list of Tensors, or dict of kwargs) for dynamic activation range observation.
             If provided, operations whose intermediate activations overflow the FP16 representable

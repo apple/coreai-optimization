@@ -10,6 +10,7 @@ on exported programs, verifying output fidelity, dtype distribution changes,
 and weight size reduction.
 """
 
+import operator
 from collections import Counter
 
 import pytest
@@ -18,6 +19,7 @@ import torch.nn as nn
 
 from coreai_opt import ExportBackend
 from coreai_opt.casting import (
+    ANE_UNSAFE_FP16_OPS,
     cast_fp32_to_fp16,
     cast_int32_to_int16,
     cast_to_16_bit_precision,
@@ -849,3 +851,187 @@ class TestDynamicActivationCalibration:
             out = _run_ep(ep, sample.half())
             assert not torch.isinf(out).any()
             assert torch.allclose(out.float(), ref, atol=1e-3)
+
+
+# =============================================================================
+# ANE TopK Guard and Multi-Output Container Tests
+# =============================================================================
+class TestANETopKGuard:
+    """Tests for guarding torch.topk on ANE and downcasting multi-output containers."""
+
+    class _TopKModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.linear = nn.Linear(3, 5)
+
+        def forward(self, x):
+            val, idx = torch.topk(x, k=3, dim=-1)
+            return self.linear(val), idx
+
+    class _SplitModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.linear = nn.Linear(5, 5)
+
+        def forward(self, x):
+            a, b = torch.split(x, 5, dim=-1)
+            return self.linear(a) + b
+
+    class _ExpModel(nn.Module):
+        def forward(self, x):
+            return torch.exp(x) + 1
+
+    class _OverflowSplitModel(nn.Module):
+        def forward(self, x):
+            exp_out = torch.exp(x)
+            a, b = torch.split(exp_out, 1, dim=-1)
+            return torch.log1p(a) + torch.log1p(b)
+
+    @pytest.fixture(autouse=True)
+    def _restore_ane_unsafe_ops(self):
+        """ANE_UNSAFE_FP16_OPS is module-level mutable state; restore it after each test."""
+        saved = set(ANE_UNSAFE_FP16_OPS)
+        yield
+        ANE_UNSAFE_FP16_OPS.clear()
+        ANE_UNSAFE_FP16_OPS.update(saved)
+
+    def _node_dtype(self, ep, target):
+        node = next(n for n in ep.graph.nodes if n.target == target)
+        val = node.meta["val"]
+        return (val[0] if isinstance(val, (tuple, list)) else val).dtype
+
+    def test_ane_unsafe_fp16_ops_constant(self):
+        """ANE_UNSAFE_FP16_OPS is a mutable set including aten.topk (matches topk.default)."""
+        assert isinstance(ANE_UNSAFE_FP16_OPS, set)
+        assert torch.ops.aten.topk in ANE_UNSAFE_FP16_OPS
+
+    def test_topk_guarded_by_default(self):
+        """By default, topk runs in FP32 with boundary casts and int64 indices."""
+        model = self._TopKModel().eval()
+        ep = _export(model, torch.randn(2, 10))
+        cast_fp32_to_fp16(ep)
+
+        topk = next(n for n in ep.graph.nodes if n.target == torch.ops.aten.topk.default)
+        assert topk.meta["val"][0].dtype == torch.float32
+        assert topk.args[0].target == torch.ops.aten._to_copy.default
+        assert topk.args[0].kwargs.get("dtype") == torch.float32
+
+        # Values getitem is cast to FP16 before linear; indices getitem stays int64
+        val_getitem = next(
+            n for n in ep.graph.nodes if n.target == operator.getitem and n.args == (topk, 0)
+        )
+        cast_back = next(
+            n
+            for n in ep.graph.nodes
+            if n.target == torch.ops.aten._to_copy.default and n.args == (val_getitem,)
+        )
+        assert cast_back.kwargs.get("dtype") == torch.float16
+
+        idx_getitem = next(
+            n for n in ep.graph.nodes if n.target == operator.getitem and n.args == (topk, 1)
+        )
+        assert idx_getitem.meta["val"].dtype == torch.int64
+
+        linear_op = next(
+            n
+            for n in ep.graph.nodes
+            if n.target in {torch.ops.aten.addmm.default, torch.ops.aten.linear.default}
+        )
+        assert linear_op.meta["val"].dtype == torch.float16
+
+    @pytest.mark.parametrize(
+        "ignored_ops",
+        [None, {torch.ops.aten.exp}, lambda node: node.target == torch.ops.aten.exp.default],
+        ids=["none", "op_set", "predicate"],
+    )
+    def test_topk_guard_independent_of_ignored_ops(self, ignored_ops):
+        """The ANE guard stays on whatever the user passes as ignored_ops."""
+        ep = _export(self._TopKModel().eval(), torch.randn(2, 10))
+        cast_fp32_to_fp16(ep, ignored_ops=ignored_ops)
+        assert self._node_dtype(ep, torch.ops.aten.topk.default) == torch.float32
+
+    def test_topk_removed_from_ane_unsafe_ops(self):
+        """Removing topk from ANE_UNSAFE_FP16_OPS in place disables the guard."""
+        ANE_UNSAFE_FP16_OPS.discard(torch.ops.aten.topk)
+        ep = _export(self._TopKModel().eval(), torch.randn(2, 10))
+        cast_fp32_to_fp16(ep)
+
+        topk = next(n for n in ep.graph.nodes if n.target == torch.ops.aten.topk.default)
+        assert topk.meta["val"][0].dtype == torch.float16
+        assert topk.args[0].meta["val"].dtype == torch.float16
+
+    def test_op_added_to_ane_unsafe_ops(self):
+        """Adding an op to ANE_UNSAFE_FP16_OPS in place keeps it in FP32."""
+        ANE_UNSAFE_FP16_OPS.add(torch.ops.aten.exp)
+        ep = _export(self._ExpModel().eval(), torch.randn(2, 3))
+        cast_fp32_to_fp16(ep)
+        assert self._node_dtype(ep, torch.ops.aten.exp.default) == torch.float32
+
+    def test_cast_to_16_bit_precision_applies_guard(self):
+        """cast_to_16_bit_precision keeps topk in FP32 by default and with ignored_ops."""
+        x = torch.randn(2, 10)
+        for kwargs in ({}, {"ignored_ops": {torch.ops.aten.exp}}):
+            ep = _export(self._TopKModel().eval(), x)
+            cast_to_16_bit_precision(ep, **kwargs)
+            assert self._node_dtype(ep, torch.ops.aten.topk.default) == torch.float32
+
+    def test_multi_output_ignored_op_downcast(self):
+        """Multi-output ops in ignored_ops downcast getitem outputs for downstream consumers."""
+        model = self._SplitModel().eval()
+        ep = _export(model, torch.randn(2, 10))
+        cast_fp32_to_fp16(ep, ignored_ops={torch.ops.aten.split_with_sizes.default})
+
+        split = next(
+            n for n in ep.graph.nodes if n.target == torch.ops.aten.split_with_sizes.default
+        )
+        assert split.meta["val"][0].dtype == torch.float32
+
+        linear_op = next(
+            n
+            for n in ep.graph.nodes
+            if n.target in {torch.ops.aten.addmm.default, torch.ops.aten.linear.default}
+        )
+        assert linear_op.meta["val"].dtype == torch.float16
+
+    def test_multi_output_overflow_calibration_getitem_consistent(self):
+        """getitem outputs follow the normal cast-back path and cancel against FP32 consumers.
+
+        ``getitem`` always gets an FP32->FP16 cast-back like any other op's output. When the
+        consumers are overflowing ops that run in FP32, the FP16->FP32 boundary cast cancels the
+        round trip, so the overflowing values never pass through FP16.
+        """
+        model = self._OverflowSplitModel().eval()
+        x = torch.tensor([[15.0, 15.0]])
+        ep = _export(model, x)
+        cast_fp32_to_fp16(ep, calibration_data=[x])
+
+        for target in (torch.ops.aten.exp.default, torch.ops.aten.log1p.default):
+            nodes = [n for n in ep.graph.nodes if n.target == target]
+            assert nodes
+            assert all(n.meta["val"].dtype == torch.float32 for n in nodes)
+
+        ref = model(x)
+        out = _run_ep(ep, x.half())
+        assert not torch.isinf(out).any()
+        assert torch.allclose(out.float(), ref, atol=1e-3)
+
+    def test_overflowing_getitem_matches_single_output_op(self):
+        """An overflowing multi-output op's getitem is cast back like a plain op's output."""
+
+        class _PlainExp(nn.Module):
+            def forward(self, x):
+                return torch.exp(x)
+
+        class _SplitExp(nn.Module):
+            def forward(self, x):
+                a, _ = torch.split(torch.exp(x), 1, dim=-1)
+                return a
+
+        x = torch.tensor([[15.0, 15.0]])
+        out_dtypes = []
+        for model in (_PlainExp(), _SplitExp()):
+            ep = _export(model.eval(), x)
+            cast_fp32_to_fp16(ep, calibration_data=[x])
+            out_dtypes.append(ep.module()(x.half()).dtype)
+
+        assert out_dtypes[0] == out_dtypes[1] == torch.float16

@@ -1,0 +1,1 @@
+Keep `torch.topk` in FP32 during FP16 casting to prevent packed index corruption on Apple Neural Engine. The set of such ops is exposed as `coreai_opt.casting.ANE_UNSAFE_FP16_OPS` and can be modified in place. Also fix `getitem` on multi-output ops leaving extracted FP32 tensors un-downcast in `_FP16Casting`.
